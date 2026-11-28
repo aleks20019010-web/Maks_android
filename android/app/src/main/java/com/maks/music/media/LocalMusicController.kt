@@ -515,12 +515,6 @@ class LocalMusicController(
         for (entry in entries) {
             val k = MusicMemoryDb.trackKey(entry.artist, entry.title)
             if (k.isNotBlank()) likedKeys += k
-            if (entry.trackId.isNotBlank()) {
-                likedIds.toMutableSet().also {
-                    it += entry.trackId
-                    it += "ya_${entry.trackId}"
-                }
-            }
         }
 
         val allAllowedIds = likedIds + entries.mapNotNull { e ->
@@ -535,9 +529,6 @@ class LocalMusicController(
         }
     }
 
-    /**
-     * Кнопка «Избранное»: запускает все найденные лайкнутые треки в перемешанном порядке.
-     */
     fun playFavoritesShuffled(): Boolean {
         isWaveMode = false
         yandexBridge.resetWaveSession()
@@ -550,7 +541,6 @@ class LocalMusicController(
             return true
         }
 
-        // Если локальная медиатека ещё не просканирована — сканируем в фоне и сразу запускаем найденное
         scope.launch(Dispatchers.IO) {
             val scanned = ensureTracksLoaded()
             val foundAfterScan = resolveLikedLocalTracks(scanned)
@@ -565,10 +555,6 @@ class LocalMusicController(
 
     fun playLocalLiked(): Boolean = playFavoritesShuffled()
 
-    /**
-     * Запуск из раздела «Мне нравится» с выбранной записи: строит очередь из лайкнутых треков,
-     * начиная с выбранного (или делает поиск по названию/исполнителю, если трек не найден в локальной папке).
-     */
     fun playLikedEntry(entry: MusicMemoryDb.LikedSeedEntry): Boolean {
         isWaveMode = false
         yandexBridge.resetWaveSession()
@@ -775,12 +761,19 @@ class LocalMusicController(
     }
 
     fun resume() {
+        val track = currentTrack()
+        if (track == null || queue.isEmpty()) {
+            playWave(currentWaveSettings)
+            return
+        }
         val p = player
-        if (currentTrack() == null) {
-            playWave()
-        } else if (p != null) {
+        if (p != null) {
             ducking.setCrossfadeImmediate(1.0f)
-            p.play()
+            if (p.playbackState == Player.STATE_IDLE || p.mediaItemCount == 0) {
+                playCurrentIndex(useFadeIn = false)
+            } else {
+                p.play()
+            }
         } else {
             pendingPlayWhenBound = true
             ensurePlaybackServiceStarted()
