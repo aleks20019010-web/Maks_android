@@ -3,6 +3,7 @@ package com.maks.music.core.memory
 import com.maks.music.core.TimeBucket
 import com.maks.music.media.GenreSimilarity
 import com.maks.music.media.LocalTrack
+import java.util.Calendar
 import kotlin.math.exp
 import kotlin.math.ln
 
@@ -48,7 +49,7 @@ class TasteMapEngine(
         return built
     }
 
-    private fun buildCacheKey(tracks: List<LocalTrack>, bucket: TimeBucket): String {
+    private fun buildCacheKey(tracks: List<LocalTrack>, bucket: String): String {
         var h = 17
         for (t in tracks) {
             h = 31 * h + t.id.hashCode()
@@ -56,10 +57,15 @@ class TasteMapEngine(
         }
         val likedCount = runCatching { memoryDb.getLikedTrackKeys().size }.getOrDefault(0)
         val bannedCount = runCatching { memoryDb.getBlacklistedTrackIds().size }.getOrDefault(0)
-        return "${tracks.size}:$h:${bucket.name}:$likedCount:$bannedCount"
+        return "${tracks.size}:$h:$bucket:$likedCount:$bannedCount"
     }
 
-    private fun buildInternal(tracks: List<LocalTrack>, bucket: TimeBucket): TasteMap {
+    private fun bucketForTs(ts: Long): String {
+        val hour = Calendar.getInstance().apply { timeInMillis = ts }.get(Calendar.HOUR_OF_DAY)
+        return TimeBucket.bucketForHour(hour)
+    }
+
+    private fun buildInternal(tracks: List<LocalTrack>, bucket: String): TasteMap {
         val now = System.currentTimeMillis()
         val sinceMs = now - windowDays.toLong() * 24L * 3600L * 1000L
 
@@ -137,7 +143,7 @@ class TasteMapEngine(
                 ?.let { GenreSimilarity.resolveBucket(it)?.canonical }
                 ?.takeIf { it.isNotEmpty() }
             if (gBucket != null) {
-                val timeWeight = if (matched.let { TimeBucket.fromTimestamp(ts) == bucket }) 1.35 else 0.75
+                val timeWeight = if (bucketForTs(ts) == bucket) 1.35 else 0.75
                 bucketGenreRaw[gBucket] = (bucketGenreRaw[gBucket] ?: 0.0) + delta * timeWeight
             }
 
