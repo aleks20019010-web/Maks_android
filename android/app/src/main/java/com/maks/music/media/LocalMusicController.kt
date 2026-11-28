@@ -40,6 +40,7 @@ data class PlayerUiState(
     val coverArt: Bitmap? = null,
     val currentLyrics: List<LyricLine> = emptyList(),
     val isPlaying: Boolean = false,
+    val isScanning: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val isCurrentLiked: Boolean = false,
@@ -296,7 +297,7 @@ class LocalMusicController(
         player = null
     }
 
-    private fun ensureTracksLoaded(forceScan: Boolean = false): List<LocalTrack> {
+    private suspend fun ensureTracksLoaded(forceScan: Boolean = false): List<LocalTrack> {
         if (!forceScan) {
             val fromScanner = scanner.allTracks()
             if (fromScanner.isNotEmpty()) return fromScanner
@@ -305,16 +306,27 @@ class LocalMusicController(
             if (fromState.isNotEmpty()) return fromState
         }
 
-        val scanned = runCatching { scanner.scan() }.getOrDefault(emptyList())
-        if (scanned.isNotEmpty()) {
-            _uiState.update {
-                it.copy(
-                    libraryCount = scanned.size,
-                    allTracks = scanned,
-                )
+        withContext(Dispatchers.Main) {
+            _uiState.update { it.copy(isScanning = true) }
+        }
+        return try {
+            val scanned = runCatching { scanner.scan() }.getOrDefault(emptyList())
+            withContext(Dispatchers.Main) {
+                if (scanned.isNotEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            libraryCount = scanned.size,
+                            allTracks = scanned,
+                        )
+                    }
+                }
+            }
+            scanned
+        } finally {
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(isScanning = false) }
             }
         }
-        return scanned
     }
 
     suspend fun syncYandexLikesToLocal(): Int {
@@ -345,27 +357,34 @@ class LocalMusicController(
     }
 
     suspend fun refreshLibrary(): Int {
-        val (scanned, matchedLikedIds, combinedEntries) = withContext(Dispatchers.IO) {
-            runCatching { memoryDb.seedInitialLikesIfNeeded() }
-            runCatching { syncYandexLikesToLocal() }
-            val list = scanner.scan()
-            val entries = loadCombinedLikedEntries()
-            val matched = computeMatchedLikedIds(list, entries)
-            Triple(list, matched, entries)
+        withContext(Dispatchers.Main) {
+            _uiState.update { it.copy(isScanning = true) }
         }
-        val cur = currentTrack()
-        val likedNow = cur != null && (cur.id in matchedLikedIds || isTrackInLikedEntries(cur, combinedEntries))
-        _uiState.update {
-            it.copy(
-                libraryCount = scanned.size,
-                allTracks = scanned,
-                likedTrackIds = matchedLikedIds,
-                likedEntries = combinedEntries,
-                isCurrentLiked = likedNow,
-            )
+        return try {
+            val (scanned, matchedLikedIds, combinedEntries) = withContext(Dispatchers.IO) {
+                runCatching { memoryDb.seedInitialLikesIfNeeded() }
+                runCatching { syncYandexLikesToLocal() }
+                val list = scanner.scan()
+                val entries = loadCombinedLikedEntries()
+                val matched = computeMatchedLikedIds(list, entries)
+                Triple(list, matched, entries)
+            }
+            val cur = currentTrack()
+            val likedNow = cur != null && (cur.id in matchedLikedIds || isTrackInLikedEntries(cur, combinedEntries))
+            _uiState.update {
+                it.copy(
+                    libraryCount = scanned.size,
+                    allTracks = scanned,
+                    likedTrackIds = matchedLikedIds,
+                    likedEntries = combinedEntries,
+                    isCurrentLiked = likedNow,
+                )
+            }
+            onLikeStateChanged?.invoke(likedNow)
+            scanned.size
+        } finally {
+            _uiState.update { it.copy(isScanning = false) }
         }
-        onLikeStateChanged?.invoke(likedNow)
-        return scanned.size
     }
 
     suspend fun exportPreferencesJson(): String = withContext(Dispatchers.IO) {
@@ -522,40 +541,59 @@ class LocalMusicController(
     }
 
     fun playArtist(artist: String): Boolean {
-        val pool = ensureTracksLoaded()
-        if (pool.isEmpty()) return false
-        isWaveMode = false
-        yandexBridge.resetWaveSession()
-        val blacklisted = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
-        val list = scanner.findByArtist(artist, blacklisted)
-        if (list.isEmpty()) return false
-        startQueue(list, artist)
+        val cached = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+        if (cached.isNotEmpty()) {
+            isWaveMode = false
+            yandexBridge.resetWaveSession()
+            val blacklisted = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
+            val list = scanner.findByArtist(artist, blacklisted)
+            if (list.isEmpty()) return false
+            startQueue(list, artist)
+            return true
+        }
+        scope.launch(Dispatchers.IO) {
+            val pool = ensureTracksLoaded()
+            if (pool.isEmpty()) return@launch
+            val blacklisted = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
+            val list = scanner.findByArtist(artist, blacklisted)
+            if (list.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    isWaveMode = false
+                    yandexBridge.resetWaveSession()
+                    startQueue(list, artist)
+                }
+            }
+        }
         return true
     }
 
     fun playGenre(genre: String): Boolean {
-        val pool = ensureTracksLoaded()
-        if (pool.isEmpty()) return false
-        val list = scanner.findByGenre(genre, runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet()))
-        if (list.isEmpty()) return false
-        startQueue(list, "Жанр · ${genre.removePrefix("genre:")}")
-        return true
+        val cached = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+        if (cached.isNotEmpty()) {
+            val list = scanner.findByGenre(genre, runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet()))
+            if (list.isEmpty()) return false
+            startQueue(list, "Жанр · ${genre.removePrefix("genre:")}")
+            return true
+        }
+        return false
     }
 
     fun playMood(mood: String): Boolean {
-        val pool = ensureTracksLoaded()
-        if (pool.isEmpty()) return false
-        val list = scanner.findByMood(mood, runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet()))
-            .ifEmpty { runCatching { waveEngine.buildWaveQueue(pool) }.getOrDefault(emptyList()) }
-            .ifEmpty { pool.shuffled().take(30) }
-        if (list.isEmpty()) return false
-        startQueue(list, mood)
-        return true
+        val cached = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+        if (cached.isNotEmpty()) {
+            val list = scanner.findByMood(mood, runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet()))
+                .ifEmpty { runCatching { waveEngine.buildWaveQueue(cached) }.getOrDefault(emptyList()) }
+                .ifEmpty { cached.shuffled().take(30) }
+            if (list.isEmpty()) return false
+            startQueue(list, mood)
+            return true
+        }
+        return false
     }
 
     fun playSearch(query: String): LocalTrack? {
-        val pool = ensureTracksLoaded()
-        if (pool.isEmpty()) return null
+        val cached = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+        if (cached.isEmpty()) return null
         isWaveMode = false
         yandexBridge.resetWaveSession()
         val blacklisted = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
@@ -565,9 +603,6 @@ class LocalMusicController(
         return list.first()
     }
 
-    /**
-     * Кнопка «Избранное»: без блокировки UI-потока находит все лайкнутые треки и запускает их вперемешку.
-     */
     fun playFavoritesShuffled(): Boolean {
         isWaveMode = false
         yandexBridge.resetWaveSession()
@@ -578,10 +613,51 @@ class LocalMusicController(
             val entries = _uiState.value.likedEntries.ifEmpty { loadCombinedLikedEntries() }
             val matchedIds = computeMatchedLikedIds(pool, entries)
             val matched = pool.filter { it.id in matchedIds }
+
             if (matched.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
                     _uiState.update { it.copy(likedTrackIds = it.likedTrackIds + matchedIds) }
                     startQueue(matched.shuffled(), "Избранное")
+                }
+                return@launch
+            }
+
+            if (entries.isNotEmpty() && pool.isNotEmpty()) {
+                val fallbackQueue = ArrayList<LocalTrack>()
+                val seenIds = HashSet<String>()
+                for (item in entries.shuffled()) {
+                    val titleNorm = item.title.lowercase().replace('ё', 'е').trim()
+                    val artistNorm = item.artist.lowercase().replace('ё', 'е').trim()
+                    val hit = pool.firstOrNull { t ->
+                        val tTitle = t.title.lowercase().replace('ё', 'е')
+                        val tArtist = t.artist.lowercase().replace('ё', 'е')
+                        (titleNorm.length >= 3 && tTitle.contains(titleNorm)) ||
+                            (artistNorm.length >= 3 && (tArtist.contains(artistNorm) || tTitle.contains(artistNorm)))
+                    }
+                    if (hit != null && seenIds.add(hit.id)) {
+                        fallbackQueue += hit
+                    }
+                    if (fallbackQueue.size >= 25) break
+                }
+                if (fallbackQueue.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        startQueue(fallbackQueue, "Избранное")
+                    }
+                    return@launch
+                }
+            }
+
+            val firstEntry = entries.shuffled().firstOrNull()
+            val query = listOfNotNull(firstEntry?.artist, firstEntry?.title)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+            if (query.isNotBlank() && pool.isNotEmpty()) {
+                val blacklisted = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
+                val searched = scanner.searchLocal(query, blacklisted)
+                if (searched.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        startQueue(searched, "Избранное")
+                    }
                 }
             }
         }
@@ -590,9 +666,6 @@ class LocalMusicController(
 
     fun playLocalLiked(): Boolean = playFavoritesShuffled()
 
-    /**
-     * Нажатие на конкретный трек во вкладке «Мне нравится»: полностью в фоне без зависания UI.
-     */
     fun playLikedEntry(entry: MusicMemoryDb.LikedSeedEntry): Boolean {
         isWaveMode = false
         yandexBridge.resetWaveSession()
@@ -602,7 +675,6 @@ class LocalMusicController(
             val pool = ensureTracksLoaded()
             val entries = _uiState.value.likedEntries.ifEmpty { loadCombinedLikedEntries() }
 
-            // Индексируем локальные треки за O(N), чтобы не делать вложенных циклов и ANR
             val byId = HashMap<String, LocalTrack>(pool.size)
             val byKey = HashMap<String, LocalTrack>(pool.size * 2)
             for (t in pool) {
@@ -809,7 +881,8 @@ class LocalMusicController(
             return currentTrack()
         }
 
-        val pool = ensureTracksLoaded()
+        val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+        if (pool.isEmpty()) return null
         val nextWave = runCatching {
             waveEngine.buildWaveQueue(pool, currentWaveSettings)
         }.getOrDefault(emptyList())
