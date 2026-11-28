@@ -119,6 +119,38 @@ class SmartWaveEngine(
         coordinator.markPlayed(track)
     }
 
+    /**
+     * Быстрый старт волны: отбирает первые [initialCount] треков без тяжёлой карты вкуса,
+     * чтобы звук стартовал мгновенно, а полный список достроился в фоне.
+     */
+    fun buildQuickStartQueue(
+        allTracks: List<LocalTrack>,
+        settings: WaveSettings,
+        initialCount: Int = 3,
+    ): List<LocalTrack> {
+        if (allTracks.isEmpty()) return emptyList()
+        val filtered = filterCandidatePool(allTracks, settings, includeTasteMap = false)
+        if (filtered.pool.isEmpty()) return emptyList()
+
+        val candidates = filtered.pool.shuffled(random)
+        val picked = mutableListOf<LocalTrack>()
+        val usedArtists = HashSet<String>()
+
+        for (t in candidates) {
+            if (picked.size >= initialCount) break
+            val aKey = t.artist.trim().lowercase()
+            if (aKey.isNotEmpty() && !usedArtists.add(aKey) && candidates.size > initialCount * 2) continue
+            picked += t
+        }
+        if (picked.size < initialCount) {
+            for (t in candidates) {
+                if (picked.size >= initialCount) break
+                if (t !in picked) picked += t
+            }
+        }
+        return picked
+    }
+
     fun buildWaveQueue(
         allTracks: List<LocalTrack>,
         languageFilter: String? = null,
@@ -133,9 +165,73 @@ class SmartWaveEngine(
         allTracks: List<LocalTrack>,
         settings: WaveSettings,
         size: Int = 30,
+        excludeTrackIds: Set<String> = emptySet(),
     ): List<LocalTrack> {
         if (allTracks.isEmpty()) return emptyList()
 
+        val filtered = filterCandidatePool(allTracks, settings, includeTasteMap = true)
+        if (filtered.pool.isEmpty()) return emptyList()
+
+        val baseFresh = filtered.fresh.filterNot { it.id in excludeTrackIds }
+        val basePool = filtered.pool.filterNot { it.id in excludeTrackIds }
+        val remaining = baseFresh.ifEmpty { basePool }.toMutableList()
+        if (remaining.isEmpty()) return emptyList()
+
+        val queue = mutableListOf<LocalTrack>()
+        val recentArtists = ArrayDeque<String>()
+
+        while (queue.size < size && remaining.isNotEmpty()) {
+            val slotIndex = queue.size
+            val explorationBoost = (settings.character == WaveCharacter.ALL && slotIndex > 0 && slotIndex % 5 == 4)
+
+            val picked = pickWeightedTrack(
+                candidates = remaining,
+                settings = settings,
+                tasteMap = filtered.tasteMap,
+                artistWeights = filtered.artistWeights,
+                habitScores = filtered.habitScores,
+                trackStats = filtered.trackStats,
+                likedIds = filtered.likedIds,
+                likedKeys = filtered.likedKeys,
+                genreWeightMap = filtered.genreWeightMap,
+                moodMatchMap = filtered.moodMatchMap,
+                nowMs = filtered.nowMs,
+                recentArtists = recentArtists,
+                explorationBoost = explorationBoost,
+            )
+            queue += picked
+            remaining.remove(picked)
+
+            val aKey = picked.artist.trim().lowercase()
+            if (aKey.isNotEmpty()) {
+                recentArtists.addLast(aKey)
+                while (recentArtists.size > 4) recentArtists.removeFirst()
+            }
+        }
+
+        coordinator.registerQueueTracks(queue)
+        return queue
+    }
+
+    private data class FilteredPool(
+        val pool: List<LocalTrack>,
+        val fresh: List<LocalTrack>,
+        val nowMs: Long,
+        val artistWeights: Map<String, Double>,
+        val habitScores: Map<String, Double>,
+        val trackStats: Map<String, Pair<Int, Long>>,
+        val likedIds: Set<String>,
+        val likedKeys: Set<String>,
+        val genreWeightMap: Map<String, Double>,
+        val moodMatchMap: Map<String, Boolean>,
+        val tasteMap: TasteMapEngine.TasteMap?,
+    )
+
+    private fun filterCandidatePool(
+        allTracks: List<LocalTrack>,
+        settings: WaveSettings,
+        includeTasteMap: Boolean,
+    ): FilteredPool {
         val blacklistedTracks = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
         val blacklistedArtists = runCatching { memoryDb.getBlacklistedArtists() }.getOrDefault(emptySet())
         val artistWeights = runCatching { memoryDb.getArtistWeights() }.getOrDefault(emptyMap())
@@ -143,41 +239,65 @@ class SmartWaveEngine(
         val trackStats = runCatching { memoryDb.getTrackPlayStats() }.getOrDefault(emptyMap())
         val likedIds = runCatching { memoryDb.getLikedTrackIds() }.getOrDefault(emptySet())
         val likedKeys = runCatching { memoryDb.getLikedTrackKeys() }.getOrDefault(emptySet())
-        val tasteMap = runCatching { tasteMapEngine.getOrBuild(allTracks) }.getOrNull()
+        val tasteMap = if (includeTasteMap) {
+            runCatching { tasteMapEngine.getOrBuild(allTracks) }.getOrNull()
+        } else {
+            null
+        }
 
-        // 1. Чёрный список
         var pool = allTracks.filter { t ->
             t.id !in blacklistedTracks && t.artist.trim().lowercase() !in blacklistedArtists
         }
         if (pool.isEmpty()) pool = allTracks
 
-        // 2. Язык (строго)
         pool = when (settings.languageFilter) {
             "russian" -> pool.filter { it.isRussian }
             "not-russian" -> pool.filter { !it.isRussian }
             else -> pool
         }
-        if (pool.isEmpty()) return emptyList()
+        if (pool.isEmpty()) {
+            return FilteredPool(
+                pool = emptyList(),
+                fresh = emptyList(),
+                nowMs = System.currentTimeMillis(),
+                artistWeights = artistWeights,
+                habitScores = habitScores,
+                trackStats = trackStats,
+                likedIds = likedIds,
+                likedKeys = likedKeys,
+                genreWeightMap = emptyMap(),
+                moodMatchMap = emptyMap(),
+                tasteMap = tasteMap,
+            )
+        }
 
-        // 3. Характер (для FAVORITES — строго лайкнутые)
         val now = System.currentTimeMillis()
         val weekAgo = now - 7L * 24L * 3600L * 1000L
         pool = when (settings.character) {
             WaveCharacter.ALL -> pool
-            WaveCharacter.FAVORITES -> pool.filter { t ->
-                isTrackLiked(t, likedIds, likedKeys)
-            }
+            WaveCharacter.FAVORITES -> pool.filter { t -> isTrackLiked(t, likedIds, likedKeys) }
             WaveCharacter.FORGOTTEN -> pool.filter { t ->
                 val stat = trackStats[t.id]
                 stat != null && stat.first > 0 && stat.second < weekAgo
             }
-            WaveCharacter.NEW -> pool.filter { t ->
-                (trackStats[t.id]?.first ?: 0) == 0
-            }
+            WaveCharacter.NEW -> pool.filter { t -> (trackStats[t.id]?.first ?: 0) == 0 }
         }
-        if (pool.isEmpty()) return emptyList()
+        if (pool.isEmpty()) {
+            return FilteredPool(
+                pool = emptyList(),
+                fresh = emptyList(),
+                nowMs = now,
+                artistWeights = artistWeights,
+                habitScores = habitScores,
+                trackStats = trackStats,
+                likedIds = likedIds,
+                likedKeys = likedKeys,
+                genreWeightMap = emptyMap(),
+                moodMatchMap = emptyMap(),
+                tasteMap = tasteMap,
+            )
+        }
 
-        // 4. Жанр с плавной эскалацией на похожие стили (GenreSimilarity)
         val targetGenre = settings.genreFilter?.trim()?.lowercase()?.removePrefix("genre:")
         val genreWeightMap = HashMap<String, Double>(pool.size)
         if (!targetGenre.isNullOrBlank()) {
@@ -214,8 +334,6 @@ class SmartWaveEngine(
             }
         }
 
-        // 5. Настроение: если в текущем пуле достаточно треков с явным совпадением настроения, сужаем пул;
-        // иначе оставляем пул и усиливаем совпадения в pickWeightedTrack.
         val moodMatchMap = HashMap<String, Boolean>(pool.size)
         if (settings.mood != WaveMood.ANY) {
             for (t in pool) {
@@ -236,41 +354,19 @@ class SmartWaveEngine(
             nowMs = now,
         ).ifEmpty { pool }
 
-        val remaining = fresh.toMutableList()
-        val queue = mutableListOf<LocalTrack>()
-        val recentArtists = ArrayDeque<String>()
-
-        while (queue.size < size && remaining.isNotEmpty()) {
-            val slotIndex = queue.size
-            val explorationBoost = (settings.character == WaveCharacter.ALL && slotIndex > 0 && slotIndex % 5 == 4)
-
-            val picked = pickWeightedTrack(
-                candidates = remaining,
-                settings = settings,
-                tasteMap = tasteMap,
-                artistWeights = artistWeights,
-                habitScores = habitScores,
-                trackStats = trackStats,
-                likedIds = likedIds,
-                likedKeys = likedKeys,
-                genreWeightMap = genreWeightMap,
-                moodMatchMap = moodMatchMap,
-                nowMs = now,
-                recentArtists = recentArtists,
-                explorationBoost = explorationBoost,
-            )
-            queue += picked
-            remaining.remove(picked)
-
-            val aKey = picked.artist.trim().lowercase()
-            if (aKey.isNotEmpty()) {
-                recentArtists.addLast(aKey)
-                while (recentArtists.size > 4) recentArtists.removeFirst()
-            }
-        }
-
-        coordinator.registerQueueTracks(queue)
-        return queue
+        return FilteredPool(
+            pool = pool,
+            fresh = fresh,
+            nowMs = now,
+            artistWeights = artistWeights,
+            habitScores = habitScores,
+            trackStats = trackStats,
+            likedIds = likedIds,
+            likedKeys = likedKeys,
+            genreWeightMap = genreWeightMap,
+            moodMatchMap = moodMatchMap,
+            tasteMap = tasteMap,
+        )
     }
 
     private fun isTrackLiked(

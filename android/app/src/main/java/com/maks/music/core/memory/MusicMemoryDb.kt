@@ -106,29 +106,77 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         }
     }
 
+    private data class BundledLikeEntry(
+        val artist: String,
+        val title: String,
+        val trackId: String,
+    )
+
+    private fun loadBundledLikesFromAssets(): List<BundledLikeEntry> {
+        return runCatching {
+            val raw = context.assets.open(ASSETS_LIKED_TRACKS_PATH)
+                .bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
+            val arr = JSONArray(raw)
+            val result = ArrayList<BundledLikeEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val artist = obj.optString("artist").trim()
+                val title = obj.optString("title").trim()
+                val trackId = obj.optString("track_id").trim()
+                if (title.isNotEmpty()) {
+                    result += BundledLikeEntry(
+                        artist = artist,
+                        title = title,
+                        trackId = trackId,
+                    )
+                }
+            }
+            result
+        }.getOrDefault(emptyList())
+    }
+
     fun seedInitialLikesIfNeeded() {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_INITIAL_LIKES_SEEDED, false)) return
+        val bundled = loadBundledLikesFromAssets()
+        val alreadySeeded = prefs.getBoolean(KEY_INITIAL_LIKES_SEEDED, false)
 
-        val db = writableDatabase
         val existingCount = runCatching {
-            db.rawQuery("SELECT COUNT(*) FROM liked_tracks", null).use { c ->
+            readableDatabase.rawQuery("SELECT COUNT(*) FROM liked_tracks", null).use { c ->
                 if (c.moveToFirst()) c.getInt(0) else 0
             }
         }.getOrDefault(0)
 
-        if (existingCount == 0) {
+        if (alreadySeeded && existingCount > 0 && bundled.isEmpty()) return
+
+        runCatching {
+            val db = writableDatabase
             val now = System.currentTimeMillis()
             db.beginTransaction()
             try {
-                for ((artist, title) in INITIAL_SEED_LIKES) {
-                    val key = trackKey(artist, title)
+                if (existingCount == 0) {
+                    for ((artist, title) in INITIAL_SEED_LIKES) {
+                        val key = trackKey(artist, title)
+                        if (key.isBlank()) continue
+                        val cv = ContentValues().apply {
+                            put("track_key", key)
+                            put("track_id", "seed_$key")
+                            put("artist", artist)
+                            put("title", title)
+                            put("ts", now)
+                        }
+                        db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+                    }
+                }
+                for (item in bundled) {
+                    val key = trackKey(item.artist, item.title)
                     if (key.isBlank()) continue
+                    val storedId = if (item.trackId.isNotBlank()) "ya_${item.trackId}" else "asset_$key"
                     val cv = ContentValues().apply {
                         put("track_key", key)
-                        put("track_id", "seed_$key")
-                        put("artist", artist)
-                        put("title", title)
+                        put("track_id", storedId)
+                        put("artist", item.artist)
+                        put("title", item.title)
                         put("ts", now)
                     }
                     db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
@@ -166,14 +214,16 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         updateArtist(artist, deltaWeight = +1.50, likeInc = 1, ts = now)
         val key = trackKey(artist, title)
         if (key.isNotBlank()) {
-            val cv = ContentValues().apply {
-                put("track_key", key)
-                put("track_id", trackId)
-                put("artist", artist)
-                put("title", title)
-                put("ts", now)
+            runCatching {
+                val cv = ContentValues().apply {
+                    put("track_key", key)
+                    put("track_id", trackId)
+                    put("artist", artist)
+                    put("title", title)
+                    put("ts", now)
+                }
+                writableDatabase.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
-            writableDatabase.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             writeExternalBackupSnapshot()
         }
     }
@@ -181,27 +231,33 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
     fun removeLike(artist: String, title: String) {
         val key = trackKey(artist, title)
         if (key.isBlank()) return
-        writableDatabase.delete("liked_tracks", "track_key = ?", arrayOf(key))
+        runCatching {
+            writableDatabase.delete("liked_tracks", "track_key = ?", arrayOf(key))
+        }
         writeExternalBackupSnapshot()
     }
 
     fun isLiked(artist: String, title: String): Boolean {
         val key = trackKey(artist, title)
         if (key.isBlank()) return false
-        readableDatabase.rawQuery(
-            "SELECT 1 FROM liked_tracks WHERE track_key = ? LIMIT 1",
-            arrayOf(key),
-        ).use { c ->
-            return c.moveToFirst()
-        }
+        return runCatching {
+            readableDatabase.rawQuery(
+                "SELECT 1 FROM liked_tracks WHERE track_key = ? LIMIT 1",
+                arrayOf(key),
+            ).use { c ->
+                c.moveToFirst()
+            }
+        }.getOrDefault(false)
     }
 
     fun getLikedTrackIds(): Set<String> {
         val result = mutableSetOf<String>()
-        readableDatabase.rawQuery("SELECT track_id FROM liked_tracks", null).use { c ->
-            while (c.moveToNext()) {
-                val id = c.getString(0)
-                if (!id.isNullOrBlank()) result += id
+        runCatching {
+            readableDatabase.rawQuery("SELECT track_id FROM liked_tracks", null).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0)
+                    if (!id.isNullOrBlank()) result += id
+                }
             }
         }
         return result
@@ -209,10 +265,12 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
 
     fun getLikedTrackKeys(): Set<String> {
         val result = mutableSetOf<String>()
-        readableDatabase.rawQuery("SELECT track_key FROM liked_tracks", null).use { c ->
-            while (c.moveToNext()) {
-                val key = c.getString(0)
-                if (!key.isNullOrBlank()) result += key
+        runCatching {
+            readableDatabase.rawQuery("SELECT track_key FROM liked_tracks", null).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0)
+                    if (!key.isNullOrBlank()) result += key
+                }
             }
         }
         return result
@@ -222,13 +280,15 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         val now = System.currentTimeMillis()
         insertEvent(now, "dislike_track", trackId, artist, title, 0, "")
         updateArtist(artist, deltaWeight = -2.0, dislikeInc = 1, ts = now)
-        val cv = ContentValues().apply {
-            put("track_id", trackId)
-            put("artist", artist)
-            put("title", title)
-            put("ts", now)
+        runCatching {
+            val cv = ContentValues().apply {
+                put("track_id", trackId)
+                put("artist", artist)
+                put("title", title)
+                put("ts", now)
+            }
+            writableDatabase.insertWithOnConflict("blacklist_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         }
-        writableDatabase.insertWithOnConflict("blacklist_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         writeExternalBackupSnapshot()
     }
 
@@ -238,33 +298,41 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         val key = clean.lowercase()
         val now = System.currentTimeMillis()
         insertEvent(now, "dislike_artist", "", clean, "", 0, "")
-        val cv = ContentValues().apply {
-            put("artist_key", key)
-            put("artist_display", clean)
-            put("ts", now)
+        runCatching {
+            val cv = ContentValues().apply {
+                put("artist_key", key)
+                put("artist_display", clean)
+                put("ts", now)
+            }
+            writableDatabase.insertWithOnConflict("blacklist_artists", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         }
-        writableDatabase.insertWithOnConflict("blacklist_artists", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         writeExternalBackupSnapshot()
     }
 
     fun unblacklistTrack(trackId: String) {
         if (trackId.isBlank()) return
-        writableDatabase.delete("blacklist_tracks", "track_id = ?", arrayOf(trackId))
+        runCatching {
+            writableDatabase.delete("blacklist_tracks", "track_id = ?", arrayOf(trackId))
+        }
         writeExternalBackupSnapshot()
     }
 
     fun unblacklistArtist(artistKey: String) {
         val cleanKey = artistKey.trim().lowercase()
         if (cleanKey.isBlank()) return
-        writableDatabase.delete("blacklist_artists", "artist_key = ?", arrayOf(cleanKey))
+        runCatching {
+            writableDatabase.delete("blacklist_artists", "artist_key = ?", arrayOf(cleanKey))
+        }
         writeExternalBackupSnapshot()
     }
 
     fun getBlacklistedTrackIds(): Set<String> {
         val set = mutableSetOf<String>()
-        readableDatabase.rawQuery("SELECT track_id FROM blacklist_tracks", null).use { c ->
-            while (c.moveToNext()) {
-                set += c.getString(0)
+        runCatching {
+            readableDatabase.rawQuery("SELECT track_id FROM blacklist_tracks", null).use { c ->
+                while (c.moveToNext()) {
+                    set += c.getString(0)
+                }
             }
         }
         return set
@@ -272,9 +340,11 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
 
     fun getBlacklistedArtists(): Set<String> {
         val set = mutableSetOf<String>()
-        readableDatabase.rawQuery("SELECT artist_key FROM blacklist_artists", null).use { c ->
-            while (c.moveToNext()) {
-                set += c.getString(0)
+        runCatching {
+            readableDatabase.rawQuery("SELECT artist_key FROM blacklist_artists", null).use { c ->
+                while (c.moveToNext()) {
+                    set += c.getString(0)
+                }
             }
         }
         return set
@@ -282,34 +352,36 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
 
     fun getBlacklistedEntries(): List<BlacklistedEntry> {
         val list = mutableListOf<BlacklistedEntry>()
-        readableDatabase.rawQuery(
-            "SELECT artist_key, artist_display, ts FROM blacklist_artists ORDER BY ts DESC",
-            null,
-        ).use { c ->
-            while (c.moveToNext()) {
-                val key = c.getString(0).orEmpty()
-                val display = c.getString(1).orEmpty().ifBlank { key }
-                list += BlacklistedEntry(
-                    id = key,
-                    artist = display,
-                    title = "",
-                    isArtist = true,
-                    ts = c.getLong(2),
-                )
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT artist_key, artist_display, ts FROM blacklist_artists ORDER BY ts DESC",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0).orEmpty()
+                    val display = c.getString(1).orEmpty().ifBlank { key }
+                    list += BlacklistedEntry(
+                        id = key,
+                        artist = display,
+                        title = "",
+                        isArtist = true,
+                        ts = c.getLong(2),
+                    )
+                }
             }
-        }
-        readableDatabase.rawQuery(
-            "SELECT track_id, artist, title, ts FROM blacklist_tracks ORDER BY ts DESC",
-            null,
-        ).use { c ->
-            while (c.moveToNext()) {
-                list += BlacklistedEntry(
-                    id = c.getString(0).orEmpty(),
-                    artist = c.getString(1).orEmpty(),
-                    title = c.getString(2).orEmpty(),
-                    isArtist = false,
-                    ts = c.getLong(3),
-                )
+            readableDatabase.rawQuery(
+                "SELECT track_id, artist, title, ts FROM blacklist_tracks ORDER BY ts DESC",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    list += BlacklistedEntry(
+                        id = c.getString(0).orEmpty(),
+                        artist = c.getString(1).orEmpty(),
+                        title = c.getString(2).orEmpty(),
+                        isArtist = false,
+                        ts = c.getLong(3),
+                    )
+                }
             }
         }
         return list
@@ -317,9 +389,11 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
 
     fun getArtistWeights(): Map<String, Double> {
         val map = mutableMapOf<String, Double>()
-        readableDatabase.rawQuery("SELECT artist_key, weight FROM artist_stats", null).use { c ->
-            while (c.moveToNext()) {
-                map[c.getString(0)] = c.getDouble(1)
+        runCatching {
+            readableDatabase.rawQuery("SELECT artist_key, weight FROM artist_stats", null).use { c ->
+                while (c.moveToNext()) {
+                    map[c.getString(0)] = c.getDouble(1)
+                }
             }
         }
         return map
@@ -328,28 +402,30 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
     fun getHabitScores(bucket: String = TimeBucket.current(), lookbackDays: Int = 21): Map<String, Double> {
         val since = System.currentTimeMillis() - lookbackDays * 86_400_000L
         val scores = mutableMapOf<String, Double>()
-        readableDatabase.rawQuery(
-            """
-            SELECT artist, event_type, COUNT(*)
-            FROM events
-            WHERE ts >= ? AND time_bucket = ? AND artist != ''
-            GROUP BY artist, event_type
-            """.trimIndent(),
-            arrayOf(since.toString(), bucket),
-        ).use { c ->
-            while (c.moveToNext()) {
-                val key = c.getString(0).trim().lowercase()
-                val type = c.getString(1)
-                val cnt = c.getInt(2)
-                val delta = when (type) {
-                    "like" -> cnt * 2.0
-                    "play_finish" -> cnt * 1.0
-                    "play_start" -> cnt * 0.4
-                    "skip" -> cnt * -0.8
-                    "dislike_track" -> cnt * -2.5
-                    else -> 0.0
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT artist, event_type, COUNT(*)
+                FROM events
+                WHERE ts >= ? AND time_bucket = ? AND artist != ''
+                GROUP BY artist, event_type
+                """.trimIndent(),
+                arrayOf(since.toString(), bucket),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0).trim().lowercase()
+                    val type = c.getString(1)
+                    val cnt = c.getInt(2)
+                    val delta = when (type) {
+                        "like" -> cnt * 2.0
+                        "play_finish" -> cnt * 1.0
+                        "play_start" -> cnt * 0.4
+                        "skip" -> cnt * -0.8
+                        "dislike_track" -> cnt * -2.5
+                        else -> 0.0
+                    }
+                    scores[key] = (scores[key] ?: 0.0) + delta
                 }
-                scores[key] = (scores[key] ?: 0.0) + delta
             }
         }
         return scores
@@ -357,17 +433,19 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
 
     fun getTrackPlayStats(): Map<String, Pair<Int, Long>> {
         val map = mutableMapOf<String, Pair<Int, Long>>()
-        readableDatabase.rawQuery(
-            """
-            SELECT track_id, COUNT(*), MAX(ts)
-            FROM events
-            WHERE event_type IN ('play_start', 'play_finish') AND track_id != ''
-            GROUP BY track_id
-            """.trimIndent(),
-            null,
-        ).use { c ->
-            while (c.moveToNext()) {
-                map[c.getString(0)] = c.getInt(1) to c.getLong(2)
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT track_id, COUNT(*), MAX(ts)
+                FROM events
+                WHERE event_type IN ('play_start', 'play_finish') AND track_id != ''
+                GROUP BY track_id
+                """.trimIndent(),
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    map[c.getString(0)] = c.getInt(1) to c.getLong(2)
+                }
             }
         }
         return map
@@ -375,23 +453,25 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
 
     fun getTopArtists(limit: Int = 5): List<ArtistSummary> {
         val list = mutableListOf<ArtistSummary>()
-        readableDatabase.rawQuery(
-            """
-            SELECT artist_display, weight, plays, likes, skips
-            FROM artist_stats
-            ORDER BY weight DESC, plays DESC
-            LIMIT ?
-            """.trimIndent(),
-            arrayOf(limit.toString()),
-        ).use { c ->
-            while (c.moveToNext()) {
-                list += ArtistSummary(
-                    artist = c.getString(0),
-                    weight = c.getDouble(1),
-                    plays = c.getInt(2),
-                    likes = c.getInt(3),
-                    skips = c.getInt(4),
-                )
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT artist_display, weight, plays, likes, skips
+                FROM artist_stats
+                ORDER BY weight DESC, plays DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(limit.toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    list += ArtistSummary(
+                        artist = c.getString(0),
+                        weight = c.getDouble(1),
+                        plays = c.getInt(2),
+                        likes = c.getInt(3),
+                        skips = c.getInt(4),
+                    )
+                }
             }
         }
         return list
@@ -403,81 +483,89 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         root.put("exportedAtMs", System.currentTimeMillis())
 
         val likesArr = JSONArray()
-        readableDatabase.rawQuery(
-            "SELECT track_key, track_id, artist, title, ts FROM liked_tracks ORDER BY ts DESC",
-            null,
-        ).use { c ->
-            while (c.moveToNext()) {
-                likesArr.put(
-                    JSONObject().apply {
-                        put("trackKey", c.getString(0))
-                        put("trackId", c.getString(1))
-                        put("artist", c.getString(2))
-                        put("title", c.getString(3))
-                        put("ts", c.getLong(4))
-                    }
-                )
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT track_key, track_id, artist, title, ts FROM liked_tracks ORDER BY ts DESC",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    likesArr.put(
+                        JSONObject().apply {
+                            put("trackKey", c.getString(0))
+                            put("trackId", c.getString(1))
+                            put("artist", c.getString(2))
+                            put("title", c.getString(3))
+                            put("ts", c.getLong(4))
+                        }
+                    )
+                }
             }
         }
         root.put("likedTracks", likesArr)
 
         val blTracksArr = JSONArray()
-        readableDatabase.rawQuery(
-            "SELECT track_id, artist, title, ts FROM blacklist_tracks ORDER BY ts DESC",
-            null,
-        ).use { c ->
-            while (c.moveToNext()) {
-                blTracksArr.put(
-                    JSONObject().apply {
-                        put("trackId", c.getString(0))
-                        put("artist", c.getString(1))
-                        put("title", c.getString(2))
-                        put("ts", c.getLong(3))
-                    }
-                )
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT track_id, artist, title, ts FROM blacklist_tracks ORDER BY ts DESC",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    blTracksArr.put(
+                        JSONObject().apply {
+                            put("trackId", c.getString(0))
+                            put("artist", c.getString(1))
+                            put("title", c.getString(2))
+                            put("ts", c.getLong(3))
+                        }
+                    )
+                }
             }
         }
         root.put("blacklistedTracks", blTracksArr)
 
         val blArtistsArr = JSONArray()
-        readableDatabase.rawQuery(
-            "SELECT artist_key, artist_display, ts FROM blacklist_artists ORDER BY ts DESC",
-            null,
-        ).use { c ->
-            while (c.moveToNext()) {
-                blArtistsArr.put(
-                    JSONObject().apply {
-                        put("artistKey", c.getString(0))
-                        put("artistDisplay", c.getString(1))
-                        put("ts", c.getLong(2))
-                    }
-                )
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT artist_key, artist_display, ts FROM blacklist_artists ORDER BY ts DESC",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    blArtistsArr.put(
+                        JSONObject().apply {
+                            put("artistKey", c.getString(0))
+                            put("artistDisplay", c.getString(1))
+                            put("ts", c.getLong(2))
+                        }
+                    )
+                }
             }
         }
         root.put("blacklistedArtists", blArtistsArr)
 
         val statsArr = JSONArray()
-        readableDatabase.rawQuery(
-            """
-            SELECT artist_key, artist_display, weight, plays, finishes, skips, likes, dislikes, last_ts
-            FROM artist_stats
-            """.trimIndent(),
-            null,
-        ).use { c ->
-            while (c.moveToNext()) {
-                statsArr.put(
-                    JSONObject().apply {
-                        put("artistKey", c.getString(0))
-                        put("artistDisplay", c.getString(1))
-                        put("weight", c.getDouble(2))
-                        put("plays", c.getInt(3))
-                        put("finishes", c.getInt(4))
-                        put("skips", c.getInt(5))
-                        put("likes", c.getInt(6))
-                        put("dislikes", c.getInt(7))
-                        put("lastTs", c.getLong(8))
-                    }
-                )
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT artist_key, artist_display, weight, plays, finishes, skips, likes, dislikes, last_ts
+                FROM artist_stats
+                """.trimIndent(),
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    statsArr.put(
+                        JSONObject().apply {
+                            put("artistKey", c.getString(0))
+                            put("artistDisplay", c.getString(1))
+                            put("weight", c.getDouble(2))
+                            put("plays", c.getInt(3))
+                            put("finishes", c.getInt(4))
+                            put("skips", c.getInt(5))
+                            put("likes", c.getInt(6))
+                            put("dislikes", c.getInt(7))
+                            put("lastTs", c.getLong(8))
+                        }
+                    )
+                }
             }
         }
         root.put("artistStats", statsArr)
@@ -601,18 +689,20 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         durationSec: Int,
         extra: String,
     ) {
-        val hour = Calendar.getInstance().apply { timeInMillis = ts }.get(Calendar.HOUR_OF_DAY)
-        val cv = ContentValues().apply {
-            put("ts", ts)
-            put("time_bucket", TimeBucket.bucketForHour(hour))
-            put("event_type", type)
-            put("track_id", trackId)
-            put("artist", artist)
-            put("title", title)
-            put("duration_sec", durationSec)
-            put("extra", extra)
+        runCatching {
+            val hour = Calendar.getInstance().apply { timeInMillis = ts }.get(Calendar.HOUR_OF_DAY)
+            val cv = ContentValues().apply {
+                put("ts", ts)
+                put("time_bucket", TimeBucket.bucketForHour(hour))
+                put("event_type", type)
+                put("track_id", trackId)
+                put("artist", artist)
+                put("title", title)
+                put("duration_sec", durationSec)
+                put("extra", extra)
+            }
+            writableDatabase.insert("events", null, cv)
         }
-        writableDatabase.insert("events", null, cv)
     }
 
     private fun updateArtist(
@@ -628,53 +718,55 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         val clean = artist.trim()
         if (clean.isEmpty()) return
         val key = clean.lowercase()
-        val db = writableDatabase
+        runCatching {
+            val db = writableDatabase
 
-        db.beginTransaction()
-        try {
-            var curWeight = 0.0
-            var curPlays = 0
-            var curFinishes = 0
-            var curSkips = 0
-            var curLikes = 0
-            var curDislikes = 0
-            var exists = false
+            db.beginTransaction()
+            try {
+                var curWeight = 0.0
+                var curPlays = 0
+                var curFinishes = 0
+                var curSkips = 0
+                var curLikes = 0
+                var curDislikes = 0
+                var exists = false
 
-            db.rawQuery(
-                "SELECT weight, plays, finishes, skips, likes, dislikes FROM artist_stats WHERE artist_key = ?",
-                arrayOf(key),
-            ).use { c ->
-                if (c.moveToFirst()) {
-                    exists = true
-                    curWeight = c.getDouble(0)
-                    curPlays = c.getInt(1)
-                    curFinishes = c.getInt(2)
-                    curSkips = c.getInt(3)
-                    curLikes = c.getInt(4)
-                    curDislikes = c.getInt(5)
+                db.rawQuery(
+                    "SELECT weight, plays, finishes, skips, likes, dislikes FROM artist_stats WHERE artist_key = ?",
+                    arrayOf(key),
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        exists = true
+                        curWeight = c.getDouble(0)
+                        curPlays = c.getInt(1)
+                        curFinishes = c.getInt(2)
+                        curSkips = c.getInt(3)
+                        curLikes = c.getInt(4)
+                        curDislikes = c.getInt(5)
+                    }
                 }
-            }
 
-            val nextWeight = (curWeight + deltaWeight).coerceIn(-15.0, 30.0)
-            val cv = ContentValues().apply {
-                put("artist_key", key)
-                put("artist_display", clean)
-                put("weight", nextWeight)
-                put("plays", curPlays + playInc)
-                put("finishes", curFinishes + finishInc)
-                put("skips", curSkips + skipInc)
-                put("likes", curLikes + likeInc)
-                put("dislikes", curDislikes + dislikeInc)
-                put("last_ts", ts)
+                val nextWeight = (curWeight + deltaWeight).coerceIn(-15.0, 30.0)
+                val cv = ContentValues().apply {
+                    put("artist_key", key)
+                    put("artist_display", clean)
+                    put("weight", nextWeight)
+                    put("plays", curPlays + playInc)
+                    put("finishes", curFinishes + finishInc)
+                    put("skips", curSkips + skipInc)
+                    put("likes", curLikes + likeInc)
+                    put("dislikes", curDislikes + dislikeInc)
+                    put("last_ts", ts)
+                }
+                if (exists) {
+                    db.update("artist_stats", cv, "artist_key = ?", arrayOf(key))
+                } else {
+                    db.insert("artist_stats", null, cv)
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
-            if (exists) {
-                db.update("artist_stats", cv, "artist_key = ?", arrayOf(key))
-            } else {
-                db.insert("artist_stats", null, cv)
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
@@ -707,6 +799,7 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         private const val PREFS_NAME = "maks_memory_prefs"
         private const val KEY_INITIAL_LIKES_SEEDED = "initial_likes_seeded_v1"
         private const val BACKUP_JSON_NAME = "maks_memory_backup.json"
+        private const val ASSETS_LIKED_TRACKS_PATH = "config/liked_tracks.json"
 
         private val INITIAL_SEED_LIKES = listOf(
             "Король и Шут" to "Кукла колдуна",

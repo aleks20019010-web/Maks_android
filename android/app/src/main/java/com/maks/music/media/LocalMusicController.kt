@@ -101,6 +101,7 @@ class LocalMusicController(
     private var currentWaveSettings: WaveSettings = WaveSettings()
     private var progressJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var waveBuildJob: Job? = null
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -179,10 +180,6 @@ class LocalMusicController(
         player = null
     }
 
-    /**
-     * Возвращает актуальный список треков: из сканера, из UI-состояния или через внеочередное сканирование,
-     * если список ещё пуст (например, при холодном старте до открытия экрана медиатеки).
-     */
     private fun ensureTracksLoaded(forceScan: Boolean = false): List<LocalTrack> {
         if (!forceScan) {
             val fromScanner = scanner.allTracks()
@@ -299,7 +296,7 @@ class LocalMusicController(
             genreFilter = currentWaveSettings.genreFilter,
             currentQueue = { queue },
             currentIndex = { currentIndex },
-            localTracksProvider = { ensureTracksLoaded() },
+            localTracksProvider = { scanner.allTracks().ifEmpty { _uiState.value.allTracks } },
             blacklistedIdsProvider = { runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet()) },
             onInsertNextTrack = { insertAt, track ->
                 scope.launch(Dispatchers.Main) {
@@ -316,28 +313,23 @@ class LocalMusicController(
         )
     }
 
-    private fun rebuildWaveTailAfterSkip() {
+    private fun gentleAdjustQueueAfterSkip(skippedTrack: LocalTrack) {
         if (!isWaveMode || currentIndex < 0 || currentIndex >= queue.lastIndex) return
-        val pool = ensureTracksLoaded()
-        if (pool.isEmpty()) return
+        val skippedArtist = skippedTrack.artist.trim().lowercase()
+        if (skippedArtist.isEmpty()) return
+
         val playedAndCurrent = queue.take(currentIndex + 1)
-        val remainingCount = (queue.size - playedAndCurrent.size).coerceAtLeast(10)
-        val freshTail = runCatching {
-            waveEngine.buildWaveQueue(
-                allTracks = pool,
-                settings = currentWaveSettings,
-                size = remainingCount,
-            )
-        }.getOrDefault(emptyList())
-        if (freshTail.isNotEmpty()) {
-            val usedIds = playedAndCurrent.map { it.id }.toSet()
-            val filteredTail = freshTail.filterNot { it.id in usedIds }
-            if (filteredTail.isNotEmpty()) {
-                queue = playedAndCurrent + filteredTail
-                originalQueue = queue
-                waveEngine.coordinator.registerQueueTracks(queue)
-                _uiState.update { it.copy(queue = queue) }
-            }
+        val upcoming = queue.drop(currentIndex + 1).toMutableList()
+        if (upcoming.size <= 1) return
+
+        val conflicting = upcoming.filter { it.artist.trim().lowercase() == skippedArtist }
+        if (conflicting.isNotEmpty()) {
+            upcoming.removeAll(conflicting)
+            upcoming.addAll(conflicting)
+            queue = playedAndCurrent + upcoming
+            originalQueue = queue
+            waveEngine.coordinator.registerQueueTracks(queue)
+            _uiState.update { it.copy(queue = queue) }
         }
     }
 
@@ -345,31 +337,79 @@ class LocalMusicController(
         playWave(WaveSettings(languageFilter = languageFilter))
 
     fun playWave(settings: WaveSettings): Boolean {
-        val pool = ensureTracksLoaded()
-        if (pool.isEmpty()) return false
-
-        if (settings.character == WaveCharacter.FAVORITES) {
-            runCatching { memoryDb.seedInitialLikesIfNeeded() }
-            scope.launch(Dispatchers.IO) {
-                runCatching { syncYandexLikesToLocal() }
-            }
-        }
+        val cachedPool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
         currentWaveSettings = settings
         isWaveMode = true
         yandexBridge.resetWaveSession()
         waveEngine.resetSessionFeedback()
         waveEngine.coordinator.startNewWave(settings)
-        val list = runCatching {
-            waveEngine.buildWaveQueue(pool, settings)
-        }.getOrDefault(emptyList()).ifEmpty {
-            if (settings.character == WaveCharacter.FAVORITES) emptyList() else pool.shuffled().take(30)
-        }
-        if (list.isEmpty()) return false
         _uiState.update { it.copy(waveSettings = settings) }
-        startQueue(list, settings.displayLabel())
-        waveEngine.coordinator.registerQueueTracks(queue)
-        triggerWavePrefetchIfNeeded()
-        return true
+
+        val quickList = if (cachedPool.isNotEmpty()) {
+            runCatching {
+                waveEngine.buildQuickStartQueue(cachedPool, settings, initialCount = 3)
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        if (quickList.isNotEmpty()) {
+            startQueue(quickList, settings.displayLabel())
+            waveEngine.coordinator.registerQueueTracks(queue)
+        }
+
+        waveBuildJob?.cancel()
+        waveBuildJob = scope.launch(Dispatchers.IO) {
+            if (settings.character == WaveCharacter.FAVORITES) {
+                runCatching {
+                    memoryDb.seedInitialLikesIfNeeded()
+                    syncYandexLikesToLocal()
+                }
+            }
+            val pool = if (cachedPool.isNotEmpty()) cachedPool else ensureTracksLoaded()
+            if (pool.isEmpty()) return@launch
+
+            val seedIds = quickList.map { it.id }.toSet()
+            val tail = runCatching {
+                waveEngine.buildWaveQueue(
+                    allTracks = pool,
+                    settings = settings,
+                    size = (30 - quickList.size).coerceAtLeast(10),
+                    excludeTrackIds = seedIds,
+                )
+            }.getOrDefault(emptyList())
+
+            withContext(Dispatchers.Main) {
+                if (!isWaveMode) return@withContext
+                if (quickList.isEmpty()) {
+                    val full = if (tail.isNotEmpty()) {
+                        tail
+                    } else {
+                        runCatching { waveEngine.buildWaveQueue(pool, settings, size = 30) }
+                            .getOrDefault(emptyList())
+                            .ifEmpty {
+                                if (settings.character == WaveCharacter.FAVORITES) emptyList()
+                                else pool.shuffled().take(30)
+                            }
+                    }
+                    if (full.isNotEmpty()) {
+                        startQueue(full, settings.displayLabel())
+                        waveEngine.coordinator.registerQueueTracks(queue)
+                        triggerWavePrefetchIfNeeded()
+                    }
+                } else if (tail.isNotEmpty()) {
+                    val existingIds = queue.map { it.id }.toSet()
+                    val merged = queue + tail.filterNot { it.id in existingIds }
+                    queue = merged
+                    originalQueue = merged
+                    waveEngine.coordinator.registerQueueTracks(queue)
+                    _uiState.update { it.copy(queue = queue) }
+                    triggerWavePrefetchIfNeeded()
+                }
+            }
+        }
+
+        return quickList.isNotEmpty() || cachedPool.isNotEmpty() || true
     }
 
     fun playArtist(artist: String): Boolean {
@@ -532,7 +572,7 @@ class LocalMusicController(
                 }
                 if (isWaveMode) {
                     waveEngine.recordSessionSkip(current, ratio)
-                    rebuildWaveTailAfterSkip()
+                    gentleAdjustQueueAfterSkip(current)
                 }
                 val appraisal = appraisalPolicy.onTrackSkipped(current.artist)
                 if (appraisal.shouldReact) {
@@ -611,6 +651,7 @@ class LocalMusicController(
     }
 
     fun stop() {
+        waveBuildJob?.cancel()
         player?.stop()
         ducking.setCrossfadeImmediate(1.0f)
         _uiState.update { it.copy(isPlaying = false, positionMs = 0L) }

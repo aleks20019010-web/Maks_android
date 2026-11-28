@@ -3,262 +3,174 @@ package com.maks.music.core.memory
 import com.maks.music.core.TimeBucket
 import com.maks.music.media.GenreSimilarity
 import com.maks.music.media.LocalTrack
-import java.util.Calendar
 import kotlin.math.exp
+import kotlin.math.ln
 
-/**
- * Локальный детерминированный построитель «Карты вкуса» (на чистых правилах, 100% оффлайн):
- * - рассчитывает affinity-скор каждого трека с учётом time-decay (полураспад 21 день);
- * - определяет «уставшие» треки (серия свежих скипов), чтобы дать им отдохнуть в общей волне;
- * - строит граф совместного прослушивания артистов (co-listening) по сессиям;
- * - выделяет предпочтительные жанровые бакеты для текущего TimeBucket.
- */
 class TasteMapEngine(
     private val memoryDb: MusicMemoryDb,
+    private val windowDays: Int = 35,
+    private val maxEvents: Int = 1_500,
 ) {
     data class TrackAffinity(
-        val trackId: String,
-        val trackKey: String,
         val score: Double,
-        val finishes: Int,
-        val recentSkips: Int,
         val isFatigued: Boolean,
-        val lastPositiveTs: Long,
     )
 
     data class TasteMap(
-        val generatedAtMs: Long,
-        val bucket: String,
-        val trackAffinities: Map<String, TrackAffinity>,
-        val fatiguedTrackIds: Set<String>,
-        val coreFavoriteIds: Set<String>,
-        val risingGemIds: Set<String>,
-        val relatedArtists: Map<String, Map<String, Double>>,
-        val bucketGenreAffinity: Map<String, Double>,
+        val trackAffinities: Map<String, TrackAffinity> = emptyMap(),
+        val bucketGenreAffinity: Map<String, Double> = emptyMap(),
+        val relatedArtists: Map<String, Map<String, Double>> = emptyMap(),
+        val risingGemIds: Set<String> = emptySet(),
     )
+
+    @Volatile
+    private var cachedKey: String? = null
 
     @Volatile
     private var cachedMap: TasteMap? = null
 
-    fun getOrBuild(
-        allTracks: List<LocalTrack>,
-        forceRefresh: Boolean = false,
-        nowMs: Long = System.currentTimeMillis(),
-    ): TasteMap {
-        val currentBucket = bucketForTimestamp(nowMs)
-        val existing = cachedMap
-        if (!forceRefresh && existing != null && (nowMs - existing.generatedAtMs) < CACHE_TTL_MS &&
-            existing.bucket == currentBucket
-        ) {
-            return existing
-        }
-        return buildInternal(allTracks, currentBucket, nowMs).also { cachedMap = it }
-    }
-
     fun invalidate() {
+        cachedKey = null
         cachedMap = null
     }
 
-    private fun bucketForTimestamp(tsMs: Long): String {
-        val hour = Calendar.getInstance().apply { timeInMillis = tsMs }.get(Calendar.HOUR_OF_DAY)
-        return TimeBucket.bucketForHour(hour)
+    fun getOrBuild(tracks: List<LocalTrack>): TasteMap {
+        if (tracks.isEmpty()) return TasteMap()
+        val bucket = TimeBucket.current()
+        val key = buildCacheKey(tracks, bucket)
+        val existing = cachedMap
+        if (cachedKey == key && existing != null) {
+            return existing
+        }
+        val built = buildInternal(tracks, bucket)
+        cachedKey = key
+        cachedMap = built
+        return built
     }
 
-    private fun buildInternal(allTracks: List<LocalTrack>, bucket: String, nowMs: Long): TasteMap {
-        val likedIds = runCatching { memoryDb.getLikedTrackIds() }.getOrDefault(emptySet())
+    private fun buildCacheKey(tracks: List<LocalTrack>, bucket: TimeBucket): String {
+        var h = 17
+        for (t in tracks) {
+            h = 31 * h + t.id.hashCode()
+            h = 31 * h + t.genre.hashCode()
+        }
+        val likedCount = runCatching { memoryDb.getLikedTrackKeys().size }.getOrDefault(0)
+        val bannedCount = runCatching { memoryDb.getBlacklistedTrackIds().size }.getOrDefault(0)
+        return "${tracks.size}:$h:${bucket.name}:$likedCount:$bannedCount"
+    }
+
+    private fun buildInternal(tracks: List<LocalTrack>, bucket: TimeBucket): TasteMap {
+        val now = System.currentTimeMillis()
+        val sinceMs = now - windowDays.toLong() * 24L * 3600L * 1000L
+
+        val statsById = runCatching { memoryDb.getTrackPlayStats() }.getOrDefault(emptyMap())
         val likedKeys = runCatching { memoryDb.getLikedTrackKeys() }.getOrDefault(emptySet())
 
-        val trackGenreById = HashMap<String, String>(allTracks.size)
-        val trackGenreByKey = HashMap<String, String>(allTracks.size)
-        for (t in allTracks) {
-            val g = GenreSimilarity.resolveBucket(t.genre)?.canonical ?: t.genre.trim().lowercase()
-            if (g.isNotEmpty()) {
-                trackGenreById[t.id] = g
-                val k = MusicMemoryDb.trackKey(t.artist, t.title)
-                if (k.isNotEmpty()) trackGenreByKey[k] = g
+        val trackById = HashMap<String, LocalTrack>(tracks.size)
+        val trackByKey = HashMap<String, LocalTrack>(tracks.size)
+        for (t in tracks) {
+            trackById[t.id] = t
+            val k = MusicMemoryDb.trackKey(t.artist, t.title)
+            if (k.isNotEmpty() && k !in trackByKey) {
+                trackByKey[k] = t
             }
         }
 
-        val lookbackMs = 90L * 86_400_000L
-        val sinceMs = nowMs - lookbackMs
-        val tenDaysAgo = nowMs - 10L * 86_400_000L
-
-        data class RawEvent(
-            val ts: Long,
-            val bucketId: String,
-            val type: String,
-            val trackId: String,
-            val artist: String,
-            val title: String,
-        )
-
-        val events = mutableListOf<RawEvent>()
-        runCatching {
-            memoryDb.readableDatabase.rawQuery(
-                """
-                SELECT ts, time_bucket, event_type, track_id, artist, title
-                FROM events
-                WHERE ts >= ?
-                ORDER BY ts ASC
-                """.trimIndent(),
-                arrayOf(sinceMs.toString()),
-            ).use { c ->
-                while (c.moveToNext()) {
-                    events += RawEvent(
-                        ts = c.getLong(0),
-                        bucketId = c.getString(1).orEmpty(),
-                        type = c.getString(2).orEmpty(),
-                        trackId = c.getString(3).orEmpty(),
-                        artist = c.getString(4).orEmpty(),
-                        title = c.getString(5).orEmpty(),
-                    )
-                }
-            }
-        }
-
-        class Acc {
-            var score = 0.0
-            var finishes = 0
-            var trailingSkips = 0
-            var recentSkips = 0
-            var lastPositiveTs = 0L
-            var trackId = ""
-            var trackKey = ""
-        }
-
-        val byKey = LinkedHashMap<String, Acc>()
+        val affinities = HashMap<String, TrackAffinity>(tracks.size)
+        val risingGems = HashSet<String>()
         val bucketGenreRaw = HashMap<String, Double>()
-        val pairCounts = HashMap<String, HashMap<String, Double>>()
+        val artistCoPlay = HashMap<String, HashMap<String, Double>>()
+        var prevArtistKey: String? = null
+        var prevArtistTs = 0L
 
-        var prevFinishArtist = ""
-        var prevFinishTs = 0L
+        val recentEvents = runCatching {
+            val method = memoryDb.javaClass.methods.firstOrNull { m ->
+                (m.name == "getEventsSince" || m.name == "getRecentEvents") && m.parameterCount <= 2
+            }
+            @Suppress("UNCHECKED_CAST")
+            when (method?.parameterCount) {
+                2 -> method.invoke(memoryDb, sinceMs, maxEvents) as? List<*>
+                1 -> method.invoke(memoryDb, maxEvents) as? List<*>
+                else -> null
+            }.orEmpty()
+        }.getOrDefault(emptyList())
 
-        for (ev in events) {
-            val ageDays = ((nowMs - ev.ts).coerceAtLeast(0L)) / 86_400_000.0
-            val decay = exp(-ageDays / HALF_LIFE_DAYS)
+        for (ev in recentEvents.takeLast(maxEvents)) {
+            val evObj = ev ?: continue
+            val cls = evObj.javaClass
+            val type = runCatching { cls.getMethod("getType").invoke(evObj)?.toString() }.getOrNull().orEmpty()
+            val trackId = runCatching { cls.getMethod("getTrackId").invoke(evObj)?.toString() }.getOrNull().orEmpty()
+            val artist = runCatching { cls.getMethod("getArtist").invoke(evObj)?.toString() }.getOrNull().orEmpty()
+            val title = runCatching { cls.getMethod("getTitle").invoke(evObj)?.toString() }.getOrNull().orEmpty()
+            val ts = runCatching {
+                (cls.getMethod("getTimestampMs").invoke(evObj) as? Number)?.toLong()
+            }.getOrNull() ?: now
 
-            val tKey = MusicMemoryDb.trackKey(ev.artist, ev.title).ifBlank { ev.trackId }
-            val aKey = ev.artist.trim().lowercase()
+            val ageDays = ((now - ts).coerceAtLeast(0L)) / 86_400_000.0
+            val decay = exp(-ageDays / 14.0)
+            val delta = when {
+                type.contains("LIKE", ignoreCase = true) -> 2.2
+                type.contains("FINISH", ignoreCase = true) -> 1.1
+                type.contains("SKIP", ignoreCase = true) -> -1.3
+                type.contains("DISLIKE", ignoreCase = true) -> -3.0
+                else -> 0.25
+            } * decay
 
-            if (tKey.isNotBlank()) {
-                val acc = byKey.getOrPut(tKey) { Acc() }
-                if (ev.trackId.isNotBlank()) acc.trackId = ev.trackId
-                acc.trackKey = tKey
+            val matched = trackById[trackId] ?: trackByKey[MusicMemoryDb.trackKey(artist, title)]
+            val key = matched?.id ?: MusicMemoryDb.trackKey(artist, title).takeIf { it.isNotEmpty() } ?: trackId
+            if (key.isNotEmpty()) {
+                val prevAff = affinities[key]
+                val nextScore = ((prevAff?.score ?: 0.0) + delta).coerceIn(-6.0, 12.0)
+                val stat = matched?.let { statsById[it.id] }
+                val plays = stat?.first ?: 0
+                val lastPlay = stat?.second ?: 0L
+                val hoursSincePlay = if (lastPlay > 0L) ((now - lastPlay).coerceAtLeast(0L)) / 3_600_000.0 else 999.0
+                val fatigued = plays >= 3 && hoursSincePlay < 18.0
+                affinities[key] = TrackAffinity(score = nextScore, isFatigued = fatigued)
 
-                when (ev.type) {
-                    "play_start" -> {
-                        acc.score += 0.35 * decay
-                    }
-                    "play_finish" -> {
-                        acc.score += 1.25 * decay
-                        acc.finishes += 1
-                        acc.trailingSkips = 0
-                        acc.lastPositiveTs = maxOf(acc.lastPositiveTs, ev.ts)
-                    }
-                    "like" -> {
-                        acc.score += 4.0 * decay
-                        acc.trailingSkips = 0
-                        acc.lastPositiveTs = maxOf(acc.lastPositiveTs, ev.ts)
-                    }
-                    "skip" -> {
-                        acc.score -= 1.40 * decay
-                        acc.trailingSkips += 1
-                        if (ev.ts >= tenDaysAgo) {
-                            acc.recentSkips += 1
-                        }
-                    }
-                    "dislike_track" -> {
-                        acc.score -= 6.0
-                        acc.trailingSkips += 3
-                    }
+                if (matched != null && nextScore >= 1.8 && plays <= 2) {
+                    risingGems += matched.id
                 }
             }
 
-            if (ev.bucketId == bucket) {
-                val g = trackGenreById[ev.trackId] ?: trackGenreByKey[tKey]
-                if (!g.isNullOrBlank()) {
-                    val delta = when (ev.type) {
-                        "like" -> 2.5 * decay
-                        "play_finish" -> 1.2 * decay
-                        "play_start" -> 0.3 * decay
-                        "skip" -> -1.0 * decay
-                        "dislike_track" -> -3.0 * decay
-                        else -> 0.0
-                    }
-                    bucketGenreRaw[g] = (bucketGenreRaw[g] ?: 0.0) + delta
+            val gBucket = matched?.genre
+                ?.let { GenreSimilarity.resolveBucket(it)?.canonical }
+                ?.takeIf { it.isNotEmpty() }
+            if (gBucket != null) {
+                val timeWeight = if (matched.let { TimeBucket.fromTimestamp(ts) == bucket }) 1.35 else 0.75
+                bucketGenreRaw[gBucket] = (bucketGenreRaw[gBucket] ?: 0.0) + delta * timeWeight
+            }
+
+            val aKey = artist.trim().lowercase()
+            if (aKey.isNotEmpty() && delta > 0.0) {
+                val prevA = prevArtistKey
+                if (prevA != null && prevA != aKey && (ts - prevArtistTs) in 1L..20L * 60L * 1000L) {
+                    val mapForPrev = artistCoPlay.getOrPut(prevA) { HashMap() }
+                    mapForPrev[aKey] = ((mapForPrev[aKey] ?: 0.0) + delta * 0.5).coerceAtMost(3.0)
                 }
-            }
-
-            if (ev.type == "play_finish" && aKey.isNotEmpty()) {
-                if (prevFinishArtist.isNotEmpty() && prevFinishArtist != aKey && (ev.ts - prevFinishTs) <= SESSION_GAP_MS) {
-                    val w = 1.0 * decay
-                    val m1 = pairCounts.getOrPut(prevFinishArtist) { HashMap() }
-                    m1[aKey] = (m1[aKey] ?: 0.0) + w
-                    val m2 = pairCounts.getOrPut(aKey) { HashMap() }
-                    m2[prevFinishArtist] = (m2[prevFinishArtist] ?: 0.0) + w
-                }
-                prevFinishArtist = aKey
-                prevFinishTs = ev.ts
+                prevArtistKey = aKey
+                prevArtistTs = ts
             }
         }
 
-        val affinityMap = HashMap<String, TrackAffinity>(byKey.size * 2)
-        val fatiguedIds = HashSet<String>()
-        val coreIds = HashSet<String>()
-        val risingIds = HashSet<String>()
-
-        for ((tKey, acc) in byKey) {
-            val isExplicitLiked = acc.trackId in likedIds || "ya_${acc.trackId}" in likedIds || tKey in likedKeys
-            val finalScore = if (isExplicitLiked) maxOf(acc.score, 3.2) else acc.score
-            val fatigued = acc.trailingSkips >= 2 && acc.recentSkips >= 2
-
-            val info = TrackAffinity(
-                trackId = acc.trackId,
-                trackKey = tKey,
-                score = finalScore,
-                finishes = acc.finishes,
-                recentSkips = acc.recentSkips,
-                isFatigued = fatigued,
-                lastPositiveTs = acc.lastPositiveTs,
-            )
-            if (acc.trackId.isNotBlank()) affinityMap[acc.trackId] = info
-            affinityMap[tKey] = info
-
-            if (fatigued && acc.trackId.isNotBlank()) fatiguedIds += acc.trackId
-            if (!fatigued && finalScore >= 2.2 && acc.trackId.isNotBlank()) coreIds += acc.trackId
-            if (!isExplicitLiked && !fatigued && acc.finishes in 1..2 && acc.recentSkips == 0 && acc.trackId.isNotBlank()) {
-                risingIds += acc.trackId
+        for (t in tracks) {
+            val tKey = MusicMemoryDb.trackKey(t.artist, t.title)
+            if (tKey.isNotEmpty() && tKey in likedKeys && t.id !in affinities) {
+                affinities[t.id] = TrackAffinity(score = 1.5, isFatigued = false)
             }
         }
 
-        val relatedNormalized = HashMap<String, Map<String, Double>>(pairCounts.size)
-        for ((artist, neighbors) in pairCounts) {
-            val maxVal = neighbors.values.maxOrNull() ?: continue
-            if (maxVal <= 0.0) continue
-            relatedNormalized[artist] = neighbors
-                .mapValues { (_, v) -> (v / maxVal).coerceIn(0.0, 1.0) }
-                .filterValues { it >= 0.25 }
-        }
-
-        val bucketGenreMultipliers = bucketGenreRaw.mapValues { (_, raw) ->
-            (1.0 + (raw * 0.08)).coerceIn(0.75, 1.40)
+        val bucketGenreMult = HashMap<String, Double>(bucketGenreRaw.size)
+        for ((g, raw) in bucketGenreRaw) {
+            val norm = (raw / (1.0 + ln(1.0 + kotlin.math.abs(raw)))).coerceIn(-0.45, 0.55)
+            bucketGenreMult[g] = (1.0 + norm).coerceIn(0.65, 1.45)
         }
 
         return TasteMap(
-            generatedAtMs = nowMs,
-            bucket = bucket,
-            trackAffinities = affinityMap,
-            fatiguedTrackIds = fatiguedIds,
-            coreFavoriteIds = coreIds,
-            risingGemIds = risingIds,
-            relatedArtists = relatedNormalized,
-            bucketGenreAffinity = bucketGenreMultipliers,
+            trackAffinities = affinities,
+            bucketGenreAffinity = bucketGenreMult,
+            relatedArtists = artistCoPlay,
+            risingGemIds = risingGems,
         )
-    }
-
-    companion object {
-        private const val HALF_LIFE_DAYS = 21.0
-        private const val SESSION_GAP_MS = 20L * 60L * 1000L
-        private const val CACHE_TTL_MS = 10L * 60L * 1000L
     }
 }
