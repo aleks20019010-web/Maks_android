@@ -103,6 +103,7 @@ class LocalMusicController(
     private var progressJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var waveBuildJob: Job? = null
+    private var likedActionJob: Job? = null
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -121,17 +122,22 @@ class LocalMusicController(
     }
 
     fun initLikedAtStartup() {
-        val entries = loadCombinedLikedEntries()
-        if (entries.isNotEmpty()) {
-            _uiState.update { it.copy(likedEntries = entries) }
-        }
         scope.launch(Dispatchers.IO) {
             runCatching { memoryDb.seedInitialLikesIfNeeded() }
             val updated = loadCombinedLikedEntries()
+            val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val matchedIds = computeMatchedLikedIds(pool, updated)
             withContext(Dispatchers.Main) {
-                if (updated.isNotEmpty()) {
-                    _uiState.update { it.copy(likedEntries = updated) }
+                val cur = currentTrack()
+                val curLiked = cur != null && (cur.id in matchedIds || isTrackInLikedEntries(cur, updated))
+                _uiState.update {
+                    it.copy(
+                        likedEntries = updated,
+                        likedTrackIds = it.likedTrackIds + matchedIds,
+                        isCurrentLiked = it.isCurrentLiked || curLiked,
+                    )
                 }
+                if (curLiked) onLikeStateChanged?.invoke(true)
             }
         }
     }
@@ -161,6 +167,68 @@ class LocalMusicController(
             }
         }
         return result
+    }
+
+    private fun isTrackInLikedEntries(
+        track: LocalTrack,
+        entries: List<MusicMemoryDb.LikedSeedEntry>,
+    ): Boolean {
+        val directKey = MusicMemoryDb.trackKey(track.artist, track.title)
+        val swappedKey = MusicMemoryDb.trackKey(track.title, track.artist)
+        val titleOnlyKey = MusicMemoryDb.trackKey("", track.title)
+        for (e in entries) {
+            if (e.trackId.isNotBlank() && (track.id == e.trackId || track.id == "ya_${e.trackId}")) {
+                return true
+            }
+            val eKey = MusicMemoryDb.trackKey(e.artist, e.title)
+            if (eKey.isNotBlank() && (eKey == directKey || eKey == swappedKey)) {
+                return true
+            }
+            if (titleOnlyKey.isNotBlank() && MusicMemoryDb.trackKey("", e.title) == titleOnlyKey && e.artist.isNotBlank()) {
+                val normArtist = e.artist.lowercase().replace('ё', 'е').trim()
+                val trackFull = "${track.artist} ${track.title}".lowercase().replace('ё', 'е')
+                if (normArtist.length >= 3 && trackFull.contains(normArtist)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun computeMatchedLikedIds(
+        pool: List<LocalTrack>,
+        entries: List<MusicMemoryDb.LikedSeedEntry>,
+    ): Set<String> {
+        if (pool.isEmpty()) return emptySet()
+        val likedIds = runCatching { memoryDb.getLikedTrackIds() }.getOrDefault(emptySet())
+        val likedKeys = runCatching { memoryDb.getLikedTrackKeys() }.getOrDefault(emptySet()).toMutableSet()
+        val entryIds = HashSet<String>(entries.size * 2)
+
+        for (e in entries) {
+            val k = MusicMemoryDb.trackKey(e.artist, e.title)
+            if (k.isNotBlank()) likedKeys += k
+            if (e.trackId.isNotBlank()) {
+                entryIds += e.trackId
+                entryIds += "ya_${e.trackId}"
+            }
+        }
+
+        val matched = HashSet<String>()
+        for (track in pool) {
+            val directKey = MusicMemoryDb.trackKey(track.artist, track.title)
+            val swappedKey = MusicMemoryDb.trackKey(track.title, track.artist)
+            if (
+                track.id in likedIds ||
+                "ya_${track.id}" in likedIds ||
+                track.id in entryIds ||
+                (directKey.isNotBlank() && directKey in likedKeys) ||
+                (swappedKey.isNotBlank() && swappedKey in likedKeys) ||
+                isTrackInLikedEntries(track, entries)
+            ) {
+                matched += track.id
+            }
+        }
+        return matched
     }
 
     private fun ensurePlaybackServiceStarted() {
@@ -281,21 +349,12 @@ class LocalMusicController(
             runCatching { memoryDb.seedInitialLikesIfNeeded() }
             runCatching { syncYandexLikesToLocal() }
             val list = scanner.scan()
-            val likedIds = runCatching { memoryDb.getLikedTrackIds() }.getOrDefault(emptySet())
-            val likedKeys = runCatching { memoryDb.getLikedTrackKeys() }.getOrDefault(emptySet())
             val entries = loadCombinedLikedEntries()
-            val matched = list
-                .filter { track ->
-                    track.id in likedIds ||
-                        "ya_${track.id}" in likedIds ||
-                        MusicMemoryDb.trackKey(track.artist, track.title) in likedKeys
-                }
-                .map { it.id }
-                .toSet()
+            val matched = computeMatchedLikedIds(list, entries)
             Triple(list, matched, entries)
         }
         val cur = currentTrack()
-        val likedNow = cur?.id in matchedLikedIds
+        val likedNow = cur != null && (cur.id in matchedLikedIds || isTrackInLikedEntries(cur, combinedEntries))
         _uiState.update {
             it.copy(
                 libraryCount = scanned.size,
@@ -506,96 +565,113 @@ class LocalMusicController(
         return list.first()
     }
 
-    private fun resolveLikedLocalTracks(pool: List<LocalTrack>): List<LocalTrack> {
-        if (pool.isEmpty()) return emptyList()
-        val likedIds = runCatching { memoryDb.getLikedTrackIds() }.getOrDefault(emptySet())
-        val likedKeys = runCatching { memoryDb.getLikedTrackKeys() }.getOrDefault(emptySet()).toMutableSet()
-        val entries = _uiState.value.likedEntries.ifEmpty { loadCombinedLikedEntries() }
-
-        for (entry in entries) {
-            val k = MusicMemoryDb.trackKey(entry.artist, entry.title)
-            if (k.isNotBlank()) likedKeys += k
-        }
-
-        val allAllowedIds = likedIds + entries.mapNotNull { e ->
-            e.trackId.takeIf { it.isNotBlank() }?.let { listOf(it, "ya_$it") }
-        }.flatten()
-
-        return pool.filter { track ->
-            val tKey = MusicMemoryDb.trackKey(track.artist, track.title)
-            track.id in allAllowedIds ||
-                "ya_${track.id}" in allAllowedIds ||
-                (tKey.isNotBlank() && tKey in likedKeys)
-        }
-    }
-
+    /**
+     * Кнопка «Избранное»: без блокировки UI-потока находит все лайкнутые треки и запускает их вперемешку.
+     */
     fun playFavoritesShuffled(): Boolean {
         isWaveMode = false
         yandexBridge.resetWaveSession()
-        runCatching { memoryDb.seedInitialLikesIfNeeded() }
 
-        val initialPool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
-        val matched = resolveLikedLocalTracks(initialPool)
-        if (matched.isNotEmpty()) {
-            startQueue(matched.shuffled(), "Избранное")
-            return true
-        }
-
-        scope.launch(Dispatchers.IO) {
-            val scanned = ensureTracksLoaded()
-            val foundAfterScan = resolveLikedLocalTracks(scanned)
-            if (foundAfterScan.isNotEmpty()) {
+        likedActionJob?.cancel()
+        likedActionJob = scope.launch(Dispatchers.IO) {
+            val pool = ensureTracksLoaded()
+            val entries = _uiState.value.likedEntries.ifEmpty { loadCombinedLikedEntries() }
+            val matchedIds = computeMatchedLikedIds(pool, entries)
+            val matched = pool.filter { it.id in matchedIds }
+            if (matched.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
-                    startQueue(foundAfterScan.shuffled(), "Избранное")
+                    _uiState.update { it.copy(likedTrackIds = it.likedTrackIds + matchedIds) }
+                    startQueue(matched.shuffled(), "Избранное")
                 }
             }
         }
-        return initialPool.isNotEmpty()
+        return true
     }
 
     fun playLocalLiked(): Boolean = playFavoritesShuffled()
 
+    /**
+     * Нажатие на конкретный трек во вкладке «Мне нравится»: полностью в фоне без зависания UI.
+     */
     fun playLikedEntry(entry: MusicMemoryDb.LikedSeedEntry): Boolean {
         isWaveMode = false
         yandexBridge.resetWaveSession()
-        runCatching { memoryDb.seedInitialLikesIfNeeded() }
 
-        val pool = ensureTracksLoaded()
-        val entries = _uiState.value.likedEntries.ifEmpty { loadCombinedLikedEntries() }
-        val orderedLiked = ArrayList<LocalTrack>(entries.size)
-        val seenIds = HashSet<String>()
+        likedActionJob?.cancel()
+        likedActionJob = scope.launch(Dispatchers.IO) {
+            val pool = ensureTracksLoaded()
+            val entries = _uiState.value.likedEntries.ifEmpty { loadCombinedLikedEntries() }
 
-        for (item in entries) {
-            val k = MusicMemoryDb.trackKey(item.artist, item.title)
-            val found = pool.firstOrNull { t ->
-                val tKey = MusicMemoryDb.trackKey(t.artist, t.title)
-                (item.trackId.isNotBlank() && (t.id == item.trackId || t.id == "ya_${item.trackId}")) ||
-                    (k.isNotBlank() && tKey == k)
+            // Индексируем локальные треки за O(N), чтобы не делать вложенных циклов и ANR
+            val byId = HashMap<String, LocalTrack>(pool.size)
+            val byKey = HashMap<String, LocalTrack>(pool.size * 2)
+            for (t in pool) {
+                byId[t.id] = t
+                byId["ya_${t.id}"] = t
+                val k1 = MusicMemoryDb.trackKey(t.artist, t.title)
+                if (k1.isNotBlank() && k1 !in byKey) byKey[k1] = t
+                val k2 = MusicMemoryDb.trackKey(t.title, t.artist)
+                if (k2.isNotBlank() && k2 !in byKey) byKey[k2] = t
             }
-            if (found != null && seenIds.add(found.id)) {
-                orderedLiked += found
+
+            val orderedLiked = ArrayList<LocalTrack>(entries.size)
+            val seenIds = HashSet<String>()
+            var targetTrack: LocalTrack? = null
+
+            val targetKey = MusicMemoryDb.trackKey(entry.artist, entry.title)
+            if (entry.trackId.isNotBlank()) {
+                targetTrack = byId[entry.trackId] ?: byId["ya_${entry.trackId}"]
+            }
+            if (targetTrack == null && targetKey.isNotBlank()) {
+                targetTrack = byKey[targetKey]
+            }
+            if (targetTrack == null && entry.title.isNotBlank()) {
+                val qTitle = entry.title.lowercase().replace('ё', 'е').trim()
+                targetTrack = pool.firstOrNull {
+                    it.title.lowercase().replace('ё', 'е').contains(qTitle)
+                }
+            }
+
+            for (item in entries) {
+                val k = MusicMemoryDb.trackKey(item.artist, item.title)
+                val found = (if (item.trackId.isNotBlank()) byId[item.trackId] ?: byId["ya_${item.trackId}"] else null)
+                    ?: (if (k.isNotBlank()) byKey[k] else null)
+                if (found != null && seenIds.add(found.id)) {
+                    orderedLiked += found
+                }
+            }
+
+            if (targetTrack != null && seenIds.add(targetTrack.id)) {
+                orderedLiked.add(0, targetTrack)
+            }
+
+            val startIdx = if (targetTrack != null) {
+                orderedLiked.indexOfFirst { it.id == targetTrack.id }.coerceAtLeast(0)
+            } else {
+                0
+            }
+
+            if (orderedLiked.isNotEmpty()) {
+                val matchedIds = orderedLiked.map { it.id }.toSet()
+                withContext(Dispatchers.Main) {
+                    _uiState.update { it.copy(likedTrackIds = it.likedTrackIds + matchedIds) }
+                    playFromLibrary(orderedLiked, startIdx, label = "Мне нравится")
+                }
+                return@launch
+            }
+
+            val query = listOf(entry.artist, entry.title).filter { it.isNotBlank() }.joinToString(" ")
+            if (query.isNotBlank()) {
+                val blacklisted = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
+                val foundList = scanner.searchLocal(query, blacklisted)
+                if (foundList.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        startQueue(foundList, "Мне нравится")
+                    }
+                }
             }
         }
-
-        val targetKey = MusicMemoryDb.trackKey(entry.artist, entry.title)
-        val startIdx = orderedLiked.indexOfFirst { t ->
-            val tKey = MusicMemoryDb.trackKey(t.artist, t.title)
-            (entry.trackId.isNotBlank() && (t.id == entry.trackId || t.id == "ya_${entry.trackId}")) ||
-                (targetKey.isNotBlank() && tKey == targetKey)
-        }
-
-        if (startIdx >= 0 && orderedLiked.isNotEmpty()) {
-            playFromLibrary(orderedLiked, startIdx, label = "Мне нравится")
-            return true
-        }
-
-        val query = listOf(entry.artist, entry.title).filter { it.isNotBlank() }.joinToString(" ")
-        if (query.isNotBlank()) {
-            val searched = playSearch(query)
-            if (searched != null) return true
-        }
-
-        return false
+        return true
     }
 
     fun playFromLibrary(tracks: List<LocalTrack>, startIndex: Int, label: String = "Медиатека") {
@@ -786,6 +862,7 @@ class LocalMusicController(
 
     fun stop() {
         waveBuildJob?.cancel()
+        likedActionJob?.cancel()
         player?.stop()
         ducking.setCrossfadeImmediate(1.0f)
         _uiState.update { it.copy(isPlaying = false, positionMs = 0L) }
@@ -820,7 +897,9 @@ class LocalMusicController(
     }
 
     fun toggleLikeTrack(track: LocalTrack): Boolean {
-        val nowLiked = track.id !in _uiState.value.likedTrackIds
+        val currentlyLiked = track.id in _uiState.value.likedTrackIds ||
+            (_uiState.value.currentTrack?.id == track.id && _uiState.value.isCurrentLiked)
+        val nowLiked = !currentlyLiked
         if (nowLiked) {
             appraisalPolicy.onTrackFinishedOrLiked(track.artist)
             waveEngine.recordSessionPositive(track)
@@ -1028,11 +1107,13 @@ class LocalMusicController(
         val track = currentTrack() ?: return
         crossfadeOutTriggeredForTrackId = null
 
+        val initialLiked = track.id in _uiState.value.likedTrackIds ||
+            isTrackInLikedEntries(track, _uiState.value.likedEntries)
+
         val p = player
         if (p == null) {
             pendingPlayWhenBound = true
             ensurePlaybackServiceStarted()
-            val initialLiked = track.id in _uiState.value.likedTrackIds
             _uiState.update {
                 it.copy(
                     currentTrack = track,
@@ -1066,7 +1147,6 @@ class LocalMusicController(
             ducking.fadeCrossfade(1.0f, crossfadeMs)
         }
 
-        val initialLiked = track.id in _uiState.value.likedTrackIds
         _uiState.update {
             it.copy(
                 currentTrack = track,
@@ -1081,7 +1161,10 @@ class LocalMusicController(
 
         scope.launch(Dispatchers.IO) {
             runCatching { memoryDb.recordPlay(track.id, track.artist, track.title) }
-            val liked = runCatching { memoryDb.isLiked(track.artist, track.title) }.getOrDefault(false)
+            val likedInDb = runCatching {
+                memoryDb.isLiked(track.artist, track.title) || memoryDb.isLiked(track.title, track.artist)
+            }.getOrDefault(false)
+            val liked = initialLiked || likedInDb
             val cover = scanner.loadCoverArt(track)
             val artBytes = cover?.let { bitmapToJpegBytes(it) }
             val lyrics = runCatching { LyricsExtractor.extract(context, track.contentUri) }.getOrDefault(emptyList())
@@ -1093,6 +1176,7 @@ class LocalMusicController(
                             coverArt = cover,
                             currentLyrics = lyrics,
                             isCurrentLiked = liked,
+                            likedTrackIds = if (liked) it.likedTrackIds + track.id else it.likedTrackIds,
                         )
                     }
                     onLikeStateChanged?.invoke(liked)
