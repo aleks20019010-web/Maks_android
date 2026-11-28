@@ -108,6 +108,7 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
     fun playWave(lang: String? = null) = app.musicController.playWave(lang)
     fun playWaveWithSettings(settings: WaveSettings) = app.musicController.playWave(settings)
     fun playLiked() = app.musicController.playLocalLiked()
+    fun playLikedEntry(entry: MusicMemoryDb.LikedSeedEntry) = app.musicController.playLikedEntry(entry)
     fun playArtist(artist: String) = app.musicController.playArtist(artist)
     fun playFromLibrary(tracks: List<LocalTrack>, index: Int, label: String = "Медиатека") =
         app.musicController.playFromLibrary(tracks, index, label)

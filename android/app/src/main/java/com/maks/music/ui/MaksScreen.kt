@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
@@ -74,6 +75,7 @@ import kotlin.math.sin
 private enum class MainTab(val label: String, val icon: ImageVector) {
     PLAYER("Плеер", Icons.Rounded.MusicNote),
     EQ("EQ Studio", Icons.Rounded.Tune),
+    LIKED("Мне нравится", Icons.Rounded.Favorite),
     LIBRARY("Медиатека", Icons.Rounded.LibraryMusic),
     QUEUE("Очередь", Icons.AutoMirrored.Rounded.QueueMusic),
 }
@@ -114,7 +116,6 @@ private const val YANDEX_WAVE_AGSL = """
 
         float t = iTime * 0.42;
 
-        // Искривление пространства (domain warping) с плавным течением по вектору iFlow
         float2 q = p + iFlow * 0.55;
         q.x += (0.32 + iEnergy * 0.14) * sin(q.y * 3.1 + t * 1.1) + 0.16 * cos(q.x * 2.4 - t * 0.7);
         q.y += (0.30 + iEnergy * 0.14) * cos(q.x * 2.9 - t * 0.9) + 0.14 * sin(q.y * 2.7 + t * 0.8);
@@ -123,24 +124,20 @@ private const val YANDEX_WAVE_AGSL = """
         r.x += 0.24 * sin(q.y * 4.4 - t * 1.3 + 1.2);
         r.y += 0.24 * cos(q.x * 4.1 + t * 1.0 + 0.6);
 
-        // Базовое перетекание трёх цветов
         float m1 = 0.5 + 0.5 * sin(r.x * 2.2 + r.y * 1.8 + t);
         float m2 = 0.5 + 0.5 * cos(r.x * 1.9 - r.y * 2.4 - t * 0.8);
         float3 baseCol = mix(c1, c2, m1);
         baseCol = mix(baseCol, c3, m2 * 0.55);
 
-        // Тонкие светящиеся «жилки» / ленты каустики, мягко усиливающиеся на припеве
         float w1 = abs(sin(r.x * 3.4 + r.y * 2.6 + t * 0.9));
         float w2 = abs(sin(r.x * 2.3 - r.y * 3.7 - t * 1.1 + 1.7));
         float ridge1 = pow(clamp(1.0 - w1, 0.0, 1.0), 6.5);
         float ridge2 = pow(clamp(1.0 - w2, 0.0, 1.0), 7.5);
         float veins = (ridge1 * 0.65 + ridge2 * 0.45) * (0.85 + iEnergy * 0.45);
 
-        // Мягкие лучи света от центра обложки
         float angle = atan(p.y, p.x);
         float rays = pow(0.5 + 0.5 * sin(angle * 5.0 + t * 0.6), 4.0) * (0.18 + iEnergy * 0.10);
 
-        // Вертикальная маска: сочный свет сверху и резкий уход в чистый чёрный ниже середины
         float topGlow = smoothstep(0.76, 0.04, uv.y);
         float centerBoost = exp(-dot(p * float2(1.15, 1.35), p * float2(1.15, 1.35)) * 1.7);
         float mask = clamp(topGlow * 0.82 + centerBoost * 0.48, 0.0, 1.0) * smoothstep(0.84, 0.50, uv.y);
@@ -239,11 +236,9 @@ private fun LiveMeshGradientBackground(
                 if (lastNanos != 0L) {
                     val dt = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
 
-                    // Двойная инерция: плавный вдох и ещё более плавный выдох (без рывков)
                     val k = if (latestEnergy > smoothEnergy) 4.0f else 1.6f
                     smoothEnergy += (latestEnergy - smoothEnergy) * (dt * k).coerceAtMost(1f)
 
-                    // Время и направление только интегрируются
                     val flowSpeed = if (latestIsPlaying) (0.45f + smoothEnergy * 1.35f) else 0.15f
                     timeSec += dt * flowSpeed
                     driftAngle += dt * (0.14f + smoothEnergy * 0.55f)
@@ -456,6 +451,24 @@ fun MaksScreen(
                         onSelectCrossfade = viewModel::setCrossfadeSec,
                     )
 
+                    MainTab.LIKED -> LikedTracksTab(
+                        player = player,
+                        accent = accent,
+                        onPlayShuffled = {
+                            viewModel.playLiked()
+                            activeTab = MainTab.PLAYER
+                            playerViewMode = PlayerViewMode.PLAYER
+                        },
+                        onPlayEntry = { entry ->
+                            runCatching {
+                                val method = viewModel.javaClass.methods.firstOrNull { it.name == "playLikedEntry" }
+                                method?.invoke(viewModel, entry) ?: viewModel.playLiked()
+                            }
+                            activeTab = MainTab.PLAYER
+                            playerViewMode = PlayerViewMode.PLAYER
+                        },
+                    )
+
                     MainTab.LIBRARY -> LibraryTab(
                         player = player,
                         accent = accent,
@@ -661,7 +674,7 @@ private fun BottomNavBar(
             .fillMaxWidth()
             .background(Color(0xE8080911))
             .border(1.dp, SpecularGlassBorder, RoundedCornerShape(0.dp))
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceAround,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -680,7 +693,7 @@ private fun BottomNavBar(
                     imageVector = tab.icon,
                     contentDescription = tab.label,
                     tint = if (selected) MaksColors.LavenderGlow else MaksColors.TextMuted,
-                    modifier = Modifier.size(21.dp),
+                    modifier = Modifier.size(20.dp),
                 )
                 Text(
                     text = tab.label,
@@ -688,6 +701,7 @@ private fun BottomNavBar(
                     fontSize = 10.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

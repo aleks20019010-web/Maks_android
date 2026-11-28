@@ -106,78 +106,74 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         }
     }
 
-    private data class BundledLikeEntry(
+    data class LikedSeedEntry(
         val artist: String,
         val title: String,
         val trackId: String,
+        val ts: Long,
+        val source: String,
     )
 
-    private fun loadBundledLikesFromAssets(): List<BundledLikeEntry> {
+    fun loadBundledLikedEntries(): List<LikedSeedEntry> {
         return runCatching {
             val raw = context.assets.open(ASSETS_LIKED_TRACKS_PATH)
                 .bufferedReader(Charsets.UTF_8)
                 .use { it.readText() }
             val arr = JSONArray(raw)
-            val result = ArrayList<BundledLikeEntry>(arr.length())
+            val list = ArrayList<LikedSeedEntry>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val artist = obj.optString("artist").trim()
                 val title = obj.optString("title").trim()
                 val trackId = obj.optString("track_id").trim()
+                val ts = obj.optLong("ts", 0L)
+                val source = obj.optString("source").trim()
                 if (title.isNotEmpty()) {
-                    result += BundledLikeEntry(
+                    list += LikedSeedEntry(
                         artist = artist,
                         title = title,
                         trackId = trackId,
+                        ts = ts,
+                        source = source,
                     )
                 }
             }
-            result
+            list
         }.getOrDefault(emptyList())
     }
 
     fun seedInitialLikesIfNeeded() {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val bundled = loadBundledLikesFromAssets()
-        val alreadySeeded = prefs.getBoolean(KEY_INITIAL_LIKES_SEEDED, false)
-
-        val existingCount = runCatching {
-            readableDatabase.rawQuery("SELECT COUNT(*) FROM liked_tracks", null).use { c ->
-                if (c.moveToFirst()) c.getInt(0) else 0
-            }
-        }.getOrDefault(0)
-
-        if (alreadySeeded && existingCount > 0 && bundled.isEmpty()) return
+        val bundled = loadBundledLikedEntries()
+        val now = System.currentTimeMillis()
 
         runCatching {
             val db = writableDatabase
-            val now = System.currentTimeMillis()
             db.beginTransaction()
             try {
-                if (existingCount == 0) {
-                    for ((artist, title) in INITIAL_SEED_LIKES) {
-                        val key = trackKey(artist, title)
-                        if (key.isBlank()) continue
-                        val cv = ContentValues().apply {
-                            put("track_key", key)
-                            put("track_id", "seed_$key")
-                            put("artist", artist)
-                            put("title", title)
-                            put("ts", now)
-                        }
-                        db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+                for ((artist, title) in INITIAL_SEED_LIKES) {
+                    val key = trackKey(artist, title)
+                    if (key.isBlank()) continue
+                    val cv = ContentValues().apply {
+                        put("track_key", key)
+                        put("track_id", "seed_$key")
+                        put("artist", artist)
+                        put("title", title)
+                        put("ts", now)
                     }
+                    db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
                 }
                 for (item in bundled) {
                     val key = trackKey(item.artist, item.title)
                     if (key.isBlank()) continue
                     val storedId = if (item.trackId.isNotBlank()) "ya_${item.trackId}" else "asset_$key"
+                    val itemTs = if (item.ts > 0L) item.ts else now
                     val cv = ContentValues().apply {
                         put("track_key", key)
                         put("track_id", storedId)
                         put("artist", item.artist)
                         put("title", item.title)
-                        put("ts", now)
+                        put("ts", itemTs)
                     }
                     db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
                 }
@@ -186,7 +182,7 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
                 db.endTransaction()
             }
         }
-        prefs.edit().putBoolean(KEY_INITIAL_LIKES_SEEDED, true).apply()
+        prefs.edit().putBoolean(KEY_INITIAL_LIKES_SEEDED_V2, true).apply()
         writeExternalBackupSnapshot()
     }
 
@@ -269,7 +265,11 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
             readableDatabase.rawQuery("SELECT track_key FROM liked_tracks", null).use { c ->
                 while (c.moveToNext()) {
                     val key = c.getString(0)
-                    if (!key.isNullOrBlank()) result += key
+                    if (!key.isNullOrBlank()) {
+                        result += key
+                        val normalized = normalizeKeyString(key)
+                        if (normalized.isNotBlank()) result += normalized
+                    }
                 }
             }
         }
@@ -797,7 +797,7 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         const val DB_NAME = "maks_memory.db"
         const val DB_VERSION = 2
         private const val PREFS_NAME = "maks_memory_prefs"
-        private const val KEY_INITIAL_LIKES_SEEDED = "initial_likes_seeded_v1"
+        private const val KEY_INITIAL_LIKES_SEEDED_V2 = "initial_likes_seeded_v2"
         private const val BACKUP_JSON_NAME = "maks_memory_backup.json"
         private const val ASSETS_LIKED_TRACKS_PATH = "config/liked_tracks.json"
 
@@ -822,13 +822,23 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
             "The Prodigy" to "Smack My Bitch Up",
         )
 
+        private fun normalizeKeyString(raw: String): String {
+            return raw.lowercase()
+                .replace('ё', 'е')
+                .replace(Regex("""[^a-z\u0430-\u044f0-9: ]"""), " ")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+        }
+
         fun trackKey(artist: String, title: String): String {
             val a = artist.lowercase()
-                .replace(Regex("""[^a-z\u0430-\u044f\u04510-9 ]"""), " ")
+                .replace('ё', 'е')
+                .replace(Regex("""[^a-z\u0430-\u044f0-9 ]"""), " ")
                 .replace(Regex("""\s+"""), " ")
                 .trim()
             val t = title.lowercase()
-                .replace(Regex("""[^a-z\u0430-\u044f\u04510-9 ]"""), " ")
+                .replace('ё', 'е')
+                .replace(Regex("""[^a-z\u0430-\u044f0-9 ]"""), " ")
                 .replace(Regex("""\s+"""), " ")
                 .trim()
             return if (t.isBlank()) "" else "$a::$t"

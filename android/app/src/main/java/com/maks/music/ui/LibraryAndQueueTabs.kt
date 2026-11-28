@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.maks.music.core.memory.MusicMemoryDb
 import com.maks.music.media.LocalTrack
 import com.maks.music.media.PlayerUiState
 
@@ -68,6 +69,168 @@ private enum class LibraryFilter(val label: String) {
     ALL("Все"),
     LIKED("Любимые"),
     ARTISTS("Артисты"),
+}
+
+@Composable
+internal fun LikedTracksTab(
+    player: PlayerUiState,
+    accent: Color,
+    onPlayShuffled: () -> Unit,
+    onPlayEntry: (MusicMemoryDb.LikedSeedEntry) -> Unit,
+) {
+    var searchQuery by remember { mutableStateOf("") }
+
+    val entries = remember(player.likedEntries, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) player.likedEntries
+        else player.likedEntries.filter {
+            it.title.lowercase().contains(q) || it.artist.lowercase().contains(q)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Мне нравится",
+                    color = MaksColors.TextPrimary,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "${player.likedEntries.size} треков в списке",
+                    color = MaksColors.TextMuted,
+                    fontSize = 12.sp,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        Brush.horizontalGradient(listOf(MaksColors.LikeRose, MaksColors.VioletAccent))
+                    )
+                    .clickable { onPlayShuffled() }
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+            ) {
+                Text(
+                    text = "Включить",
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = { Text("Поиск по лайкам", color = MaksColors.TextMuted, fontSize = 14.sp) },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = MaksColors.TextMuted) },
+            trailingIcon = {
+                if (searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { searchQuery = "" }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Очистить", tint = MaksColors.TextMuted)
+                    }
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(16.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = MaksColors.SpaceSurface,
+                unfocusedContainerColor = MaksColors.SpaceSurface,
+                focusedBorderColor = MaksColors.LikeRose,
+                unfocusedBorderColor = MaksColors.SpaceBorder,
+                focusedTextColor = MaksColors.TextPrimary,
+                unfocusedTextColor = MaksColors.TextPrimary,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        if (entries.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "Список треков пуст",
+                    color = MaksColors.TextMuted,
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(bottom = 12.dp),
+            ) {
+                itemsIndexed(
+                    entries,
+                    key = { idx, item -> "${idx}_${item.artist}_${item.title}_${item.trackId}" },
+                ) { _, item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaksColors.SpaceSurface.copy(alpha = 0.85f))
+                            .border(1.dp, MaksColors.SpaceBorder, RoundedCornerShape(14.dp))
+                            .clickable { onPlayEntry(item) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaksColors.LikeRose.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Favorite,
+                                contentDescription = null,
+                                tint = MaksColors.LikeRose,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title,
+                                color = MaksColors.TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = item.artist.ifBlank { "Неизвестный исполнитель" },
+                                color = MaksColors.TextMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Играть",
+                            tint = accent,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
