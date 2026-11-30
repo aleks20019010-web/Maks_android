@@ -58,12 +58,14 @@ object LyricsExtractor {
 
     private fun readRawLyrics(context: Context, uri: Uri): String? {
         val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
-            // Читаем заголовок (до 512 КБ достаточно для ID3v2 / FLAC Vorbis / M4A metadata)
+            // Читаем заголовок (до 1 МБ достаточно для ID3v2 / FLAC Vorbis / M4A metadata)
             val buffer = ByteArray(16 * 1024)
             val out = ByteArrayOutputStream()
             var total = 0
-            while (total < 512 * 1024) {
-                val read = input.read(buffer)
+            val maxRead = 1024 * 1024
+            while (total < maxRead) {
+                val toRead = minOf(buffer.size, maxRead - total)
+                val read = input.read(buffer, 0, toRead)
                 if (read <= 0) break
                 out.write(buffer, 0, read)
                 total += read
@@ -85,11 +87,37 @@ object LyricsExtractor {
             parseFlacLyrics(bytes)?.let { return it }
         }
 
-        // 3. M4A / MP4 (©lyr) или OGG Vorbis Comment
+        // 3. M4A / MP4 (©lyr)
         parseMp4Lyrics(bytes)?.let { return it }
-        parseVorbisScan(bytes)?.let { return it }
+
+        // 4. OGG / прочие теги с LYRICS=
+        if (containsLyricsMarker(bytes)) {
+            parseVorbisScan(bytes)?.let { return it }
+        }
 
         return null
+    }
+
+    private fun containsLyricsMarker(data: ByteArray): Boolean {
+        val markers = arrayOf(
+            "LYRICS=".toByteArray(Charsets.ISO_8859_1),
+            "UNSYNCEDLYRICS=".toByteArray(Charsets.ISO_8859_1),
+            "lyrics=".toByteArray(Charsets.ISO_8859_1),
+        )
+        for (marker in markers) {
+            if (marker.isEmpty() || data.size < marker.size) continue
+            for (i in 0..data.size - marker.size) {
+                var match = true
+                for (j in marker.indices) {
+                    if (data[i + j] != marker[j]) {
+                        match = false
+                        break
+                    }
+                }
+                if (match) return true
+            }
+        }
+        return false
     }
 
     private fun parseId3v2Uslt(data: ByteArray): String? {
@@ -107,7 +135,6 @@ object LyricsExtractor {
             if (frameId == "USLT") {
                 val contentStart = pos + 10
                 val encoding = data[contentStart].toInt() and 0xFF
-                // Пропускаем encoding (1 байт) + language (3 байта)
                 var textStart = contentStart + 4
                 val frameEnd = contentStart + frameSize
                 if (textStart >= frameEnd) return null
@@ -119,14 +146,21 @@ object LyricsExtractor {
                     else -> Charsets.ISO_8859_1
                 }
 
-                // Пропускаем content descriptor до нулевого терминатора
                 if (encoding == 1 || encoding == 2) {
-                    while (textStart + 1 < frameEnd) {
-                        if (data[textStart] == 0.toByte() && data[textStart + 1] == 0.toByte()) {
-                            textStart += 2
+                    var scan = textStart
+                    var foundTerm = false
+                    while (scan + 1 < frameEnd) {
+                        if (data[scan] == 0.toByte() && data[scan + 1] == 0.toByte()) {
+                            textStart = scan + 2
+                            foundTerm = true
                             break
                         }
-                        textStart += 2
+                        scan += 2
+                    }
+                    if (!foundTerm && (frameEnd - textStart) >= 2 &&
+                        data[frameEnd - 2] == 0.toByte() && data[frameEnd - 1] == 0.toByte()
+                    ) {
+                        // Завершающий нулевой символ уже в конце
                     }
                 } else {
                     while (textStart < frameEnd) {
@@ -174,9 +208,11 @@ object LyricsExtractor {
         var p = start
         if (p + 4 > end) return null
         val vendorLen = littleEndianInt(data, p)
+        if (vendorLen < 0 || p + 4 + vendorLen > end) return null
         p += 4 + vendorLen
         if (p + 4 > end) return null
         val count = littleEndianInt(data, p)
+        if (count < 0 || count > 10_000) return null
         p += 4
         for (i in 0 until count) {
             if (p + 4 > end) break
@@ -204,7 +240,7 @@ object LyricsExtractor {
             val idx = text.indexOf(marker)
             if (idx >= 0) {
                 val start = idx + marker.length
-                val end = text.indexOf('\u0000', start).let { if (it > start) it else minOf(text.length, start + 8192) }
+                val end = text.indexOf('\u0000', start).let { if (it > start) it else minOf(text.length, start + 32_768) }
                 val candidate = text.substring(start, end).trim()
                 if (candidate.length > 10) return candidate
             }
@@ -213,14 +249,12 @@ object LyricsExtractor {
     }
 
     private fun parseMp4Lyrics(data: ByteArray): String? {
-        // Ищем атом ©lyr (0xA9, 'l', 'y', 'r')
         for (i in 0 until data.size - 24) {
             if (data[i] == 0xA9.toByte() &&
                 data[i + 1] == 'l'.code.toByte() &&
                 data[i + 2] == 'y'.code.toByte() &&
                 data[i + 3] == 'r'.code.toByte()
             ) {
-                // Внутри ©lyr лежит атом data
                 val dataAtomPos = i + 4
                 if (dataAtomPos + 16 < data.size &&
                     data[dataAtomPos + 4] == 'd'.code.toByte() &&

@@ -98,8 +98,6 @@ class MaksPlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .build()
 
-        // Оборачиваем ExoPlayer, чтобы кнопки Next/Prev в шторке и на экране блокировки
-        // всегда были активны и переключали очередь LocalMusicController
         val sessionPlayer = object : ForwardingPlayer(exoPlayer) {
             override fun getAvailableCommands(): Player.Commands {
                 return super.getAvailableCommands().buildUpon()
@@ -149,9 +147,13 @@ class MaksPlaybackService : MediaSessionService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        stereoBalanceProcessor.setBalance(app.musicController.uiState.value.stereoBalance)
         app.musicController.bindPlayer(exoPlayer)
         app.musicController.onLikeStateChanged = { isLiked ->
             updateCustomLayout(isLiked)
+        }
+        app.musicController.onStereoBalanceChanged = { balance ->
+            stereoBalanceProcessor.setBalance(balance)
         }
 
         mediaSession = MediaSession.Builder(this, sessionPlayer)
@@ -192,6 +194,7 @@ class MaksPlaybackService : MediaSessionService() {
     override fun onDestroy() {
         val app = application as MaksApplication
         app.musicController.onLikeStateChanged = null
+        app.musicController.onStereoBalanceChanged = null
         app.musicController.unbindPlayer()
         mediaSession?.run {
             player.release()

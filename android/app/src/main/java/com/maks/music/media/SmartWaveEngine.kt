@@ -119,10 +119,6 @@ class SmartWaveEngine(
         coordinator.markPlayed(track)
     }
 
-    /**
-     * Быстрый старт волны: отбирает первые [initialCount] треков без тяжёлой карты вкуса,
-     * чтобы звук стартовал мгновенно, а полный список достроился в фоне.
-     */
     fun buildQuickStartQueue(
         allTracks: List<LocalTrack>,
         settings: WaveSettings,
@@ -161,6 +157,13 @@ class SmartWaveEngine(
         size = size,
     )
 
+    private class PreparedCandidate(
+        val track: LocalTrack,
+        val artistKey: String,
+        val baseScoreNormal: Double,
+        val baseScoreExploration: Double,
+    )
+
     fun buildWaveQueue(
         allTracks: List<LocalTrack>,
         settings: WaveSettings,
@@ -174,18 +177,18 @@ class SmartWaveEngine(
 
         val baseFresh = filtered.fresh.filterNot { it.id in excludeTrackIds }
         val basePool = filtered.pool.filterNot { it.id in excludeTrackIds }
-        val remaining = baseFresh.ifEmpty { basePool }.toMutableList()
-        if (remaining.isEmpty()) return emptyList()
+        val rawCandidates = baseFresh.ifEmpty { basePool }
+        if (rawCandidates.isEmpty()) return emptyList()
 
-        val queue = mutableListOf<LocalTrack>()
-        val recentArtists = ArrayDeque<String>()
+        val anchorNeighbors = lastAnchorArtistKey
+            .takeIf { it.isNotEmpty() }
+            ?.let { filtered.tasteMap?.relatedArtists?.get(it) }
+            .orEmpty()
 
-        while (queue.size < size && remaining.isNotEmpty()) {
-            val slotIndex = queue.size
-            val explorationBoost = (settings.character == WaveCharacter.ALL && slotIndex > 0 && slotIndex % 5 == 4)
-
-            val picked = pickWeightedTrack(
-                candidates = remaining,
+        // Предрасчёт статических весов кандидатов O(N) один раз перед циклом выбора
+        val remaining = rawCandidates.mapTo(ArrayList(rawCandidates.size)) { track ->
+            prepareCandidate(
+                track = track,
                 settings = settings,
                 tasteMap = filtered.tasteMap,
                 artistWeights = filtered.artistWeights,
@@ -195,22 +198,182 @@ class SmartWaveEngine(
                 likedKeys = filtered.likedKeys,
                 genreWeightMap = filtered.genreWeightMap,
                 moodMatchMap = filtered.moodMatchMap,
+                anchorNeighbors = anchorNeighbors,
                 nowMs = filtered.nowMs,
+            )
+        }
+
+        val queue = mutableListOf<LocalTrack>()
+        val recentArtists = ArrayDeque<String>()
+
+        while (queue.size < size && remaining.isNotEmpty()) {
+            val slotIndex = queue.size
+            val explorationBoost = (settings.character == WaveCharacter.ALL && slotIndex > 0 && slotIndex % 5 == 4)
+
+            val pickedIdx = pickWeightedIndex(
+                candidates = remaining,
                 recentArtists = recentArtists,
                 explorationBoost = explorationBoost,
             )
-            queue += picked
-            remaining.remove(picked)
+            val picked = remaining[pickedIdx]
+            queue += picked.track
 
-            val aKey = picked.artist.trim().lowercase()
-            if (aKey.isNotEmpty()) {
-                recentArtists.addLast(aKey)
+            // Удаление за O(1) через swap с последним элементом
+            val lastIdx = remaining.lastIndex
+            if (pickedIdx != lastIdx) {
+                remaining[pickedIdx] = remaining[lastIdx]
+            }
+            remaining.removeAt(lastIdx)
+
+            if (picked.artistKey.isNotEmpty()) {
+                recentArtists.addLast(picked.artistKey)
                 while (recentArtists.size > 4) recentArtists.removeFirst()
             }
         }
 
         coordinator.registerQueueTracks(queue)
         return queue
+    }
+
+    private fun prepareCandidate(
+        track: LocalTrack,
+        settings: WaveSettings,
+        tasteMap: TasteMapEngine.TasteMap?,
+        artistWeights: Map<String, Double>,
+        habitScores: Map<String, Double>,
+        trackStats: Map<String, Pair<Int, Long>>,
+        likedIds: Set<String>,
+        likedKeys: Set<String>,
+        genreWeightMap: Map<String, Double>,
+        moodMatchMap: Map<String, Boolean>,
+        anchorNeighbors: Map<String, Double>,
+        nowMs: Long,
+    ): PreparedCandidate {
+        val artistKey = track.artist.trim().lowercase()
+        val tKey = MusicMemoryDb.trackKey(track.artist, track.title)
+        val w = artistWeights[artistKey] ?: 0.0
+        val habit = habitScores[artistKey] ?: 0.0
+        val stat = trackStats[track.id]
+        val playCount = stat?.first ?: 0
+        val lastPlayed = stat?.second ?: 0L
+        val isLiked = isTrackLiked(track, likedIds, likedKeys)
+
+        val affinity = tasteMap?.trackAffinities?.get(track.id) ?: tasteMap?.trackAffinities?.get(tKey)
+
+        var score = exp((w * 0.25).coerceIn(-1.5, 2.0)) + (habit * 0.15).coerceAtMost(1.5)
+        if (isLiked) score *= 1.35
+
+        if (affinity != null) {
+            val affinityFactor = (1.0 + affinity.score * 0.12).coerceIn(0.45, 1.85)
+            score *= affinityFactor
+            if (affinity.isFatigued && settings.character != WaveCharacter.FAVORITES) {
+                score *= 0.22
+            }
+        }
+        if (tasteMap != null && track.id in tasteMap.risingGemIds) {
+            score *= 1.25
+        }
+
+        anchorNeighbors[artistKey]?.let { linkStrength ->
+            score *= (1.0 + linkStrength * 0.45)
+        }
+
+        val bucketKey = GenreSimilarity.resolveBucket(track.genre)?.canonical
+            ?: track.genre.trim().lowercase()
+        if (bucketKey.isNotEmpty()) {
+            tasteMap?.bucketGenreAffinity?.get(bucketKey)?.let { timeMult ->
+                score *= timeMult
+            }
+            sessionGenrePenalty[bucketKey]?.let { gp ->
+                score *= gp
+            }
+        }
+        genreWeightMap[track.id]?.let { gw -> score *= gw }
+
+        if (settings.mood != WaveMood.ANY) {
+            if (moodMatchMap[track.id] == true) {
+                score *= 1.45
+            } else {
+                score *= 0.55
+            }
+        }
+
+        if (artistKey.isNotEmpty()) {
+            sessionArtistPenalty[artistKey]?.let { p -> score *= p }
+        }
+
+        if (playCount > 1) {
+            score /= (1.0 + (playCount - 1) * 0.2).coerceAtMost(2.5)
+        }
+
+        val scoreNormal: Double
+        val scoreExploration: Double
+        if (lastPlayed > 0L) {
+            val hoursAgo = ((nowMs - lastPlayed).coerceAtLeast(0L)) / 3_600_000.0
+            when {
+                hoursAgo < 12.0 -> {
+                    scoreNormal = score * 0.35
+                    scoreExploration = scoreNormal
+                }
+                hoursAgo < 24.0 -> {
+                    scoreNormal = score * 0.65
+                    scoreExploration = scoreNormal
+                }
+                hoursAgo > 72.0 -> {
+                    scoreNormal = score * 1.15
+                    scoreExploration = score * 1.65
+                }
+                else -> {
+                    scoreNormal = score
+                    scoreExploration = score
+                }
+            }
+        } else {
+            scoreNormal = score * 1.15
+            scoreExploration = score * 1.85
+        }
+
+        return PreparedCandidate(
+            track = track,
+            artistKey = artistKey,
+            baseScoreNormal = scoreNormal,
+            baseScoreExploration = scoreExploration,
+        )
+    }
+
+    private fun pickWeightedIndex(
+        candidates: List<PreparedCandidate>,
+        recentArtists: ArrayDeque<String>,
+        explorationBoost: Boolean,
+    ): Int {
+        val weights = DoubleArray(candidates.size)
+        var total = 0.0
+
+        for (i in candidates.indices) {
+            val c = candidates[i]
+            var s = if (explorationBoost) c.baseScoreExploration else c.baseScoreNormal
+
+            if (c.artistKey.isNotEmpty() && c.artistKey in recentArtists) {
+                val distFromEnd = recentArtists.reversed().indexOf(c.artistKey)
+                s *= when (distFromEnd) {
+                    0 -> 0.08
+                    1 -> 0.25
+                    else -> 0.55
+                }
+            }
+
+            s *= (0.78 + random.nextDouble() * 0.44)
+            val finalScore = s.coerceAtLeast(0.03)
+            weights[i] = finalScore
+            total += finalScore
+        }
+
+        var r = random.nextDouble() * total
+        for (i in weights.indices) {
+            r -= weights[i]
+            if (r <= 0.0) return i
+        }
+        return weights.lastIndex
     }
 
     private data class FilteredPool(
@@ -396,115 +559,5 @@ class SmartWaveEngine(
                     .any { it in hay }
             WaveMood.ANY -> true
         }
-    }
-
-    private fun pickWeightedTrack(
-        candidates: List<LocalTrack>,
-        settings: WaveSettings,
-        tasteMap: TasteMapEngine.TasteMap?,
-        artistWeights: Map<String, Double>,
-        habitScores: Map<String, Double>,
-        trackStats: Map<String, Pair<Int, Long>>,
-        likedIds: Set<String>,
-        likedKeys: Set<String>,
-        genreWeightMap: Map<String, Double>,
-        moodMatchMap: Map<String, Boolean>,
-        nowMs: Long,
-        recentArtists: ArrayDeque<String>,
-        explorationBoost: Boolean,
-    ): LocalTrack {
-        val anchorNeighbors = lastAnchorArtistKey
-            .takeIf { it.isNotEmpty() }
-            ?.let { tasteMap?.relatedArtists?.get(it) }
-            .orEmpty()
-
-        val scored = candidates.map { track ->
-            val artistKey = track.artist.trim().lowercase()
-            val tKey = MusicMemoryDb.trackKey(track.artist, track.title)
-            val w = artistWeights[artistKey] ?: 0.0
-            val habit = habitScores[artistKey] ?: 0.0
-            val stat = trackStats[track.id]
-            val playCount = stat?.first ?: 0
-            val lastPlayed = stat?.second ?: 0L
-            val isLiked = isTrackLiked(track, likedIds, likedKeys)
-
-            val affinity = tasteMap?.trackAffinities?.get(track.id) ?: tasteMap?.trackAffinities?.get(tKey)
-
-            var score = exp((w * 0.25).coerceIn(-1.5, 2.0)) + (habit * 0.15).coerceAtMost(1.5)
-            if (isLiked) score *= 1.35
-
-            if (affinity != null) {
-                val affinityFactor = (1.0 + affinity.score * 0.12).coerceIn(0.45, 1.85)
-                score *= affinityFactor
-                if (affinity.isFatigued && settings.character != WaveCharacter.FAVORITES) {
-                    score *= 0.22
-                }
-            }
-            if (tasteMap != null && track.id in tasteMap.risingGemIds) {
-                score *= 1.25
-            }
-
-            anchorNeighbors[artistKey]?.let { linkStrength ->
-                score *= (1.0 + linkStrength * 0.45)
-            }
-
-            val bucketKey = GenreSimilarity.resolveBucket(track.genre)?.canonical
-                ?: track.genre.trim().lowercase()
-            if (bucketKey.isNotEmpty()) {
-                tasteMap?.bucketGenreAffinity?.get(bucketKey)?.let { timeMult ->
-                    score *= timeMult
-                }
-                sessionGenrePenalty[bucketKey]?.let { gp ->
-                    score *= gp
-                }
-            }
-            genreWeightMap[track.id]?.let { gw -> score *= gw }
-
-            if (settings.mood != WaveMood.ANY) {
-                if (moodMatchMap[track.id] == true) {
-                    score *= 1.45
-                } else {
-                    score *= 0.55
-                }
-            }
-
-            if (artistKey.isNotEmpty()) {
-                sessionArtistPenalty[artistKey]?.let { p -> score *= p }
-            }
-
-            if (artistKey.isNotEmpty() && artistKey in recentArtists) {
-                val distFromEnd = recentArtists.reversed().indexOf(artistKey)
-                score *= when (distFromEnd) {
-                    0 -> 0.08
-                    1 -> 0.25
-                    else -> 0.55
-                }
-            }
-
-            if (playCount > 1) {
-                score /= (1.0 + (playCount - 1) * 0.2).coerceAtMost(2.5)
-            }
-            if (lastPlayed > 0L) {
-                val hoursAgo = ((nowMs - lastPlayed).coerceAtLeast(0L)) / 3_600_000.0
-                when {
-                    hoursAgo < 12.0 -> score *= 0.35
-                    hoursAgo < 24.0 -> score *= 0.65
-                    hoursAgo > 72.0 -> score *= if (explorationBoost) 1.65 else 1.15
-                }
-            } else {
-                score *= if (explorationBoost) 1.85 else 1.15
-            }
-
-            score *= (0.78 + random.nextDouble() * 0.44)
-            track to score.coerceAtLeast(0.03)
-        }
-
-        val total = scored.sumOf { it.second }
-        var r = random.nextDouble() * total
-        for ((track, s) in scored) {
-            r -= s
-            if (r <= 0.0) return track
-        }
-        return scored.last().first
     }
 }

@@ -65,8 +65,8 @@ object SpeechTextCleaner {
     }
 
     private fun cleanPart(part: String): String {
-        return MULTI_SPACES_REGEX
-            .replace(SPACE_BEFORE_PUNCT_REGEX.replace(part, "$1"), " ")
-            .trim()
+        if (part.isBlank()) return ""
+        val withoutSpaceBeforePunct = SPACE_BEFORE_PUNCT_REGEX.replace(part, "$1")
+        return MULTI_SPACES_REGEX.replace(withoutSpaceBeforePunct, " ").trim()
     }
 }

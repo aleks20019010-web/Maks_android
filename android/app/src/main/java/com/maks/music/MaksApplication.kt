@@ -25,6 +25,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,6 +76,7 @@ class MaksApplication : Application() {
     val exitAppEvents: SharedFlow<Unit> = _exitAppEvents.asSharedFlow()
 
     private var bannerAutoHideJob: Job? = null
+    private var initialScanJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -167,7 +169,7 @@ class MaksApplication : Application() {
             }
         }
         voiceEngine.preloadModelAsync()
-        mainScope.launch(Dispatchers.IO) {
+        initialScanJob = mainScope.launch(Dispatchers.IO) {
             runCatching { musicController.refreshLibrary() }
         }
     }
@@ -191,6 +193,7 @@ class MaksApplication : Application() {
      */
     fun shutdownApp() {
         bannerAutoHideJob?.cancel()
+        initialScanJob?.cancel()
         _banner.value = null
         runCatching { ttsManager.stop() }
         runCatching { voiceEngine.stop() }
@@ -226,6 +229,7 @@ class MaksApplication : Application() {
     }
 
     override fun onTerminate() {
+        mainScope.cancel()
         voiceEngine.release()
         ttsManager.shutdown()
         super.onTerminate()

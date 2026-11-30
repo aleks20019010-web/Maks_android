@@ -44,6 +44,8 @@ class MaksSettingsStore(context: Context) {
             yandexDownloadDirUri = prefs.getString(KEY_YA_DOWNLOAD_DIR, "").orEmpty(),
             yandexHighQuality = prefs.getBoolean(KEY_YA_HIGH_QUALITY, true),
             hotwordsEnabled = prefs.getBoolean(KEY_HOTWORDS, true),
+            agcEnabled = prefs.getBoolean(KEY_AGC_ENABLED, true),
+            micGainMultiplier = prefs.getFloat(KEY_MIC_GAIN, 1.0f).coerceIn(0.5f, 3.0f),
             pauseListeningOnHeadset = prefs.getBoolean(KEY_PAUSE_HEADSET, false),
             silentControls = prefs.getBoolean(KEY_SILENT_CONTROLS, false),
             ttsSpeechRate = prefs.getFloat(KEY_TTS_RATE, 1.0f).coerceIn(0.75f, 1.35f),
@@ -124,6 +126,23 @@ class MaksSettingsStore(context: Context) {
         _state.update { it.copy(resumeOnBluetooth = enabled) }
     }
 
+    fun setAgcEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AGC_ENABLED, enabled).apply()
+        _state.update { it.copy(agcEnabled = enabled) }
+    }
+
+    fun setMicGainMultiplier(multiplier: Float) {
+        val clamped = multiplier.coerceIn(0.5f, 3.0f)
+        prefs.edit().putFloat(KEY_MIC_GAIN, clamped).apply()
+        _state.update { it.copy(micGainMultiplier = clamped) }
+    }
+
+    fun setYandexDownloadDirUri(uri: String) {
+        val clean = uri.trim()
+        prefs.edit().putString(KEY_YA_DOWNLOAD_DIR, clean).apply()
+        _state.update { it.copy(yandexDownloadDirUri = clean) }
+    }
+
     companion object {
         const val PREFS_NAME = "maks_settings"
         private const val KEY_YA_TOKEN = "yandex_token"
@@ -133,6 +152,8 @@ class MaksSettingsStore(context: Context) {
         private const val KEY_YA_DOWNLOAD_DIR = "yandex_download_dir_uri"
         private const val KEY_YA_HIGH_QUALITY = "yandex_high_quality"
         private const val KEY_HOTWORDS = "hotwords_enabled"
+        private const val KEY_AGC_ENABLED = "agc_enabled"
+        private const val KEY_MIC_GAIN = "mic_gain_multiplier"
         private const val KEY_PAUSE_HEADSET = "pause_listening_on_headset"
         private const val KEY_SILENT_CONTROLS = "silent_controls"
         private const val KEY_TTS_RATE = "tts_speech_rate"
@@ -140,22 +161,5 @@ class MaksSettingsStore(context: Context) {
         private const val KEY_IGNORE_SHORT_SEC = "ignore_short_tracks_sec"
         private const val KEY_WAVE_LANG = "default_wave_language"
         private const val KEY_RESUME_BT = "resume_on_bluetooth"
-    }
-
-    fun setAgcEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean("agc_enabled", enabled).apply()
-        _state.update { it.copy(agcEnabled = enabled) }
-    }
-
-    fun setMicGainMultiplier(multiplier: Float) {
-        val clamped = multiplier.coerceIn(0.5f, 3.0f)
-        prefs.edit().putFloat("mic_gain_multiplier", clamped).apply()
-        _state.update { it.copy(micGainMultiplier = clamped) }
-    }
-
-    fun setYandexDownloadDirUri(uri: String) {
-        val clean = uri.trim()
-        prefs.edit().putString(KEY_YA_DOWNLOAD_DIR, clean).apply()
-        _state.update { it.copy(yandexDownloadDirUri = clean) }
     }
 }

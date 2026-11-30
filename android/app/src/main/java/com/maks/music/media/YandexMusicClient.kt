@@ -43,6 +43,7 @@ class YandexMusicClient(context: Context) {
 
     @Volatile private var failCount = 0
     @Volatile private var blockedUntilMs = 0L
+    @Volatile private var indexLoadedOnce = false
 
     fun getToken(): String = prefs.getString(KEY_TOKEN, "")?.trim().orEmpty()
 
@@ -99,8 +100,8 @@ class YandexMusicClient(context: Context) {
         runCatching {
             val root = json.parseToJsonElement(body).jsonObject
             val account = root["result"]?.jsonObject?.get("account")?.jsonObject
-            val login = account?.get("displayName")?.jsonPrimitive?.content
-                ?: account?.get("login")?.jsonPrimitive?.content
+            val login = account?.get("displayName")?.jsonPrimitive?.contentOrNull
+                ?: account?.get("login")?.jsonPrimitive?.contentOrNull
                 ?: "Неизвестный пользователь"
             login
         }
@@ -171,13 +172,14 @@ class YandexMusicClient(context: Context) {
         blockedUntilMs = 0L
     }
 
-    private fun markFail(reason: String) {
+    private fun markFail(reason: String, authError: Boolean = false) {
         failCount++
-        if (failCount >= MAX_FAILS) {
+        val threshold = if (authError) 2 else MAX_FAILS
+        if (failCount >= threshold) {
             blockedUntilMs = System.currentTimeMillis() + BLOCK_DURATION_MS
             Log.w(TAG, "Yandex API: $failCount fails ($reason) -> paused for 5 min")
         } else {
-            Log.w(TAG, "Yandex API fail $failCount/$MAX_FAILS: $reason")
+            Log.w(TAG, "Yandex API fail $failCount/$threshold: $reason")
         }
     }
 
@@ -298,8 +300,11 @@ class YandexMusicClient(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun reloadLocalIndexFromFile(): List<LocalIndexEntry> {
+    fun reloadLocalIndexFromFile(force: Boolean = false): List<LocalIndexEntry> {
         synchronized(indexLock) {
+            if (indexLoadedOnce && !force) {
+                return localIndexMap.values.toList()
+            }
             var loadedEntries: List<LocalIndexEntry> = emptyList()
 
             val internal = internalIndexFile()
@@ -337,13 +342,13 @@ class YandexMusicClient(context: Context) {
             for (entry in loadedEntries) {
                 localIndexMap[entry.trackId] = entry
             }
-            return loadedEntries
+            indexLoadedOnce = true
+            return localIndexMap.values.toList()
         }
     }
 
     fun isTrackInLocalIndex(meta: YandexTrackMeta): Boolean {
-        reloadLocalIndexFromFile()
-        val entries = synchronized(indexLock) { localIndexMap.values.toList() }
+        val entries = reloadLocalIndexFromFile()
         if (entries.isEmpty()) return false
 
         if (entries.any { it.trackId == meta.id }) return true
@@ -456,6 +461,7 @@ class YandexMusicClient(context: Context) {
                 docUri = docUri,
                 sizeBytes = sizeBytes,
             )
+            indexLoadedOnce = true
             persistLocalIndexLocked()
         }
     }
@@ -711,7 +717,7 @@ class YandexMusicClient(context: Context) {
             val items = json.parseToJsonElement(infoBody).jsonObject["result"]?.jsonArray
                 ?: return@runCatching null
             val mp3Items = items.map { it.jsonObject }
-                .filter { it["codec"]?.jsonPrimitive?.content == "mp3" }
+                .filter { it["codec"]?.jsonPrimitive?.contentOrNull == "mp3" }
             val chosen = if (settingsPrefs.getBoolean("yandex_high_quality", true)) {
                 mp3Items.maxByOrNull { it["bitrateInKbps"]?.jsonPrimitive?.intOrNull ?: 0 }
             } else {
@@ -719,17 +725,17 @@ class YandexMusicClient(context: Context) {
                     .maxByOrNull { it["bitrateInKbps"]?.jsonPrimitive?.intOrNull ?: 0 }
                     ?: mp3Items.minByOrNull { it["bitrateInKbps"]?.jsonPrimitive?.intOrNull ?: 0 }
             }
-            chosen?.get("downloadInfoUrl")?.jsonPrimitive?.content
+            chosen?.get("downloadInfoUrl")?.jsonPrimitive?.contentOrNull
         }.getOrNull() ?: return null
 
         val sep = if ("?" in infoUrl) "&" else "?"
         val signedBody = httpGet("$infoUrl${sep}format=json", withAuth = false) ?: return null
         return runCatching {
             val obj = json.parseToJsonElement(signedBody).jsonObject
-            val host = obj["host"]?.jsonPrimitive?.content ?: return@runCatching null
-            val path = obj["path"]?.jsonPrimitive?.content ?: return@runCatching null
-            val ts = obj["ts"]?.jsonPrimitive?.content ?: return@runCatching null
-            val s = obj["s"]?.jsonPrimitive?.content ?: return@runCatching null
+            val host = obj["host"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
+            val path = obj["path"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
+            val ts = obj["ts"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
+            val s = obj["s"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
             val sign = md5(SIGN_SALT + path.removePrefix("/") + s)
             "https://$host/get-mp3/$sign/$ts$path"
         }.getOrNull()
@@ -750,7 +756,7 @@ class YandexMusicClient(context: Context) {
             try {
                 val code = conn.responseCode
                 if (code !in 200..299) {
-                    markFail("HTTP $code for $urlStr")
+                    markFail("HTTP $code for $urlStr", authError = code == 401 || code == 403)
                     return@runCatching null
                 }
                 val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -765,18 +771,20 @@ class YandexMusicClient(context: Context) {
     }
 
     private fun parseTrack(obj: JsonObject): YandexTrackMeta? {
-        val id = obj["id"]?.jsonPrimitive?.content ?: return null
-        val title = obj["title"]?.jsonPrimitive?.content ?: return null
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull
+            ?: obj["id"]?.jsonPrimitive?.intOrNull?.toString()
+            ?: return null
+        val title = obj["title"]?.jsonPrimitive?.contentOrNull ?: return null
         val artistsArr = obj["artists"] as? JsonArray
         val artist = artistsArr
-            ?.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.content }
+            ?.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.contentOrNull }
             ?.joinToString(", ")
             .orEmpty()
         val album = (obj["albums"] as? JsonArray)
-            ?.firstOrNull()?.jsonObject?.get("title")?.jsonPrimitive?.content
+            ?.firstOrNull()?.jsonObject?.get("title")?.jsonPrimitive?.contentOrNull
             .orEmpty()
-        val durationMs = obj["durationMs"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
-        val coverUri = obj["coverUri"]?.jsonPrimitive?.content.orEmpty()
+        val durationMs = obj["durationMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
+        val coverUri = obj["coverUri"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val rawGenre = buildList {
             (obj["genres"] as? JsonArray)?.forEach { el ->
                 (el as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.let { add(it) }

@@ -40,6 +40,16 @@ class YandexQueueBridge(
         }
     }
 
+    private fun readTargetPrefetchAhead(): Int = runCatching {
+        val xml = File(client.cacheDir.parentFile?.parentFile, "shared_prefs/maks_settings.xml")
+        if (xml.exists()) {
+            Regex("""name="yandex_prefetch_count" value="(\d+)"""")
+                .find(xml.readText())?.groupValues?.get(1)?.toIntOrNull()
+        } else {
+            null
+        }
+    }.getOrNull()?.coerceIn(1, 15) ?: PREFETCH_AHEAD
+
     fun ensureWavePrefetch(
         scope: CoroutineScope,
         stationId: String = "user:onyourwave",
@@ -56,6 +66,7 @@ class YandexQueueBridge(
 
         prefetchJob = scope.launch(Dispatchers.IO) {
             try {
+                val targetAhead = readTargetPrefetchAhead()
                 while (true) {
                     if (!client.isConfigured() || client.isTemporarilyDown()) break
 
@@ -63,13 +74,6 @@ class YandexQueueBridge(
                     val idx = currentIndex()
                     if (q.isEmpty() || idx < 0) break
 
-                    val targetAhead = runCatching {
-                        val xml = File(client.cacheDir.parentFile?.parentFile, "shared_prefs/maks_settings.xml")
-                        if (xml.exists()) {
-                            Regex("""name="yandex_prefetch_count" value="(\d+)"""")
-                                .find(xml.readText())?.groupValues?.get(1)?.toIntOrNull()
-                        } else null
-                    }.getOrNull()?.coerceIn(1, 15) ?: PREFETCH_AHEAD
                     val lookaheadEnd = (idx + targetAhead).coerceAtMost(q.lastIndex)
                     var readyAhead = 0
                     for (i in (idx + 1)..lookaheadEnd) {
@@ -126,7 +130,6 @@ class YandexQueueBridge(
 
     private fun matchesGenreOrNeighbor(track: LocalTrack, genreFilter: String?): Boolean {
         if (genreFilter.isNullOrBlank()) return true
-        // Если у трека из Яндекса пришёл пустой жанр, не бракуем его вслепую — станция уже жанровая
         if (track.genre.isBlank() || track.genre.equals("yandex", ignoreCase = true)) return true
         return GenreSimilarity.matchWeight(track, genreFilter) > 0.0
     }
@@ -176,14 +179,19 @@ class YandexQueueBridge(
         }
 
         if (waveBuffer.isEmpty()) {
-            // Перебираем станции от основного жанра к похожим, если Яндекс отдаёт пусто или повторы
             for (offset in stationChain.indices) {
                 val idx = (stationFallbackIndex + offset) % stationChain.size
                 val targetStation = stationChain[idx]
                 val fetched = client.fetchWaveTracks(targetStation)
                 var addedCount = 0
                 for (m in fetched) {
-                    val isNew = synchronized(seenYandexIds) { seenYandexIds.add(m.id) }
+                    val isNew = synchronized(seenYandexIds) {
+                        if (seenYandexIds.size >= MAX_SEEN_IDS) {
+                            val oldest = seenYandexIds.firstOrNull()
+                            if (oldest != null) seenYandexIds.remove(oldest)
+                        }
+                        seenYandexIds.add(m.id)
+                    }
                     if (isNew) {
                         waveBuffer.addLast(m)
                         addedCount++
@@ -255,6 +263,7 @@ class YandexQueueBridge(
     companion object {
         private const val TAG = "YandexQueueBridge"
         const val PREFETCH_AHEAD = 5
+        private const val MAX_SEEN_IDS = 1000
         private const val YA_PREFIX = "ya_"
         private const val YA_LOCAL_MARKER = "[ya_local]"
     }

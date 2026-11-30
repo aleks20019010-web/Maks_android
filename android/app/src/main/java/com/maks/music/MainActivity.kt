@@ -1,7 +1,6 @@
 package com.maks.music
 
 import android.Manifest
-import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -21,10 +20,6 @@ import androidx.compose.runtime.setValue
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import androidx.media3.session.MediaController
-import androidx.media3.session.SessionToken
-import com.google.common.util.concurrent.ListenableFuture
-import com.maks.music.media.MaksPlaybackService
 import com.maks.music.ui.MaksScreen
 import com.maks.music.ui.MaksTheme
 import com.maks.music.ui.MaksViewModel
@@ -34,7 +29,6 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MaksViewModel by viewModels()
-    private var controllerFuture: ListenableFuture<MediaController>? = null
 
     private var hasAudioPermission by mutableStateOf(false)
     private var askedAudioOnce = false
@@ -45,18 +39,12 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         val audioPerm = audioPermissionName()
-        hasAudioPermission = hasPermission(audioPerm)
-        if (hasAudioPermission || results[audioPerm] == true) {
+        val grantedNow = hasPermission(audioPerm) || results[audioPerm] == true
+        hasAudioPermission = grantedNow
+        if (grantedNow && viewModel.playerState.value.libraryCount == 0) {
             viewModel.refreshLibrary()
         }
-        if (pendingPushToTalk && hasPermission(Manifest.permission.RECORD_AUDIO)) {
-            pendingPushToTalk = false
-            viewModel.triggerPushToTalk()
-        }
-        if (pendingStartVoiceService && hasPermission(Manifest.permission.RECORD_AUDIO)) {
-            pendingStartVoiceService = false
-            toggleVoiceService(true)
-        }
+        consumePendingVoiceActions()
     }
 
     private val audioPermissionLauncher = registerForActivityResult(
@@ -71,19 +59,7 @@ class MainActivity : ComponentActivity() {
     private val voicePermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
-            if (pendingPushToTalk) {
-                pendingPushToTalk = false
-                viewModel.triggerPushToTalk()
-            }
-            if (pendingStartVoiceService) {
-                pendingStartVoiceService = false
-                toggleVoiceService(true)
-            }
-        } else {
-            pendingPushToTalk = false
-            pendingStartVoiceService = false
-        }
+        consumePendingVoiceActions()
     }
 
     private val folderPickerLauncher = registerForActivityResult(
@@ -126,7 +102,6 @@ class MainActivity : ComponentActivity() {
                     onToggleAlwaysListening = { enabled -> toggleVoiceService(enabled) },
                     onShutdownApp = {
                         viewModel.shutdownApp()
-                        finishAndRemoveTask()
                     },
                 )
             }
@@ -137,30 +112,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        runCatching {
-            val sessionToken = SessionToken(this, ComponentName(this, MaksPlaybackService::class.java))
-            controllerFuture = MediaController.Builder(this, sessionToken).buildAsync()
-        }
-    }
-
     override fun onResume() {
         super.onResume()
         val nowGranted = hasPermission(audioPermissionName())
-        val changed = nowGranted != hasAudioPermission
+        val changedToGranted = nowGranted && !hasAudioPermission
         hasAudioPermission = nowGranted
-        if (nowGranted && (changed || viewModel.playerState.value.libraryCount == 0)) {
+        if (changedToGranted) {
             viewModel.refreshLibrary()
         }
     }
 
-    override fun onStop() {
-        controllerFuture?.let { future ->
-            runCatching { MediaController.releaseFuture(future) }
+    private fun consumePendingVoiceActions() {
+        val canRecord = hasPermission(Manifest.permission.RECORD_AUDIO)
+        if (pendingPushToTalk) {
+            pendingPushToTalk = false
+            if (canRecord) {
+                viewModel.triggerPushToTalk()
+            }
         }
-        controllerFuture = null
-        super.onStop()
+        if (pendingStartVoiceService) {
+            pendingStartVoiceService = false
+            if (canRecord) {
+                startOrStopVoiceService(enable = true)
+            }
+        }
     }
 
     private fun requestInitialPermissions() {
@@ -186,8 +161,6 @@ class MainActivity : ComponentActivity() {
 
         if (needed.isNotEmpty()) {
             runCatching { initialPermissionsLauncher.launch(needed.toTypedArray()) }
-        } else {
-            viewModel.refreshLibrary()
         }
     }
 
@@ -238,29 +211,41 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun triggerPushToTalkWithPermission() {
-        val missing = missingVoicePermissions()
-        if (hasPermission(Manifest.permission.RECORD_AUDIO) && missing.isEmpty()) {
+        if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
             viewModel.triggerPushToTalk()
-        } else if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
-            pendingPushToTalk = true
+            return
+        }
+        val missing = missingVoicePermissions()
+        pendingPushToTalk = true
+        if (missing.isNotEmpty()) {
             runCatching { voicePermissionsLauncher.launch(missing.toTypedArray()) }
         } else {
-            runCatching { voicePermissionsLauncher.launch(missing.toTypedArray()) }
+            pendingPushToTalk = false
             viewModel.triggerPushToTalk()
         }
     }
 
     private fun toggleVoiceService(enable: Boolean) {
-        if (enable) {
-            val missing = missingVoicePermissions()
-            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                pendingStartVoiceService = true
-                runCatching { voicePermissionsLauncher.launch(missing.toTypedArray()) }
-                return
-            } else if (missing.isNotEmpty()) {
-                runCatching { voicePermissionsLauncher.launch(missing.toTypedArray()) }
-            }
+        if (!enable) {
+            pendingStartVoiceService = false
+            startOrStopVoiceService(enable = false)
+            return
         }
+        if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            startOrStopVoiceService(enable = true)
+            return
+        }
+        val missing = missingVoicePermissions()
+        pendingStartVoiceService = true
+        if (missing.isNotEmpty()) {
+            runCatching { voicePermissionsLauncher.launch(missing.toTypedArray()) }
+        } else {
+            pendingStartVoiceService = false
+            startOrStopVoiceService(enable = true)
+        }
+    }
+
+    private fun startOrStopVoiceService(enable: Boolean) {
         val intent = Intent(this, VoiceForegroundService::class.java).apply {
             action = if (enable) VoiceForegroundService.ACTION_START else VoiceForegroundService.ACTION_STOP
         }

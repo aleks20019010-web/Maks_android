@@ -36,6 +36,9 @@ class LocalLibraryScanner(
     private val thumbnailCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
+    private val coverCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
     private val missingThumbIds = java.util.Collections.synchronizedSet(HashSet<String>())
 
     @Volatile
@@ -59,13 +62,13 @@ class LocalLibraryScanner(
         val obj = Json.parseToJsonElement(raw).jsonObject
         val byCanonical = LinkedHashMap<String, MutableSet<String>>()
         for ((k, v) in obj) {
-            val alias = k.lowercase().trim()
+            val alias = normalizeYo(k.lowercase().trim())
             val canonical = runCatching {
                 v.jsonObject["artist_name"]?.jsonPrimitive?.content
             }.getOrNull() ?: runCatching {
                 v.jsonPrimitive.content
             }.getOrNull() ?: continue
-            val canonLow = canonical.lowercase().trim()
+            val canonLow = normalizeYo(canonical.lowercase().trim())
             if (canonLow.isEmpty()) continue
             val bucket = byCanonical.getOrPut(canonLow) { linkedSetOf(canonLow) }
             if (alias.length >= 3) bucket.add(alias)
@@ -100,6 +103,7 @@ class LocalLibraryScanner(
 
     fun scan(exportIndex: Boolean = false): List<LocalTrack> {
         missingThumbIds.clear()
+        coverCache.evictAll()
         val result = mutableListOf<LocalTrack>()
         val seenKeys = HashSet<String>()
 
@@ -250,7 +254,7 @@ class LocalLibraryScanner(
                     val genre = if (genreCol >= 0) cursor.getString(genreCol).orEmpty().trim().lowercase() else ""
 
                     val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-                    val dedupeKey = "${displayName.lowercase()}|${duration / 1000L}"
+                    val dedupeKey = "ms|${displayName.lowercase()}|${duration / 1000L}"
                     if (displayName.isNotBlank() && !seenKeys.add(dedupeKey)) continue
 
                     result += LocalTrack(
@@ -288,24 +292,27 @@ class LocalLibraryScanner(
         result: MutableList<LocalTrack>,
         seenKeys: MutableSet<String>,
     ) {
-        if (depth > 4 || result.size >= 4000) return
+        if (depth > 6 || result.size >= 8000) return
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
         )
         runCatching {
             context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
                 val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                 val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                 val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
                 if (idCol < 0) return@use
 
                 while (cursor.moveToNext()) {
                     val docId = cursor.getString(idCol) ?: continue
                     val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
                     val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
+                    val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
 
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                         if (!name.startsWith(".")) {
@@ -317,8 +324,9 @@ class LocalLibraryScanner(
                     val isAudio = mime.startsWith("audio/") || hasAudioExtension(name)
                     if (!isAudio || name.contains("_tts", ignoreCase = true)) continue
 
-                    val dedupeKey = "${name.lowercase()}|0"
-                    if (name.isNotBlank() && !seenKeys.add(dedupeKey)) continue
+                    // Включаем size и docId в ключ, чтобы одноимённые файлы из разных папок не отбрасывались
+                    val dedupeKey = "saf|${name.lowercase()}|$size|${docId.hashCode()}"
+                    if (!seenKeys.add(dedupeKey)) continue
 
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                     val (artist, title) = resolveArtistAndTitle("", "", name)
@@ -364,6 +372,8 @@ class LocalLibraryScanner(
         return ext in AUDIO_EXTENSIONS
     }
 
+    private fun normalizeYo(text: String): String = text.replace('ё', 'е')
+
     private companion object {
         const val PREFS_NAME = "maks_music_library_prefs"
         const val KEY_FOLDERS = "saf_folder_uris"
@@ -382,12 +392,12 @@ class LocalLibraryScanner(
 
         for (t in list) {
             if (t.artist.isNotBlank()) {
-                val al = t.artist.lowercase()
+                val al = normalizeYo(t.artist.lowercase())
                 aMap.putIfAbsent(al, t.artist)
                 if (t.phonArtist.isNotBlank()) aMap.putIfAbsent(t.phonArtist, t.artist)
             }
             if (t.title.length >= 3) {
-                val tl = t.title.lowercase()
+                val tl = normalizeYo(t.title.lowercase())
                 val full = t.label
                 tMap.putIfAbsent(tl, full)
                 if (t.phonTitle.length >= 3) tMap.putIfAbsent(t.phonTitle, full)
@@ -400,13 +410,14 @@ class LocalLibraryScanner(
     }
 
     fun findByArtist(artistQuery: String, blacklistedTrackIds: Set<String>): List<LocalTrack> {
-        val qLow = artistQuery.lowercase().trim()
+        val qLow = normalizeYo(artistQuery.lowercase().trim())
         val qPhon = Phonetic.phon(qLow)
         val exact = tracks.filter {
+            val tArtistNorm = normalizeYo(it.artist.lowercase().trim())
             it.id !in blacklistedTrackIds && (
-                it.artist.equals(qLow, ignoreCase = true) ||
+                tArtistNorm == qLow ||
                 it.phonArtist == qPhon ||
-                it.artist.lowercase().contains(qLow)
+                (qLow.length >= 3 && tArtistNorm.contains(qLow))
             )
         }
         if (exact.isNotEmpty()) return exact.shuffled()
@@ -415,26 +426,28 @@ class LocalLibraryScanner(
         if (!synonyms.isNullOrEmpty()) {
             val synPhons = synonyms.map { Phonetic.phon(it) }.toSet()
             val synMatches = tracks.filter { t ->
-                t.id !in blacklistedTrackIds && t.artist.isNotBlank() && (
-                    t.artist.lowercase() in synonyms ||
+                val tArtistNorm = normalizeYo(t.artist.lowercase().trim())
+                t.id !in blacklistedTrackIds && tArtistNorm.isNotBlank() && (
+                    tArtistNorm in synonyms ||
                     t.phonArtist in synPhons ||
-                    synonyms.any { s -> s.length >= 4 && t.artist.lowercase().contains(s) }
+                    synonyms.any { s -> s.length >= 4 && tArtistNorm.contains(s) }
                 )
             }
             if (synMatches.isNotEmpty()) return synMatches.shuffled()
         }
 
         return tracks.filter { t ->
-            t.id !in blacklistedTrackIds && t.artist.isNotBlank() &&
+            val tArtistNorm = normalizeYo(t.artist.lowercase().trim())
+            t.id !in blacklistedTrackIds && tArtistNorm.isNotBlank() &&
                 maxOf(
-                    Phonetic.tokenSetRatio(qLow, t.artist),
+                    Phonetic.tokenSetRatio(qLow, tArtistNorm),
                     Phonetic.ratio(qPhon, t.phonArtist)
                 ) >= 0.78
         }.shuffled()
     }
 
     fun findByGenre(genreIdOrName: String, blacklistedTrackIds: Set<String>): List<LocalTrack> {
-        val clean = genreIdOrName.lowercase().removePrefix("genre:").trim()
+        val clean = normalizeYo(genreIdOrName.lowercase().removePrefix("genre:").trim())
         val tagHints = mutableSetOf(clean)
         genreTagsMap[clean]?.let { tagHints.addAll(it) }
         for ((alias, tags) in genreTagsMap) {
@@ -457,7 +470,7 @@ class LocalLibraryScanner(
     }
 
     fun findByMood(moodName: String, blacklistedTrackIds: Set<String>): List<LocalTrack> {
-        val m = moodName.lowercase()
+        val m = normalizeYo(moodName.lowercase())
         val genreHints = when {
             "энерг" in m || "бодр" in m || "агресс" in m -> listOf("rock", "metal", "punk", "dnb", "dance", "hard")
             "спокой" in m || "расслаб" in m || "мечтат" in m -> listOf("classical", "jazz", "ambient", "indie", "acoustic", "newage")
@@ -497,11 +510,25 @@ class LocalLibraryScanner(
     }
 
     fun loadCoverArt(track: LocalTrack): Bitmap? {
+        coverCache.get(track.id)?.let { return it }
+        if (track.id in missingThumbIds) return null
+
+        val loaded = decodeCoverArtBounded(track, maxSide = 512)
+        if (loaded == null) {
+            missingThumbIds.add(track.id)
+            return null
+        }
+
+        coverCache.put(track.id, loaded)
+        return loaded
+    }
+
+    private fun decodeCoverArtBounded(track: LocalTrack, maxSide: Int): Bitmap? {
         val retriever = MediaMetadataRetriever()
         val embedded = try {
             retriever.setDataSource(context, track.contentUri)
             val bytes = retriever.embeddedPicture
-            if (bytes != null) BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
+            if (bytes != null) decodeSampledByteArray(bytes, maxSide) else null
         } catch (_: Exception) {
             null
         } finally {
@@ -513,7 +540,7 @@ class LocalLibraryScanner(
             val thumb = runCatching {
                 context.contentResolver.loadThumbnail(
                     track.contentUri,
-                    Size(512, 512),
+                    Size(maxSide, maxSide),
                     null,
                 )
             }.getOrNull()
@@ -527,7 +554,8 @@ class LocalLibraryScanner(
             )
             val streamBitmap = runCatching {
                 context.contentResolver.openInputStream(albumArtUri)?.use { input ->
-                    BitmapFactory.decodeStream(input)
+                    val rawBytes = input.readBytes()
+                    decodeSampledByteArray(rawBytes, maxSide)
                 }
             }.getOrNull()
             if (streamBitmap != null) return streamBitmap
@@ -536,15 +564,36 @@ class LocalLibraryScanner(
         return null
     }
 
+    private fun decodeSampledByteArray(bytes: ByteArray, maxSide: Int): Bitmap? {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
+
+        var inSampleSize = 1
+        while (boundsOpts.outWidth / inSampleSize > maxSide * 2 ||
+            boundsOpts.outHeight / inSampleSize > maxSide * 2
+        ) {
+            inSampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply { this.inSampleSize = inSampleSize }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+        if (decoded.width <= maxSide && decoded.height <= maxSide) return decoded
+
+        val ratio = minOf(maxSide.toFloat() / decoded.width, maxSide.toFloat() / decoded.height)
+        return Bitmap.createScaledBitmap(
+            decoded,
+            (decoded.width * ratio).toInt().coerceAtLeast(1),
+            (decoded.height * ratio).toInt().coerceAtLeast(1),
+            true,
+        ).also { if (it !== decoded) decoded.recycle() }
+    }
+
     fun loadCachedThumbnail(track: LocalTrack): Bitmap? {
         thumbnailCache.get(track.id)?.let { return it }
         if (track.id in missingThumbIds) return null
 
-        val full = loadCoverArt(track)
-        if (full == null) {
-            missingThumbIds.add(track.id)
-            return null
-        }
+        val full = loadCoverArt(track) ?: return null
 
         val thumb = runCatching {
             val maxSide = 128
@@ -555,7 +604,7 @@ class LocalLibraryScanner(
                     (full.width * ratio).toInt().coerceAtLeast(1),
                     (full.height * ratio).toInt().coerceAtLeast(1),
                     true,
-                ).also { if (it !== full) full.recycle() }
+                )
             } else {
                 full
             }
