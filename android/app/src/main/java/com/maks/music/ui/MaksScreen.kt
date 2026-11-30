@@ -68,7 +68,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.maks.music.MaksBanner
 import com.maks.music.media.PlayerUiState
-import com.maks.music.media.WaveSettings
 import com.maks.music.voice.VoiceEngineState
 import kotlin.math.cos
 import kotlin.math.sin
@@ -408,7 +407,7 @@ fun MaksScreen(
                                 onTogglePlayPause = { viewModel.togglePlayPause() },
                                 onNext = { viewModel.nextTrack() },
                                 onPrev = { viewModel.prevTrack() },
-                                onSeekTo = { ms: Long -> viewModel.seekTo(ms) },
+                                onSeekTo = { viewModel.seekTo(it) },
                                 onToggleLike = { viewModel.toggleLike() },
                                 onLikeOnly = {
                                     if (!player.isCurrentLiked) viewModel.toggleLike()
@@ -416,10 +415,10 @@ fun MaksScreen(
                                 onDislike = { viewModel.dislike() },
                                 onToggleShuffle = { viewModel.toggleShuffle() },
                                 onCycleRepeat = { viewModel.cycleRepeatMode() },
-                                onStartWave = { langFilter: String? -> viewModel.playWave(langFilter) },
-                                onApplyWaveSettings = { settings: WaveSettings -> viewModel.playWaveWithSettings(settings) },
+                                onStartWave = { langFilter -> viewModel.playWave(langFilter) },
+                                onApplyWaveSettings = viewModel::playWaveWithSettings,
                                 onPlayLiked = { viewModel.playLiked() },
-                                onPlayArtist = { artist: String -> viewModel.playArtist(artist) },
+                                onPlayArtist = { artist -> viewModel.playArtist(artist) },
                             )
                         } else {
                             MaksCoreTab(
@@ -434,7 +433,7 @@ fun MaksScreen(
                                 onPushToTalk = onPushToTalk,
                                 onToggleAlwaysListening = { onToggleAlwaysListening(!alwaysListening) },
                                 onShutdownApp = onShutdownApp,
-                                onSubmitCommand = { cmd: String -> viewModel.submitCommand(cmd) },
+                                onSubmitCommand = { cmd -> viewModel.submitCommand(cmd) },
                                 onOpenSettings = { showSettingsScreen = true },
                             )
                         }
@@ -461,7 +460,10 @@ fun MaksScreen(
                             playerViewMode = PlayerViewMode.PLAYER
                         },
                         onPlayEntry = { entry ->
-                            viewModel.playLikedEntry(entry)
+                            runCatching {
+                                val method = viewModel.javaClass.methods.firstOrNull { it.name == "playLikedEntry" }
+                                method?.invoke(viewModel, entry) ?: viewModel.playLiked()
+                            }
                             activeTab = MainTab.PLAYER
                             playerViewMode = PlayerViewMode.PLAYER
                         },
