@@ -122,16 +122,53 @@ class YandexQueueBridge(
         return result
     }
 
+    private fun matchesLanguageMeta(meta: YandexTrackMeta, languageFilter: String?): Boolean {
+        if (languageFilter == null) return true
+        val probe = "${meta.artist} ${meta.title}"
+        val hasCyrillic = probe.any { ch -> ch in '\u0410'..'\u044F' || ch == '\u0401' || ch == '\u0451' }
+        return when (languageFilter) {
+            "russian" -> hasCyrillic
+            "not-russian" -> !hasCyrillic
+            else -> true
+        }
+    }
+
     private fun matchesLanguage(track: LocalTrack, languageFilter: String?): Boolean = when (languageFilter) {
         "russian" -> track.isRussian
         "not-russian" -> !track.isRussian
         else -> true
     }
 
-    private fun matchesGenreOrNeighbor(track: LocalTrack, genreFilter: String?): Boolean {
+    private fun matchesGenreStrict(
+        rawGenre: String,
+        genreFilter: String?,
+        fromExactGenreStation: Boolean,
+    ): Boolean {
         if (genreFilter.isNullOrBlank()) return true
-        if (track.genre.isBlank() || track.genre.equals("yandex", ignoreCase = true)) return true
-        return GenreSimilarity.matchWeight(track, genreFilter) > 0.0
+        val clean = EmbeddedCoverParser.normalizeGenreTag(rawGenre)
+        if (clean.isBlank() || clean.equals("yandex", ignoreCase = true)) {
+            // Если Яндекс вообще не прислал тег жанра, доверяем треку ТОЛЬКО если он пришёл
+            // напрямую с профильной жанровой станции (например genre:ruspop), а не с общей волны.
+            return fromExactGenreStation
+        }
+        return GenreSimilarity.isExactGenreMatch(clean, genreFilter)
+    }
+
+    suspend fun fetchNextWaveTrack(
+        defaultStationId: String = "user:onyourwave",
+        languageFilter: String? = null,
+        genreFilter: String? = null,
+        localTracks: List<LocalTrack>,
+        blacklistedIds: Set<String>,
+    ): LocalTrack? {
+        if (!client.isConfigured() || client.isTemporarilyDown()) return null
+        return fetchAndPrepareNextWaveTrack(
+            defaultStationId = defaultStationId,
+            languageFilter = languageFilter,
+            genreFilter = genreFilter,
+            localTracks = localTracks,
+            blacklistedIds = blacklistedIds,
+        )
     }
 
     private suspend fun fetchAndPrepareNextWaveTrack(
@@ -142,23 +179,33 @@ class YandexQueueBridge(
         blacklistedIds: Set<String>,
     ): LocalTrack? {
         val stationChain = if (!genreFilter.isNullOrBlank()) {
-            GenreSimilarity.yandexStationChain(genreFilter)
+            GenreSimilarity.yandexStationChain(genreFilter, languageFilter)
         } else {
             listOf(defaultStationId)
         }
+        val fromExactGenreStation = !genreFilter.isNullOrBlank() && stationChain.all { it.startsWith("genre:") }
 
-        val attempts = if (languageFilter != null || genreFilter != null) 16 else 6
+        val attempts = if (languageFilter != null || genreFilter != null) 24 else 8
         repeat(attempts) {
             val meta = popNextWaveMeta(stationChain) ?: return null
             val yaId = "$YA_PREFIX${meta.id}"
             if (yaId in blacklistedIds) return@repeat
+
+            // Сначала фильтруем по языку и строгому жанру ДО скачивания файла,
+            // чтобы не тянуть в кэш и папку загрузок чужие жанры (рэп/электронику под поп).
+            if (!matchesLanguageMeta(meta, languageFilter)) return@repeat
+            if (!matchesGenreStrict(meta.genre, genreFilter, fromExactGenreStation)) return@repeat
 
             val resolved = resolveMetaToLocalTrack(meta, localTracks, markAsWaveLocal = true)
             if (
                 resolved != null &&
                 resolved.id !in blacklistedIds &&
                 matchesLanguage(resolved, languageFilter) &&
-                matchesGenreOrNeighbor(resolved, genreFilter) &&
+                matchesGenreStrict(
+                    rawGenre = resolved.genre.ifBlank { meta.genre },
+                    genreFilter = genreFilter,
+                    fromExactGenreStation = fromExactGenreStation,
+                ) &&
                 (coordinator?.acceptRemoteCandidate(
                     track = resolved,
                     blacklistedTracks = blacklistedIds,
@@ -201,7 +248,7 @@ class YandexQueueBridge(
                     stationFallbackIndex = idx
                     break
                 } else {
-                    Log.d(TAG, "Station $targetStation exhausted/empty, trying neighbor station")
+                    Log.d(TAG, "Station $targetStation exhausted/empty, trying next station")
                 }
             }
         }
@@ -216,10 +263,15 @@ class YandexQueueBridge(
         val matchedLocal = matchLocalTrack(meta, localTracks)
         if (matchedLocal != null) {
             Log.d(TAG, "Wave matched local: ${matchedLocal.artist} - ${matchedLocal.title}")
+            client.cacheCoverIfMissing(meta)
+            val effectiveGenre = matchedLocal.genre.ifBlank { EmbeddedCoverParser.normalizeGenreTag(meta.genre) }
             return if (markAsWaveLocal) {
-                matchedLocal.copy(displayName = "$YA_LOCAL_MARKER${matchedLocal.displayName}")
+                matchedLocal.copy(
+                    displayName = "$YA_LOCAL_MARKER${matchedLocal.displayName}",
+                    genre = effectiveGenre,
+                )
             } else {
-                matchedLocal
+                matchedLocal.copy(genre = effectiveGenre)
             }
         }
 
@@ -230,7 +282,7 @@ class YandexQueueBridge(
             artist = meta.artist.ifBlank { "Неизвестный артист" },
             title = meta.title.ifBlank { file.nameWithoutExtension },
             album = meta.album,
-            genre = meta.genre.ifBlank { "yandex" },
+            genre = EmbeddedCoverParser.normalizeGenreTag(meta.genre),
             durationMs = meta.durationMs,
             albumId = 0L,
             displayName = file.name,

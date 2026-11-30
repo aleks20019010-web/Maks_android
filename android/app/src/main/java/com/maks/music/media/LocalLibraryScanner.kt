@@ -32,11 +32,13 @@ class LocalLibraryScanner(
 ) : LocalCatalogLookup {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val genreCachePrefs = context.getSharedPreferences(GENRE_CACHE_PREFS, Context.MODE_PRIVATE)
     private val settingsPrefs = context.getSharedPreferences("maks_settings", Context.MODE_PRIVATE)
     private val indexWriteLock = Any()
     private val scanLock = Any()
     private val foldersLock = Any()
     private val coverDecodeSemaphore = Semaphore(2)
+    private val thumbDecodeSemaphore = Semaphore(2)
 
     private val thumbnailCache = object : LruCache<String, Bitmap>(6 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
@@ -119,9 +121,10 @@ class LocalLibraryScanner(
         val result = mutableListOf<LocalTrack>()
         val seenKeys = HashSet<String>()
         val seenTrackIds = HashSet<String>()
+        val indexGenres = loadIndexGenreMap()
 
-        scanMediaStore(result, seenKeys, seenTrackIds)
-        scanCustomFoldersFast(result, seenKeys, seenTrackIds)
+        scanMediaStore(result, seenKeys, seenTrackIds, indexGenres)
+        scanCustomFoldersFast(result, seenKeys, seenTrackIds, indexGenres)
 
         result.sortWith(compareBy<LocalTrack>({ it.artist.lowercase() }, { it.title.lowercase() }, { it.id }))
         rebuildIndexes(result)
@@ -129,6 +132,227 @@ class LocalLibraryScanner(
             writeIndexFile(result)
         }
         result
+    }
+
+    private fun loadIndexGenreMap(): Map<String, String> {
+        val map = HashMap<String, String>()
+        val candidates = listOf(
+            File(context.filesDir, INDEX_FILE_NAME),
+            File(
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "Maks"),
+                INDEX_FILE_NAME,
+            ),
+        )
+        for (f in candidates) {
+            if (!f.exists() || !f.isFile) continue
+            runCatching {
+                val arr = JSONArray(f.readText(Charsets.UTF_8))
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val genre = EmbeddedCoverParser.normalizeGenreTag(obj.optString("genre"))
+                    if (genre.isBlank()) continue
+                    val tid = obj.optString("trackId").trim()
+                    if (tid.isNotEmpty()) map.putIfAbsent("id:$tid", genre)
+                    val artist = normalizeYo(obj.optString("artist").trim().lowercase())
+                    val title = normalizeYo(obj.optString("title").trim().lowercase())
+                    if (artist.isNotEmpty() && title.isNotEmpty()) {
+                        map.putIfAbsent("at:$artist|$title", genre)
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    private fun lookupGenreFallback(
+        trackId: String,
+        artist: String,
+        title: String,
+        displayName: String,
+        size: Long,
+        indexGenres: Map<String, String>,
+        folderHints: List<String>,
+    ): String {
+        val bracketId = extractBracketId(displayName)
+        if (!bracketId.isNullOrBlank()) {
+            indexGenres["id:$bracketId"]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        if (artist.isNotBlank() && title.isNotBlank()) {
+            val atKey = "at:${normalizeYo(artist.lowercase())}|${normalizeYo(title.lowercase())}"
+            indexGenres[atKey]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        val cachedById = genreCachePrefs.getString(trackId, null)
+        if (!cachedById.isNullOrBlank() && cachedById != NO_GENRE_SENTINEL) {
+            return cachedById
+        }
+        if (displayName.isNotBlank() && size > 0L) {
+            val sigKey = "sig:${displayName.lowercase()}|$size"
+            val cachedBySig = genreCachePrefs.getString(sigKey, null)
+            if (!cachedBySig.isNullOrBlank() && cachedBySig != NO_GENRE_SENTINEL) {
+                return cachedBySig
+            }
+        }
+        for (folder in folderHints) {
+            val inferred = GenreSimilarity.inferGenreFromFolderName(folder)
+            if (inferred.isNotBlank()) return inferred
+        }
+        return ""
+    }
+
+    private fun loadLegacyMediaStoreGenreMap(): Map<Long, String> {
+        val map = HashMap<Long, String>()
+        runCatching {
+            val genresUri = MediaStore.Audio.Genres.EXTERNAL_CONTENT_URI
+            val genres = mutableListOf<Pair<Long, String>>()
+            context.contentResolver.query(
+                genresUri,
+                arrayOf(MediaStore.Audio.Genres._ID, MediaStore.Audio.Genres.NAME),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                val idIdx = c.getColumnIndex(MediaStore.Audio.Genres._ID)
+                val nameIdx = c.getColumnIndex(MediaStore.Audio.Genres.NAME)
+                if (idIdx >= 0 && nameIdx >= 0) {
+                    while (c.moveToNext()) {
+                        val gid = c.getLong(idIdx)
+                        val gname = EmbeddedCoverParser.normalizeGenreTag(c.getString(nameIdx))
+                        if (gname.isNotBlank()) genres += gid to gname
+                    }
+                }
+            }
+            for ((gid, gname) in genres) {
+                runCatching {
+                    val membersUri = MediaStore.Audio.Genres.Members.getContentUri("external", gid)
+                    context.contentResolver.query(
+                        membersUri,
+                        arrayOf(MediaStore.Audio.Genres.Members.AUDIO_ID),
+                        null,
+                        null,
+                        null,
+                    )?.use { mc ->
+                        val aIdx = mc.getColumnIndex(MediaStore.Audio.Genres.Members.AUDIO_ID)
+                        if (aIdx >= 0) {
+                            while (mc.moveToNext()) {
+                                val audioId = mc.getLong(aIdx)
+                                map.putIfAbsent(audioId, gname)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    /**
+     * Фоновое чтение встроенных тегов жанра (ID3v2 TCON / FLAC / MP4 / Ogg / MediaMetadataRetriever)
+     * для треков, у которых MediaStore или SAF не вернул жанр.
+     * Результаты кэшируются в SharedPreferences, поэтому последующие запуски мгновенны.
+     */
+    fun enrichMissingGenres(onBatchUpdated: ((List<LocalTrack>) -> Unit)? = null): List<LocalTrack> {
+        val snapshot = tracks
+        if (snapshot.isEmpty()) return snapshot
+
+        val pendingIndices = ArrayList<Int>()
+        for (i in snapshot.indices) {
+            val t = snapshot[i]
+            if (t.genre.isNotBlank()) continue
+            val cached = genreCachePrefs.getString(t.id, null)
+            if (cached == NO_GENRE_SENTINEL) continue
+            pendingIndices += i
+        }
+        if (pendingIndices.isEmpty()) return snapshot
+
+        val updated = snapshot.toMutableList()
+        val editor = genreCachePrefs.edit()
+        var changedCount = 0
+        var processed = 0
+
+        for (idx in pendingIndices) {
+            val t = updated[idx]
+            val extracted = readTrackGenreTag(t)
+            if (extracted.isNotBlank()) {
+                updated[idx] = t.copy(genre = extracted)
+                editor.putString(t.id, extracted)
+                changedCount++
+            } else {
+                editor.putString(t.id, NO_GENRE_SENTINEL)
+            }
+            processed++
+            if (processed % 40 == 0) {
+                editor.apply()
+                if (changedCount > 0) {
+                    val copyNow = updated.toList()
+                    synchronized(scanLock) {
+                        if (tracks.size == copyNow.size) {
+                            rebuildIndexes(copyNow)
+                        }
+                    }
+                    onBatchUpdated?.invoke(copyNow)
+                }
+            }
+        }
+        editor.apply()
+
+        if (changedCount > 0) {
+            val finalCopy = updated.toList()
+            synchronized(scanLock) {
+                if (tracks.size == finalCopy.size) {
+                    rebuildIndexes(finalCopy)
+                }
+            }
+            onBatchUpdated?.invoke(finalCopy)
+            return finalCopy
+        }
+        return tracks
+    }
+
+    fun extractAndCacheGenreForTrack(track: LocalTrack): String {
+        if (track.genre.isNotBlank()) return track.genre
+        val cached = genreCachePrefs.getString(track.id, null)
+        if (!cached.isNullOrBlank()) {
+            return if (cached == NO_GENRE_SENTINEL) "" else cached
+        }
+        val extracted = readTrackGenreTag(track)
+        genreCachePrefs.edit()
+            .putString(track.id, extracted.ifBlank { NO_GENRE_SENTINEL })
+            .apply()
+        if (extracted.isNotBlank()) {
+            synchronized(scanLock) {
+                val cur = tracks
+                val idx = cur.indexOfFirst { it.id == track.id }
+                if (idx >= 0 && cur[idx].genre.isBlank()) {
+                    val next = cur.toMutableList()
+                    next[idx] = cur[idx].copy(genre = extracted)
+                    rebuildIndexes(next)
+                }
+            }
+        }
+        return extracted
+    }
+
+    private fun readTrackGenreTag(track: LocalTrack): String {
+        // 1. Сначала быстрый бинарный парсер (ID3v2 TCON / FLAC GENRE / MP4 ©gen / Ogg GENRE) —
+        //    работает стабильно на SAF URI, FLAC, OPUS и не создаёт тяжёлый нативный MediaMetadataRetriever.
+        val binaryGenre = EmbeddedCoverParser.extractGenreFast(context, track.contentUri)
+        if (binaryGenre.isNotBlank()) return binaryGenre
+
+        // 2. Фолбэк через MediaMetadataRetriever (через ParcelFileDescriptor для надёжности на SAF)
+        val retriever = MediaMetadataRetriever()
+        return try {
+            if (setRetrieverDataSource(retriever, track.contentUri)) {
+                EmbeddedCoverParser.normalizeGenreTag(
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)
+                )
+            } else {
+                ""
+            }
+        } catch (_: Throwable) {
+            ""
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     fun writeIndexFile(sourceTracks: List<LocalTrack> = tracks) {
@@ -162,6 +386,7 @@ class LocalLibraryScanner(
                 put("fileName", track.displayName)
                 put("docUri", track.contentUri.toString())
                 put("sizeBytes", 0L)
+                if (track.genre.isNotBlank()) put("genre", track.genre)
             }
             arr.put(obj)
         }
@@ -186,6 +411,7 @@ class LocalLibraryScanner(
         result: MutableList<LocalTrack>,
         seenKeys: MutableSet<String>,
         seenTrackIds: MutableSet<String>,
+        indexGenres: Map<String, String>,
     ) {
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
@@ -248,6 +474,7 @@ class LocalLibraryScanner(
 
                 if (idCol < 0) return@use
 
+                val legacyGenreMap = if (genreCol < 0) loadLegacyMediaStoreGenreMap() else emptyMap()
                 val minDur = minDurationMs()
 
                 while (c.moveToNext()) {
@@ -278,7 +505,21 @@ class LocalLibraryScanner(
 
                         val album = if (albumCol >= 0 && !c.isNull(albumCol)) c.getString(albumCol).orEmpty().trim() else ""
                         val albumId = if (albumIdCol >= 0 && !c.isNull(albumIdCol)) c.getLong(albumIdCol) else 0L
-                        val genre = if (genreCol >= 0 && !c.isNull(genreCol)) c.getString(genreCol).orEmpty().trim().lowercase() else ""
+                        val rawMsGenre = if (genreCol >= 0 && !c.isNull(genreCol)) c.getString(genreCol).orEmpty() else ""
+                        val normalizedMsGenre = EmbeddedCoverParser.normalizeGenreTag(rawMsGenre)
+                            .ifBlank { legacyGenreMap[id].orEmpty() }
+                        val relFolders = relPath.split('/').filter { it.isNotBlank() }
+                        val genre = normalizedMsGenre.ifBlank {
+                            lookupGenreFallback(
+                                trackId = trackId,
+                                artist = artist,
+                                title = title,
+                                displayName = displayName,
+                                size = size,
+                                indexGenres = indexGenres,
+                                folderHints = relFolders,
+                            )
+                        }
 
                         val uri = ContentUris.withAppendedId(collection, id)
                         val nameLow = displayName.lowercase()
@@ -313,6 +554,7 @@ class LocalLibraryScanner(
         result: MutableList<LocalTrack>,
         seenKeys: MutableSet<String>,
         seenTrackIds: MutableSet<String>,
+        indexGenres: Map<String, String>,
     ) {
         val folders = LinkedHashSet<String>()
         folders.addAll(savedFolderUris())
@@ -338,6 +580,7 @@ class LocalLibraryScanner(
                     seenKeys = seenKeys,
                     seenTrackIds = seenTrackIds,
                     visitedDirIds = visitedDirIds,
+                    indexGenres = indexGenres,
                 )
             }
         }
@@ -353,6 +596,7 @@ class LocalLibraryScanner(
         seenKeys: MutableSet<String>,
         seenTrackIds: MutableSet<String>,
         visitedDirIds: MutableSet<String>,
+        indexGenres: Map<String, String>,
     ) {
         if (depth > 6 || result.size >= MAX_TRACKS) return
         val dirKey = "${treeUri.authority}|$parentDocId"
@@ -424,13 +668,26 @@ class LocalLibraryScanner(
                             ""
                         }
 
+                        val resolvedGenre = lookupGenreFallback(
+                            trackId = trackId,
+                            artist = artist,
+                            title = title,
+                            displayName = name,
+                            size = size,
+                            indexGenres = indexGenres,
+                            folderHints = listOfNotNull(
+                                parentFolderName.takeIf { it.isNotBlank() },
+                                grandParentFolderName.takeIf { it.isNotBlank() },
+                            ),
+                        )
+
                         result += LocalTrack(
                             id = trackId,
                             contentUri = docUri,
                             artist = artist,
                             title = title,
                             album = album,
-                            genre = "",
+                            genre = resolvedGenre,
                             durationMs = 0L,
                             albumId = 0L,
                             displayName = name,
@@ -452,6 +709,7 @@ class LocalLibraryScanner(
                 seenKeys = seenKeys,
                 seenTrackIds = seenTrackIds,
                 visitedDirIds = visitedDirIds,
+                indexGenres = indexGenres,
             )
         }
     }
@@ -486,12 +744,19 @@ class LocalLibraryScanner(
 
     private companion object {
         const val PREFS_NAME = "maks_music_library_prefs"
+        const val GENRE_CACHE_PREFS = "maks_track_genres_cache"
+        const val NO_GENRE_SENTINEL = "__no_genre__"
         const val KEY_FOLDERS = "saf_folder_uris"
         const val INDEX_FILE_NAME = "local_index.json"
         const val MAX_TRACKS = 8000
-        const val MAX_COVER_BYTES = 4 * 1024 * 1024
+        const val MAX_COVER_BYTES = 12 * 1024 * 1024
         val BRACKET_ID_SUFFIX_REGEX = Regex("""\s*\[[0-9a-zA-Z_-]{3,24}\]\s*$""")
         val AUDIO_EXTENSIONS = setOf("mp3", "flac", "m4a", "ogg", "wav", "opus", "aac", "wma", "alac")
+        val FOLDER_COVER_NAMES = listOf(
+            "cover.jpg", "cover.jpeg", "cover.png", "cover.webp",
+            "folder.jpg", "folder.jpeg", "folder.png",
+            "front.jpg", "front.png", "album.jpg", "albumart.jpg",
+        )
         val GENERIC_FOLDER_NAMES = setOf(
             "music", "музыка", "download", "downloads", "загрузки",
             "audio", "аудио", "maks", "yandex_cache", "yandex", "primary", "0", "без альбома",
@@ -587,32 +852,14 @@ class LocalLibraryScanner(
         if (langFiltered.isEmpty()) return emptyList()
 
         val tagHints = mutableSetOf(clean)
-        if (clean == "electro") {
-            tagHints.addAll(listOf("electronic", "electronics", "edm", "dance", "house", "techno", "trance", "dnb", "dubstep"))
-        } else if (clean == "rusrock") {
-            tagHints.addAll(listOf("rusrock", "rock", "punk", "postpunk", "alternative", "hardrock", "folkrock", "indie", "рок", "панк"))
-        } else if (clean == "rusestrada") {
-            tagHints.addAll(listOf("rusestrada", "estrada", "pop", "ruspop", "эстрада"))
-        }
         genreTagsMap[clean]?.let { tagHints.addAll(it) }
-        for ((alias, tags) in genreTagsMap) {
-            if (clean in tags || alias == clean) {
-                tagHints.addAll(tags)
-            }
-        }
 
         val matches = langFiltered.filter { t ->
-            val gLow = normalizeYo(t.genre.lowercase())
-            val aLow = normalizeYo(t.album.lowercase())
-            tagHints.any { h -> gLow.contains(h) || aLow.contains(h) } ||
-                GenreSimilarity.matchWeight(t, clean) >= 1.0
+            if (t.genre.isBlank()) return@filter false
+            GenreSimilarity.matchWeight(t, clean) >= 1.0 ||
+                tagHints.any { h -> GenreSimilarity.isExactGenreMatch(t.genre, h) }
         }
-        if (matches.isNotEmpty()) return matches.shuffled()
-
-        if (effectiveLang == "russian" && (clean.startsWith("rus") || clean == "shanson")) {
-            return langFiltered.shuffled()
-        }
-        return emptyList()
+        return matches.shuffled()
     }
 
     fun findByMood(
@@ -692,7 +939,6 @@ class LocalLibraryScanner(
 
     fun loadCoverArt(track: LocalTrack): Bitmap? {
         coverCache.get(track.id)?.takeIf { !it.isRecycled }?.let { return it }
-        if (track.id in missingThumbIds) return null
 
         val acquired = runCatching {
             coverDecodeSemaphore.acquire()
@@ -703,28 +949,57 @@ class LocalLibraryScanner(
         return try {
             coverCache.get(track.id)?.takeIf { !it.isRecycled }?.let { return it }
             val loaded = runCatching { decodeCoverArtBounded(track, maxSide = 512, preferRgb565 = false) }.getOrNull()
-            if (loaded == null || loaded.isRecycled) {
-                missingThumbIds.add(track.id)
-                null
-            } else {
+            if (loaded != null && !loaded.isRecycled) {
+                missingThumbIds.remove(track.id)
                 coverCache.put(track.id, loaded)
                 loaded
+            } else {
+                null
             }
         } catch (_: Throwable) {
-            missingThumbIds.add(track.id)
             null
         } finally {
             coverDecodeSemaphore.release()
         }
     }
 
+    private fun setRetrieverDataSource(retriever: MediaMetadataRetriever, uri: Uri): Boolean {
+        if (uri.scheme == "file") {
+            val path = uri.path
+            if (!path.isNullOrBlank()) {
+                val ok = runCatching {
+                    retriever.setDataSource(path)
+                    true
+                }.getOrDefault(false)
+                if (ok) return true
+            }
+        } else {
+            // Открытие через ParcelFileDescriptor работает заметно стабильнее на SAF URI и Android 11-15
+            val okFd = runCatching {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    retriever.setDataSource(pfd.fileDescriptor)
+                    true
+                } ?: false
+            }.getOrDefault(false)
+            if (okFd) return true
+        }
+        return runCatching {
+            retriever.setDataSource(context, uri)
+            true
+        }.getOrDefault(false)
+    }
+
     private fun decodeCoverArtBounded(track: LocalTrack, maxSide: Int, preferRgb565: Boolean): Bitmap? {
+        // 1. Встроенная обложка через MediaMetadataRetriever (ParcelFileDescriptor / file path / content Uri)
         val retriever = MediaMetadataRetriever()
         val embedded = try {
-            retriever.setDataSource(context, track.contentUri)
-            val bytes = retriever.embeddedPicture
-            if (bytes != null && bytes.size <= MAX_COVER_BYTES) {
-                decodeSampledByteArray(bytes, maxSide, preferRgb565)
+            if (setRetrieverDataSource(retriever, track.contentUri)) {
+                val bytes = retriever.embeddedPicture
+                if (bytes != null && bytes.isNotEmpty() && bytes.size <= MAX_COVER_BYTES) {
+                    decodeSampledByteArray(bytes, maxSide, preferRgb565)
+                } else {
+                    null
+                }
             } else {
                 null
             }
@@ -735,7 +1010,29 @@ class LocalLibraryScanner(
         }
         if (embedded != null && !embedded.isRecycled) return embedded
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // 2. Прямой бинарный парсер встроенной обложки (ID3v2 APIC/PIC, FLAC PICTURE, MP4 covr, Ogg/Opus)
+        val directBytes = runCatching {
+            EmbeddedCoverParser.extractCoverBytes(context, track.contentUri, MAX_COVER_BYTES)
+        }.getOrNull()
+        if (directBytes != null && directBytes.isNotEmpty()) {
+            val directBitmap = decodeSampledByteArray(directBytes, maxSide, preferRgb565)
+            if (directBitmap != null && !directBitmap.isRecycled) return directBitmap
+        }
+
+        // 3. Кэшированная обложка из Яндекс Музыки (по ya_<id> или [trackId] в имени файла)
+        val yandexCoverFile = findCachedYandexCoverFile(track)
+        if (yandexCoverFile != null) {
+            val yaBitmap = runCatching {
+                yandexCoverFile.inputStream().use { inp ->
+                    val raw = readBoundedBytes(inp, MAX_COVER_BYTES)
+                    if (raw.isNotEmpty()) decodeSampledByteArray(raw, maxSide, preferRgb565) else null
+                }
+            }.getOrNull()
+            if (yaBitmap != null && !yaBitmap.isRecycled) return yaBitmap
+        }
+
+        // 4. MediaStore / ContentResolver thumbnail (Android 10+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && track.contentUri.scheme == "content") {
             val thumb = runCatching {
                 context.contentResolver.loadThumbnail(
                     track.contentUri,
@@ -746,6 +1043,7 @@ class LocalLibraryScanner(
             if (thumb != null && !thumb.isRecycled) return thumb
         }
 
+        // 5. MediaStore albumart по albumId
         if (track.albumId > 0L) {
             val albumArtUri = ContentUris.withAppendedId(
                 Uri.parse("content://media/external/audio/albumart"),
@@ -760,6 +1058,45 @@ class LocalLibraryScanner(
             if (streamBitmap != null && !streamBitmap.isRecycled) return streamBitmap
         }
 
+        // 6. Внешняя обложка рядом с файлом (cover.jpg / folder.jpg / front.jpg) для file:// треков
+        if (track.contentUri.scheme == "file") {
+            val parentDir = track.contentUri.path?.let { File(it).parentFile }
+            if (parentDir != null && parentDir.isDirectory) {
+                for (coverName in FOLDER_COVER_NAMES) {
+                    val f = File(parentDir, coverName)
+                    if (f.exists() && f.isFile && f.length() in 1024L..MAX_COVER_BYTES.toLong()) {
+                        val folderBmp = runCatching {
+                            f.inputStream().use { inp ->
+                                val raw = readBoundedBytes(inp, MAX_COVER_BYTES)
+                                if (raw.isNotEmpty()) decodeSampledByteArray(raw, maxSide, preferRgb565) else null
+                            }
+                        }.getOrNull()
+                        if (folderBmp != null && !folderBmp.isRecycled) return folderBmp
+                    }
+                }
+            }
+        }
+
+        return null
+    }
+
+    private fun findCachedYandexCoverFile(track: LocalTrack): File? {
+        val coversDir = File(File(context.cacheDir, "yandex_cache"), "covers")
+        if (!coversDir.exists() || !coversDir.isDirectory) return null
+        val candidates = buildList {
+            if (track.id.startsWith("ya_")) {
+                add(track.id.removePrefix("ya_"))
+            }
+            extractBracketId(track.displayName)?.let { add(it) }
+        }.filter { it.isNotBlank() }.distinct()
+
+        for (cid in candidates) {
+            val safe = cid.replace(Regex("[^a-zA-Z0-9_.-]+"), "_")
+            val file = File(coversDir, "$safe.jpg")
+            if (file.exists() && file.isFile && file.length() > 1024L) {
+                return file
+            }
+        }
         return null
     }
 
@@ -778,8 +1115,9 @@ class LocalLibraryScanner(
     }
 
     private fun decodeSampledByteArray(bytes: ByteArray, maxSide: Int, preferRgb565: Boolean): Bitmap? = runCatching {
+        val cleanBytes = EmbeddedCoverParser.stripToImageMagic(bytes) ?: bytes
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        BitmapFactory.decodeByteArray(cleanBytes, 0, cleanBytes.size, boundsOpts)
         if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return@runCatching null
 
         var inSampleSize = 1
@@ -795,7 +1133,7 @@ class LocalLibraryScanner(
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
         }
-        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return@runCatching null
+        val decoded = BitmapFactory.decodeByteArray(cleanBytes, 0, cleanBytes.size, decodeOpts) ?: return@runCatching null
         if (decoded.width <= maxSide && decoded.height <= maxSide) return@runCatching decoded
 
         val ratio = minOf(maxSide.toFloat() / decoded.width, maxSide.toFloat() / decoded.height)
@@ -812,26 +1150,35 @@ class LocalLibraryScanner(
         if (track.id in missingThumbIds) return null
 
         val acquired = runCatching {
-            coverDecodeSemaphore.acquire()
+            thumbDecodeSemaphore.acquire()
             true
         }.getOrDefault(false)
         if (!acquired) return null
 
         return try {
             thumbnailCache.get(track.id)?.takeIf { !it.isRecycled }?.let { return it }
-            val thumb = runCatching { decodeCoverArtBounded(track, maxSide = 128, preferRgb565 = true) }.getOrNull()
+            var completedCleanly = false
+            val thumb = try {
+                val decoded = decodeCoverArtBounded(track, maxSide = 128, preferRgb565 = true)
+                completedCleanly = true
+                decoded
+            } catch (_: Throwable) {
+                null
+            }
             if (thumb == null || thumb.isRecycled) {
-                missingThumbIds.add(track.id)
+                if (completedCleanly && !Thread.currentThread().isInterrupted) {
+                    missingThumbIds.add(track.id)
+                }
                 null
             } else {
+                missingThumbIds.remove(track.id)
                 thumbnailCache.put(track.id, thumb)
                 thumb
             }
         } catch (_: Throwable) {
-            missingThumbIds.add(track.id)
             null
         } finally {
-            coverDecodeSemaphore.release()
+            thumbDecodeSemaphore.release()
         }
     }
 

@@ -499,36 +499,30 @@ class SmartWaveEngine(
         val genreWeightMap = HashMap<String, Double>(pool.size)
         if (!targetGenre.isNullOrBlank()) {
             val exactMatches = mutableListOf<LocalTrack>()
-            val neighborMatches = mutableListOf<LocalTrack>()
-
             for (t in pool) {
                 val w = GenreSimilarity.matchWeight(t, targetGenre)
                 if (w >= 1.0) {
                     exactMatches += t
                     genreWeightMap[t.id] = 1.0
-                } else if (w > 0.0) {
-                    neighborMatches += t
-                    genreWeightMap[t.id] = w
                 }
             }
 
-            val freshExact = coordinator.filterLocalCandidates(
-                candidates = exactMatches,
-                settings = settings,
-                trackStats = trackStats,
-                blacklistedTracks = blacklistedTracks,
-                blacklistedArtists = blacklistedArtists,
-                nowMs = now,
-                strictSessionOnly = true,
-            )
-
-            pool = when {
-                freshExact.size >= 5 -> exactMatches
-                exactMatches.isNotEmpty() || neighborMatches.isNotEmpty() -> {
-                    (exactMatches + neighborMatches).distinctBy { it.id }
-                }
-                else -> pool
+            if (exactMatches.isEmpty()) {
+                return FilteredPool(
+                    pool = emptyList(),
+                    fresh = emptyList(),
+                    nowMs = now,
+                    artistWeights = artistWeights,
+                    habitScores = habitScores,
+                    trackStats = trackStats,
+                    likedIds = likedIds,
+                    likedKeys = likedKeys,
+                    genreWeightMap = emptyMap(),
+                    moodMatchMap = emptyMap(),
+                    tasteMap = tasteMap,
+                )
             }
+            pool = exactMatches
         }
 
         val moodMatchMap = HashMap<String, Boolean>(pool.size)

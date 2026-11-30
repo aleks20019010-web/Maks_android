@@ -473,6 +473,23 @@ class LocalMusicController(
                                 }
                             }
                         }
+
+                        // Фоновое дочитывание реальных тегов жанра (ID3v2/FLAC/MP4/Ogg) для треков без тега в MediaStore/SAF
+                        genreEnrichJob?.cancel()
+                        genreEnrichJob = scope.launch(Dispatchers.IO) {
+                            runCatching {
+                                scanner.enrichMissingGenres { updatedTracks ->
+                                    scope.launch(Dispatchers.Main) {
+                                        _uiState.update {
+                                            it.copy(
+                                                libraryCount = updatedTracks.size,
+                                                allTracks = updatedTracks,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     } finally {
                         withContext(Dispatchers.Main) {
                             _uiState.update { it.copy(isScanning = false) }
@@ -507,6 +524,7 @@ class LocalMusicController(
 
     val yandexClient = YandexMusicClient(context)
     private val yandexBridge = YandexQueueBridge(yandexClient, waveEngine.coordinator)
+    private var genreEnrichJob: Job? = null
 
     @Volatile
     private var isWaveMode: Boolean = false
@@ -581,11 +599,16 @@ class LocalMusicController(
             emptyList()
         }
 
-        // Если библиотека уже просканирована, но под заданный язык/фильтр нет ни одного трека — честно возвращаем false
-        if (cachedPool.isNotEmpty() && quickList.isEmpty()) {
+        val canUseYandexWave = settings.character != WaveCharacter.FAVORITES &&
+            yandexClient.isConfigured() &&
+            !yandexClient.isTemporarilyDown()
+
+        // Если локальных треков под строгий фильтр нет, но подключён Яндекс — стартуем волну с Яндекса;
+        // если Яндекса нет — честно возвращаем false (никогда не подмешиваем чужой жанр).
+        if (cachedPool.isNotEmpty() && quickList.isEmpty() && !canUseYandexWave) {
             return false
         }
-        if (cachedPool.isEmpty() && hasCompletedInitialScan) {
+        if (cachedPool.isEmpty() && hasCompletedInitialScan && !canUseYandexWave) {
             return false
         }
 
@@ -608,33 +631,51 @@ class LocalMusicController(
                 launchBackgroundYandexSync()
             }
             val pool = if (cachedPool.isNotEmpty()) cachedPool else ensureTracksLoaded()
-            if (pool.isEmpty()) return@launch
 
             val seedIds = quickList.map { it.id }.toSet()
-            val tail = runCatching {
-                waveEngine.buildWaveQueue(
-                    allTracks = pool,
-                    settings = settings,
-                    size = (30 - quickList.size).coerceAtLeast(10),
-                    excludeTrackIds = seedIds,
-                )
-            }.getOrDefault(emptyList())
+            val tail = if (pool.isNotEmpty()) {
+                runCatching {
+                    waveEngine.buildWaveQueue(
+                        allTracks = pool,
+                        settings = settings,
+                        size = (30 - quickList.size).coerceAtLeast(10),
+                        excludeTrackIds = seedIds,
+                    )
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+
+            // Если локальная библиотека не дала треков под заданный жанр/язык, пробуем загрузить первый трек с Яндекса
+            var yandexStarter: LocalTrack? = null
+            if (quickList.isEmpty() && tail.isEmpty() && canUseYandexWave) {
+                val blacklisted = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(cachedBlacklistedTrackIds)
+                yandexStarter = runCatching {
+                    yandexBridge.fetchNextWaveTrack(
+                        defaultStationId = "user:onyourwave",
+                        languageFilter = settings.languageFilter,
+                        genreFilter = settings.genreFilter,
+                        localTracks = pool,
+                        blacklistedIds = blacklisted,
+                    )
+                }.getOrNull()
+            }
 
             withContext(Dispatchers.Main) {
                 if (!isWaveMode) return@withContext
                 if (quickList.isEmpty()) {
-                    val full = if (tail.isNotEmpty()) {
-                        tail
-                    } else {
-                        runCatching { waveEngine.buildWaveQueue(pool, settings, size = 30) }
+                    val hasStrictFilter = settings.character == WaveCharacter.FAVORITES ||
+                        settings.languageFilter != null ||
+                        !settings.genreFilter.isNullOrBlank()
+                    val full = when {
+                        tail.isNotEmpty() -> tail
+                        yandexStarter != null -> listOf(yandexStarter)
+                        pool.isNotEmpty() -> runCatching { waveEngine.buildWaveQueue(pool, settings, size = 30) }
                             .getOrDefault(emptyList())
                             .ifEmpty {
-                                if (settings.character == WaveCharacter.FAVORITES || settings.languageFilter != null) {
-                                    emptyList()
-                                } else {
-                                    pool.shuffled().take(30)
-                                }
+                                if (hasStrictFilter) emptyList() else pool.shuffled().take(30)
                             }
+                        else -> emptyList()
                     }
                     if (full.isNotEmpty()) {
                         startQueue(full, settings.displayLabel(), useFadeIn = useFadeIn)
@@ -1389,15 +1430,14 @@ class LocalMusicController(
             val liked = initialLiked || likedInDb
             val cover = runCatching { scanner.loadCoverArt(track) }.getOrNull()?.takeIf { !it.isRecycled }
             val artBytes = cover?.let { getOrEncodeArtworkBytes(track.id, it) }
-            val lyrics = runCatching { LyricsExtractor.extract(context, track.contentUri) }.getOrDefault(emptyList())
 
+            // Показываем обложку и статус лайка МГНОВЕННО, не дожидаясь парсинга текста песни
             withContext(Dispatchers.Main) {
                 if (currentTrack()?.id == track.id) {
                     val safeCover = cover?.takeIf { !it.isRecycled }
                     _uiState.update {
                         it.copy(
                             coverArt = safeCover,
-                            currentLyrics = lyrics,
                             isCurrentLiked = liked,
                             likedTrackIds = if (liked) it.likedTrackIds + track.id else it.likedTrackIds,
                         )
@@ -1421,6 +1461,19 @@ class LocalMusicController(
                                 activePlayer.replaceMediaItem(0, updatedItem)
                             }
                         }
+                    }
+                }
+            }
+
+            if (track.genre.isBlank()) {
+                runCatching { scanner.extractAndCacheGenreForTrack(track) }
+            }
+
+            val lyrics = runCatching { LyricsExtractor.extract(context, track.contentUri) }.getOrDefault(emptyList())
+            if (lyrics.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    if (currentTrack()?.id == track.id) {
+                        _uiState.update { it.copy(currentLyrics = lyrics) }
                     }
                 }
             }

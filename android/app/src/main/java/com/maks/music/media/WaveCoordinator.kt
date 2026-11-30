@@ -152,6 +152,13 @@ class WaveCoordinator(
             "not-russian" -> if (track.isRussian) return false
         }
 
+        val targetGenre = settings.genreFilter?.trim()
+        if (!targetGenre.isNullOrBlank() && track.genre.isNotBlank()) {
+            if (!GenreSimilarity.isExactGenreMatch(track.genre, targetGenre)) {
+                return false
+            }
+        }
+
         if (enforceCooldown && settings.character != WaveCharacter.FAVORITES) {
             val lastPlayed = trackStats[track.id]?.second ?: 0L
             if (lastPlayed > 0L && (nowMs - lastPlayed) < RECENT_COOLDOWN_MS) {

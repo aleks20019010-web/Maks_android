@@ -1,8 +1,10 @@
 package com.maks.music.media
 
 /**
- * Граф близости жанров для плавного перехода на смежные стили,
- * когда основной жанр заканчивается в библиотеке или Яндекс отдаёт мало треков.
+ * Точная классификация жанров и подбор станций Яндекс Музыки.
+ * Сравнение выполняется ТОЛЬКО по нормализованному тегу жанра трека (без случайных
+ * подстрок из названия альбома) и с проверкой границ токенов, чтобы электроника/рэп/рок
+ * не подмешивались в поп и наоборот.
  */
 object GenreSimilarity {
 
@@ -11,116 +13,309 @@ object GenreSimilarity {
         val aliases: List<String>,
         val neighbors: List<String>,
         val yandexSlugs: List<String>,
+        val yandexRussianSlugs: List<String> = yandexSlugs,
+        val yandexForeignSlugs: List<String> = yandexSlugs,
     )
+
+    private val TOKEN_SPLIT_REGEX = Regex("""[,;/|&+\n\r]+""")
+    private val WORD_SPLIT_REGEX = Regex("""[\s\-_]+""")
 
     private val buckets: List<GenreBucket> = listOf(
         GenreBucket(
             canonical = "pop",
-            aliases = listOf("pop", "поп", "synthpop", "синти-поп", "eurodance", "эстрада"),
-            neighbors = listOf("dance", "indie", "rnb", "electronic"),
-            yandexSlugs = listOf("pop", "ruspop", "dance", "indie"),
+            aliases = listOf(
+                "pop", "ruspop", "russian pop", "europop", "dance-pop", "dance pop",
+                "synthpop", "synth-pop", "electropop", "indie pop", "art pop", "dream pop",
+                "teen pop", "latin pop", "k-pop", "kpop", "j-pop", "jpop", "top 40",
+                "estrada", "rusestrada", "поп", "попса", "поп-музыка", "поп музыка",
+                "русский поп", "русская поп", "эстрада", "русская эстрада", "синти-поп",
+            ),
+            neighbors = emptyList(),
+            yandexSlugs = listOf("pop", "ruspop"),
+            yandexRussianSlugs = listOf("ruspop", "rusestrada"),
+            yandexForeignSlugs = listOf("pop"),
         ),
         GenreBucket(
             canonical = "dance",
-            aliases = listOf("dance", "disco", "club", "танцевальная", "диско"),
-            neighbors = listOf("pop", "electronic", "rnb"),
-            yandexSlugs = listOf("dance", "pop", "electronic"),
+            aliases = listOf(
+                "dance", "disco", "eurodance", "club", "club-house", "dance hall",
+                "танцевальная", "диско",
+            ),
+            neighbors = listOf("electronic"),
+            yandexSlugs = listOf("dance"),
+            yandexRussianSlugs = listOf("dance"),
+            yandexForeignSlugs = listOf("dance"),
         ),
         GenreBucket(
             canonical = "electronic",
-            aliases = listOf("electronic", "electro", "synth", "dnb", "drum", "house", "techno", "trance", "idm", "электроника"),
-            neighbors = listOf("dance", "pop", "ambient", "indie"),
-            yandexSlugs = listOf("electronic", "dance", "ambient", "pop"),
-        ),
-        GenreBucket(
-            canonical = "indie",
-            aliases = listOf("indie", "alternative", "folk", "britpop", "инди", "альтернатива", "фолк"),
-            neighbors = listOf("rock", "pop", "electronic", "jazz"),
-            yandexSlugs = listOf("indie", "alternative", "rock", "pop"),
-        ),
-        GenreBucket(
-            canonical = "rock",
-            aliases = listOf("rock", "punk", "grunge", "alt", "рок", "панк", "гранж", "русский рок"),
-            neighbors = listOf("indie", "metal", "pop"),
-            yandexSlugs = listOf("rock", "rusrock", "alternative", "indie", "metal"),
-        ),
-        GenreBucket(
-            canonical = "metal",
-            aliases = listOf("metal", "heavy", "thrash", "core", "death", "doom", "industrial", "метал", "хард"),
-            neighbors = listOf("rock", "indie"),
-            yandexSlugs = listOf("metal", "rock", "hardrock"),
+            aliases = listOf(
+                "electronic", "electronics", "electro", "edm", "edmgenre",
+                "dnb", "drum and bass", "drum & bass", "jungle", "breakbeat",
+                "house", "deep house", "tech house", "euro-house", "techno", "trance",
+                "psytrance", "dubstep", "idm", "rave", "big beat", "downtempo", "trip-hop",
+                "электроника", "электро", "хаус", "техно", "транс", "дабстеп",
+                "драм-н-бейс", "днб", "драм",
+            ),
+            neighbors = listOf("dance"),
+            yandexSlugs = listOf("electronics", "electronic"),
+            yandexRussianSlugs = listOf("electronics", "electronic"),
+            yandexForeignSlugs = listOf("electronics", "electronic"),
         ),
         GenreBucket(
             canonical = "rap",
-            aliases = listOf("rap", "hip-hop", "hip hop", "trap", "рэп", "хип-хоп", "трэп"),
-            neighbors = listOf("rnb", "electronic", "pop"),
-            yandexSlugs = listOf("rap", "rusrap", "rnb", "electronic"),
+            aliases = listOf(
+                "rap", "rusrap", "foreignrap", "hip-hop", "hip hop", "hiphop",
+                "trap", "drill", "grime", "gangsta", "boom bap", "g-funk",
+                "рэп", "реп", "рэпчик", "хип-хоп", "хип хоп", "трэп",
+            ),
+            neighbors = emptyList(),
+            yandexSlugs = listOf("rap", "rusrap"),
+            yandexRussianSlugs = listOf("rusrap"),
+            yandexForeignSlugs = listOf("foreignrap", "rap"),
+        ),
+        GenreBucket(
+            canonical = "rock",
+            aliases = listOf(
+                "rock", "rusrock", "classic rock", "hard rock", "hardrock", "soft rock",
+                "alternative", "alternative rock", "alt rock", "alt-rock",
+                "punk", "punk rock", "post-punk", "postpunk", "post-rock", "postrock",
+                "grunge", "folkrock", "folk-rock", "folk rock", "garage rock", "art rock",
+                "progressive rock", "psychedelic rock", "rock & roll", "ska", "britpop",
+                "рок", "русский рок", "русрок", "панк", "пост-панк", "пост-рок",
+                "гранж", "альтернатива", "фолк-рок", "ска",
+            ),
+            neighbors = listOf("indie"),
+            yandexSlugs = listOf("rock", "rusrock", "alternative"),
+            yandexRussianSlugs = listOf("rusrock"),
+            yandexForeignSlugs = listOf("rock", "alternative"),
+        ),
+        GenreBucket(
+            canonical = "metal",
+            aliases = listOf(
+                "metal", "heavy metal", "classicmetal", "epicmetal", "alternativemetal",
+                "numetal", "nu-metal", "nu metal", "folkmetal", "thrash metal", "death metal",
+                "black metal", "doom metal", "power metal", "metalcore", "hardcore",
+                "posthardcore", "industrial", "метал", "металл", "тяжмет", "хардкор", "индастриал",
+            ),
+            neighbors = listOf("rock"),
+            yandexSlugs = listOf("metal", "classicmetal", "alternativemetal"),
+            yandexRussianSlugs = listOf("metal", "alternativemetal"),
+            yandexForeignSlugs = listOf("metal", "classicmetal"),
+        ),
+        GenreBucket(
+            canonical = "indie",
+            aliases = listOf(
+                "indie", "local-indie", "indie rock", "folk", "folkgenre", "latinfolk",
+                "acoustic", "shoegaze", "инди", "инди рок", "фолк",
+            ),
+            neighbors = listOf("rock"),
+            yandexSlugs = listOf("indie", "local-indie"),
+            yandexRussianSlugs = listOf("local-indie", "indie"),
+            yandexForeignSlugs = listOf("indie"),
         ),
         GenreBucket(
             canonical = "rnb",
-            aliases = listOf("r&b", "rnb", "soul", "funk", "соул", "фанк"),
-            neighbors = listOf("pop", "rap", "jazz", "dance"),
-            yandexSlugs = listOf("rnb", "soul", "pop", "jazz"),
+            aliases = listOf(
+                "r&b", "rnb", "soul", "neo-soul", "funk", "рнб", "ар-н-би", "соул", "фанк",
+            ),
+            neighbors = emptyList(),
+            yandexSlugs = listOf("rnb", "soul"),
+            yandexRussianSlugs = listOf("rnb", "soul"),
+            yandexForeignSlugs = listOf("rnb", "soul"),
         ),
         GenreBucket(
             canonical = "jazz",
-            aliases = listOf("jazz", "blues", "lofi", "lo-fi", "джаз", "блюз"),
-            neighbors = listOf("rnb", "ambient", "indie"),
-            yandexSlugs = listOf("jazz", "blues", "lofi", "ambient"),
+            aliases = listOf(
+                "jazz", "smooth jazz", "acid jazz", "blues", "lofi", "lo-fi", "swing", "bebop",
+                "джаз", "блюз",
+            ),
+            neighbors = emptyList(),
+            yandexSlugs = listOf("jazz", "blues"),
+            yandexRussianSlugs = listOf("jazz", "blues"),
+            yandexForeignSlugs = listOf("jazz", "blues"),
         ),
         GenreBucket(
             canonical = "ambient",
-            aliases = listOf("classical", "ambient", "neoclassical", "soundtrack", "chill", "instrumental", "классика", "эмбиент"),
-            neighbors = listOf("jazz", "electronic", "indie"),
-            yandexSlugs = listOf("ambient", "classical", "lofi", "electronic"),
+            aliases = listOf(
+                "classical", "ambient", "neoclassical", "newage", "new age",
+                "soundtrack", "chill", "chillout", "lounge", "instrumental", "easy listening",
+                "классика", "эмбиент", "нью-эйдж",
+            ),
+            neighbors = emptyList(),
+            yandexSlugs = listOf("ambient", "classical", "lofi"),
+            yandexRussianSlugs = listOf("ambient", "classical"),
+            yandexForeignSlugs = listOf("ambient", "classical", "lofi"),
+        ),
+        GenreBucket(
+            canonical = "shanson",
+            aliases = listOf(
+                "shanson", "chanson", "шансон", "блатняк", "барды", "авторская песня",
+            ),
+            neighbors = emptyList(),
+            yandexSlugs = listOf("shanson"),
+            yandexRussianSlugs = listOf("shanson"),
+            yandexForeignSlugs = listOf("shanson"),
         ),
     )
 
-    fun resolveBucket(rawGenre: String): GenreBucket? {
-        val clean = rawGenre.trim().lowercase().removePrefix("genre:")
-        if (clean.isBlank()) return null
-        return buckets.firstOrNull { b ->
-            b.canonical == clean || b.aliases.any { alias -> clean.contains(alias) }
+    private val aliasToBucket: Map<String, GenreBucket> = buildMap {
+        for (b in buckets) {
+            put(normalizeToken(b.canonical), b)
+            for (alias in b.aliases) {
+                put(normalizeToken(alias), b)
+            }
         }
+    }
+
+    private fun normalizeToken(raw: String): String =
+        raw.trim()
+            .lowercase()
+            .replace('ё', 'е')
+            .removePrefix("genre:")
+            .replace(Regex("""\s+"""), " ")
+
+    private fun splitGenreTokens(rawGenre: String): List<String> {
+        val normalized = EmbeddedCoverParser.normalizeGenreTag(rawGenre)
+        if (normalized.isBlank()) return emptyList()
+        return TOKEN_SPLIT_REGEX.split(normalized)
+            .map { normalizeToken(it) }
+            .filter { it.isNotEmpty() }
+    }
+
+    private fun matchSingleTokenToBucket(token: String): GenreBucket? {
+        if (token.isBlank()) return null
+        // 1. Точное совпадение токена или его варианта с пробелами вместо дефиса
+        aliasToBucket[token]?.let { return it }
+        val spaced = token.replace('-', ' ').replace('_', ' ').replace(Regex("""\s+"""), " ").trim()
+        aliasToBucket[spaced]?.let { return it }
+
+        // 2. Совпадение по границам целых слов для составных тегов (например "russian pop music", "deep house 2024")
+        val words = WORD_SPLIT_REGEX.split(spaced).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return null
+
+        // Проверяем двухсловные фразы сначала (чтобы "indie rock" или "hip hop" не перехватывались одиночными словами)
+        for (i in 0 until words.size - 1) {
+            val pair = "${words[i]} ${words[i + 1]}"
+            aliasToBucket[pair]?.let { return it }
+        }
+        // Затем одиночные слова (длина >= 3, кроме "rnb"/"pop"/"rap"/"ska"/"edm"/"dnb"/"idm")
+        for (w in words) {
+            if (w.length >= 3) {
+                aliasToBucket[w]?.let { return it }
+            }
+        }
+        return null
+    }
+
+    fun resolveBucket(rawGenre: String): GenreBucket? {
+        val clean = normalizeToken(rawGenre)
+        if (clean.isBlank()) return null
+        matchSingleTokenToBucket(clean)?.let { return it }
+        for (token in splitGenreTokens(rawGenre)) {
+            matchSingleTokenToBucket(token)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Возвращает упорядоченный список всех жанровых корзин трека (первая — основной жанр).
+     */
+    fun resolveAllBuckets(rawGenre: String): List<GenreBucket> {
+        val tokens = splitGenreTokens(rawGenre)
+        if (tokens.isEmpty()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<GenreBucket>()
+        for (token in tokens) {
+            val b = matchSingleTokenToBucket(token)
+            if (b != null && seen.add(b.canonical)) {
+                result += b
+            }
+        }
+        return result
+    }
+
+    /**
+     * Строгая проверка точного совпадения сырого жанра с целевым жанром.
+     */
+    fun isExactGenreMatch(rawGenre: String, targetGenreRaw: String): Boolean {
+        val targetClean = normalizeToken(targetGenreRaw)
+        if (targetClean.isBlank()) return true
+        val trackTokens = splitGenreTokens(rawGenre)
+        if (trackTokens.isEmpty()) return false
+
+        val targetBucket = resolveBucket(targetClean)
+        if (targetBucket == null) {
+            return trackTokens.any { it == targetClean }
+        }
+
+        val trackBuckets = resolveAllBuckets(rawGenre)
+        if (trackBuckets.isEmpty()) return false
+
+        val primary = trackBuckets.first()
+        if (primary.canonical == targetBucket.canonical) return true
+
+        // Если в теге несколько жанров (например "pop, dance"), допускаем совпадение,
+        // только если основной жанр НЕ является контрастным (рэп, рок, метал, электроника для попа).
+        if (trackBuckets.any { it.canonical == targetBucket.canonical }) {
+            val conflictingForPop = setOf("rap", "electronic", "rock", "metal", "jazz", "ambient", "shanson")
+            if (targetBucket.canonical == "pop" && primary.canonical in conflictingForPop) {
+                return false
+            }
+            return true
+        }
+        return false
     }
 
     /**
      * Множитель совместимости жанра трека с целевым жанром:
-     * - 1.0  : точное попадание в жанр
-     * - 0.65 : близкий соседний жанр (подключается при нехватке основного)
-     * - 0.0  : контрастный жанр (не подмешивается)
+     * - 1.0  : точное попадание в жанр (строго по тегу genre)
+     * - 0.65 : близкий соседний жанр (только явно разрешённые соседи, например dance для electronic)
+     * - 0.0  : другой/неизвестный жанр (не подмешивается)
      */
     fun matchWeight(track: LocalTrack, targetGenreRaw: String): Double {
-        val targetClean = targetGenreRaw.trim().lowercase().removePrefix("genre:")
+        val targetClean = normalizeToken(targetGenreRaw)
         if (targetClean.isBlank()) return 1.0
 
-        val hay = "${track.genre} ${track.album}".lowercase()
-        val targetBucket = resolveBucket(targetClean)
+        val rawGenre = track.genre
+        if (rawGenre.isBlank()) return 0.0
 
-        if (targetBucket == null) {
-            return if (hay.contains(targetClean)) 1.0 else 0.0
-        }
-
-        if (targetBucket.aliases.any { hay.contains(it) }) {
+        if (isExactGenreMatch(rawGenre, targetClean)) {
             return 1.0
         }
 
-        val neighborAliases = targetBucket.neighbors
-            .mapNotNull { n -> buckets.firstOrNull { it.canonical == n } }
-            .flatMap { it.aliases }
+        val targetBucket = resolveBucket(targetClean) ?: return 0.0
+        if (targetBucket.neighbors.isEmpty()) return 0.0
 
-        if (neighborAliases.any { hay.contains(it) }) {
+        val trackBuckets = resolveAllBuckets(rawGenre)
+        val primary = trackBuckets.firstOrNull() ?: return 0.0
+        if (primary.canonical in targetBucket.neighbors) {
             return 0.65
         }
-
         return 0.0
     }
 
-    fun yandexStationChain(targetGenreRaw: String?): List<String> {
-        val clean = targetGenreRaw?.trim()?.lowercase()?.removePrefix("genre:").orEmpty()
+    /**
+     * Подсказка жанра по имени папки, ТОЛЬКО если имя папки целиком совпадает с названием жанра
+     * (например папка "Поп", "Русский поп", "Рок", "Электроника", "Рэп", "Шансон").
+     */
+    fun inferGenreFromFolderName(folderName: String): String {
+        val clean = normalizeToken(folderName)
+        if (clean.isBlank()) return ""
+        val exact = aliasToBucket[clean]
+            ?: aliasToBucket[clean.replace('-', ' ').replace('_', ' ').replace(Regex("""\s+"""), " ").trim()]
+        return exact?.canonical.orEmpty()
+    }
+
+    fun yandexStationChain(targetGenreRaw: String?, languageFilter: String? = null): List<String> {
+        val clean = normalizeToken(targetGenreRaw.orEmpty())
         if (clean.isBlank()) return listOf("user:onyourwave")
         val bucket = resolveBucket(clean)
-        val slugs = bucket?.yandexSlugs ?: listOf(clean)
+        val slugs = when {
+            bucket == null -> listOf(clean)
+            languageFilter == "russian" -> bucket.yandexRussianSlugs
+            languageFilter == "not-russian" -> bucket.yandexForeignSlugs
+            else -> bucket.yandexSlugs
+        }
         return slugs.distinct().map { "genre:$it" }
     }
 }

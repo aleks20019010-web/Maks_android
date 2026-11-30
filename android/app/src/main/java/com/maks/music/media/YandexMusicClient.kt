@@ -197,6 +197,8 @@ class YandexMusicClient(context: Context) {
         return File(cacheDir, "$safeArtist - $safeTitle [${meta.id}].mp3")
     }
 
+    val coversDir: File = File(cacheDir, "covers").apply { mkdirs() }
+
     data class LocalIndexEntry(
         val trackId: String,
         val artist: String,
@@ -205,6 +207,8 @@ class YandexMusicClient(context: Context) {
         val fileName: String,
         val docUri: String = "",
         val sizeBytes: Long = 0L,
+        val genre: String = "",
+        val coverUri: String = "",
     )
 
     private val indexLock = Any()
@@ -271,6 +275,8 @@ class YandexMusicClient(context: Context) {
                 put("fileName", e.fileName)
                 put("docUri", e.docUri)
                 put("sizeBytes", e.sizeBytes)
+                if (e.genre.isNotBlank()) put("genre", e.genre)
+                if (e.coverUri.isNotBlank()) put("coverUri", e.coverUri)
             }
             arr.put(obj)
         }
@@ -294,6 +300,8 @@ class YandexMusicClient(context: Context) {
                     fileName = obj.optString("fileName"),
                     docUri = obj.optString("docUri"),
                     sizeBytes = obj.optLong("sizeBytes", 0L),
+                    genre = EmbeddedCoverParser.normalizeGenreTag(obj.optString("genre")),
+                    coverUri = obj.optString("coverUri"),
                 )
             }
             result
@@ -381,7 +389,7 @@ class YandexMusicClient(context: Context) {
             artist = entry.artist.ifBlank { "Неизвестный исполнитель" },
             title = entry.title.ifBlank { entry.fileName.substringBeforeLast('.') },
             album = entry.album,
-            genre = "",
+            genre = entry.genre,
             durationMs = 0L,
             albumId = 0L,
             displayName = entry.fileName,
@@ -460,10 +468,48 @@ class YandexMusicClient(context: Context) {
                 fileName = fileName,
                 docUri = docUri,
                 sizeBytes = sizeBytes,
+                genre = EmbeddedCoverParser.normalizeGenreTag(meta.genre),
+                coverUri = meta.coverUri,
             )
             indexLoadedOnce = true
             persistLocalIndexLocked()
         }
+    }
+
+    fun cacheCoverIfMissing(meta: YandexTrackMeta) {
+        if (meta.id.isBlank() || meta.coverUri.isBlank() || !isNetworkAllowed()) return
+        val outFile = File(coversDir, "${sanitizeFileName(meta.id)}.jpg")
+        if (outFile.exists() && outFile.length() > 1024L) return
+        val normalizedUrl = meta.coverUri
+            .replace("%%", "400x400")
+            .let { if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it" }
+        val tmp = File(coversDir, "${outFile.name}.tmp")
+        runCatching {
+            val conn = (URL(normalizedUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 3_000
+                readTimeout = 4_000
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", USER_AGENT)
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    conn.inputStream.use { inp ->
+                        tmp.outputStream().use { out -> inp.copyTo(out, bufferSize = 8 * 1024) }
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+            if (tmp.exists() && tmp.length() > 1024L) {
+                if (outFile.exists()) outFile.delete()
+                if (!tmp.renameTo(outFile)) {
+                    tmp.copyTo(outFile, overwrite = true)
+                    tmp.delete()
+                }
+            } else {
+                tmp.delete()
+            }
+        }.onFailure { tmp.delete() }
     }
 
     fun findCachedFile(trackId: String): File? {
@@ -700,6 +746,7 @@ class YandexMusicClient(context: Context) {
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()
             }
+            cacheCoverIfMissing(meta)
             exportToSelectedFolder(target, meta)
             markOk()
             enforceCacheLimit()
@@ -797,7 +844,10 @@ class YandexMusicClient(context: Context) {
                 (el as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.let { add(it) }
                     ?: runCatching { el.jsonPrimitive.contentOrNull }.getOrNull()?.let { add(it) }
             }
-        }.firstOrNull { it.isNotBlank() }?.trim()?.lowercase().orEmpty()
+        }.map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .joinToString(", ")
 
         return YandexTrackMeta(
             id = id,
