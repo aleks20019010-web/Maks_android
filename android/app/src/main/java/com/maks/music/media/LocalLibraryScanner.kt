@@ -33,7 +33,6 @@ class LocalLibraryScanner(
     private val settingsPrefs = context.getSharedPreferences("maks_settings", Context.MODE_PRIVATE)
     private val indexWriteLock = Any()
 
-    // Кэш миниатюр обложек (до ~16 МБ) для плавной отрисовки в списках Медиатеки и Очереди
     private val thumbnailCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
@@ -99,17 +98,19 @@ class LocalLibraryScanner(
         settingsPrefs.getInt("ignore_short_tracks_sec", 30)
             .coerceAtLeast(0) * 1000L
 
-    fun scan(): List<LocalTrack> {
+    fun scan(exportIndex: Boolean = false): List<LocalTrack> {
         missingThumbIds.clear()
         val result = mutableListOf<LocalTrack>()
         val seenKeys = HashSet<String>()
 
         scanMediaStore(result, seenKeys)
-        scanCustomFolders(result, seenKeys)
+        scanCustomFoldersFast(result, seenKeys)
 
         result.sortWith(compareBy<LocalTrack>({ it.artist.lowercase() }, { it.title.lowercase() }))
         rebuildIndexes(result)
-        writeIndexFile(result)
+        if (exportIndex) {
+            writeIndexFile(result)
+        }
         return result
     }
 
@@ -117,8 +118,7 @@ class LocalLibraryScanner(
         synchronized(indexWriteLock) {
             val payload = buildIndexJson(sourceTracks)
             runCatching {
-                val internalFile = File(context.filesDir, INDEX_FILE_NAME)
-                internalFile.writeText(payload, Charsets.UTF_8)
+                File(context.filesDir, INDEX_FILE_NAME).writeText(payload, Charsets.UTF_8)
             }
             runCatching {
                 val publicDir = File(
@@ -128,56 +128,7 @@ class LocalLibraryScanner(
                 publicDir.mkdirs()
                 File(publicDir, INDEX_FILE_NAME).writeText(payload, Charsets.UTF_8)
             }
-            val downloadTreeStr = settingsPrefs.getString("yandex_download_dir_uri", "").orEmpty().trim()
-            if (downloadTreeStr.isNotBlank()) {
-                runCatching {
-                    val treeUri = Uri.parse(downloadTreeStr)
-                    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                    val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
-                    val existingUri = findIndexDocUri(treeUri, rootDocId)
-                        ?: DocumentsContract.createDocument(
-                            context.contentResolver,
-                            rootDocUri,
-                            "application/json",
-                            INDEX_FILE_NAME,
-                        )
-                    if (existingUri != null) {
-                        context.contentResolver.openOutputStream(existingUri, "wt")?.use { out ->
-                            out.write(payload.toByteArray(Charsets.UTF_8))
-                        }
-                    }
-                }
-            }
         }
-    }
-
-    private fun findIndexDocUri(treeUri: Uri, parentDocId: String): Uri? {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
-        return runCatching {
-            context.contentResolver.query(
-                childrenUri,
-                arrayOf(
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                ),
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                while (cursor.moveToNext()) {
-                    val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else ""
-                    if (name == INDEX_FILE_NAME && idIdx >= 0) {
-                        val docId = cursor.getString(idIdx)
-                        if (!docId.isNullOrBlank()) {
-                            return@use DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                        }
-                    }
-                }
-                null
-            }
-        }.getOrNull()
     }
 
     private fun buildIndexJson(sourceTracks: List<LocalTrack>): String {
@@ -270,6 +221,8 @@ class LocalLibraryScanner(
 
                 if (idCol < 0) return@use
 
+                val minDur = minDurationMs()
+
                 while (cursor.moveToNext()) {
                     val isRingtone = isRingtoneCol >= 0 && cursor.getInt(isRingtoneCol) != 0
                     val isAlarm = isAlarmCol >= 0 && cursor.getInt(isAlarmCol) != 0
@@ -284,7 +237,6 @@ class LocalLibraryScanner(
 
                     val duration = if (durCol >= 0) cursor.getLong(durCol) else 0L
                     val isMusic = isMusicCol < 0 || cursor.getInt(isMusicCol) != 0
-                    val minDur = minDurationMs()
                     if (minDur > 0L && duration in 1L until minDur) continue
                     if (!isMusic && !hasAudioExtension(displayName)) continue
 
@@ -317,26 +269,26 @@ class LocalLibraryScanner(
         }
     }
 
-    private fun scanCustomFolders(result: MutableList<LocalTrack>, seenKeys: MutableSet<String>) {
+    private fun scanCustomFoldersFast(result: MutableList<LocalTrack>, seenKeys: MutableSet<String>) {
         val folders = savedFolderUris()
         if (folders.isEmpty()) return
         for (treeUriStr in folders) {
             runCatching {
                 val treeUri = Uri.parse(treeUriStr)
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                scanDocumentFolderRecursive(treeUri, rootDocId, depth = 0, result = result, seenKeys = seenKeys)
+                scanDocumentFolderFastRecursive(treeUri, rootDocId, depth = 0, result = result, seenKeys = seenKeys)
             }
         }
     }
 
-    private fun scanDocumentFolderRecursive(
+    private fun scanDocumentFolderFastRecursive(
         treeUri: Uri,
         parentDocId: String,
         depth: Int,
         result: MutableList<LocalTrack>,
         seenKeys: MutableSet<String>,
     ) {
-        if (depth > 5 || result.size >= 4000) return
+        if (depth > 4 || result.size >= 4000) return
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -357,7 +309,7 @@ class LocalLibraryScanner(
 
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                         if (!name.startsWith(".")) {
-                            scanDocumentFolderRecursive(treeUri, docId, depth + 1, result, seenKeys)
+                            scanDocumentFolderFastRecursive(treeUri, docId, depth + 1, result, seenKeys)
                         }
                         continue
                     }
@@ -365,38 +317,19 @@ class LocalLibraryScanner(
                     val isAudio = mime.startsWith("audio/") || hasAudioExtension(name)
                     if (!isAudio || name.contains("_tts", ignoreCase = true)) continue
 
-                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                    var rawArtist = ""
-                    var rawTitle = ""
-                    var album = ""
-                    var genre = ""
-                    var duration = 0L
-
-                    val retriever = MediaMetadataRetriever()
-                    runCatching {
-                        retriever.setDataSource(context, docUri)
-                        rawArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST).orEmpty().trim()
-                        rawTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE).orEmpty().trim()
-                        album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM).orEmpty().trim()
-                        genre = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE).orEmpty().trim().lowercase()
-                        duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                    }
-                    runCatching { retriever.release() }
-
-                    val minDur = minDurationMs()
-                    if (minDur > 0L && duration in 1L until minDur) continue
-                    val dedupeKey = "${name.lowercase()}|${duration / 1000L}"
+                    val dedupeKey = "${name.lowercase()}|0"
                     if (name.isNotBlank() && !seenKeys.add(dedupeKey)) continue
 
-                    val (artist, title) = resolveArtistAndTitle(rawArtist, rawTitle, name)
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    val (artist, title) = resolveArtistAndTitle("", "", name)
                     result += LocalTrack(
                         id = "saf_${docUri.toString().hashCode()}",
                         contentUri = docUri,
                         artist = artist,
                         title = title,
-                        album = album,
-                        genre = genre,
-                        durationMs = duration,
+                        album = "",
+                        genre = "",
+                        durationMs = 0L,
                         albumId = 0L,
                         displayName = name,
                     )
@@ -563,7 +496,6 @@ class LocalLibraryScanner(
             .toList()
     }
 
-    /** Полноразмерная обложка для главного плеера и экрана блокировки. */
     fun loadCoverArt(track: LocalTrack): Bitmap? {
         val retriever = MediaMetadataRetriever()
         val embedded = try {
@@ -604,7 +536,6 @@ class LocalLibraryScanner(
         return null
     }
 
-    /** Компактная кэшированная миниатюра (128×128) для списков Медиатеки и Очереди. */
     fun loadCachedThumbnail(track: LocalTrack): Bitmap? {
         thumbnailCache.get(track.id)?.let { return it }
         if (track.id in missingThumbIds) return null
