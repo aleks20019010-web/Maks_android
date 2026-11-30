@@ -171,9 +171,10 @@ class MaksApplication : Application() {
                 OfflineVoiceEngine.isMusicPlaying = st.isPlaying
             }
         }
-        voiceEngine.preloadModelAsync()
         initialScanJob = mainScope.launch(Dispatchers.IO) {
             runCatching { musicController.refreshLibrary() }
+            delay(1_500L)
+            voiceEngine.preloadModelAsync()
         }
     }
 

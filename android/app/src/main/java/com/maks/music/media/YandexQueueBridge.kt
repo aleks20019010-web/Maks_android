@@ -72,7 +72,7 @@ class YandexQueueBridge(
 
                     val q = currentQueue()
                     val idx = currentIndex()
-                    if (q.isEmpty() || idx < 0) break
+                    if (q.isEmpty() || idx < 0 || idx > q.lastIndex) break
 
                     val lookaheadEnd = (idx + targetAhead).coerceAtMost(q.lastIndex)
                     var readyAhead = 0
@@ -93,10 +93,10 @@ class YandexQueueBridge(
                         blacklistedIds = blacklistedIdsProvider(),
                     ) ?: break
 
-                    val insertAt = (currentIndex() + 1 + readyAhead).coerceAtMost(currentQueue().size)
+                    val insertAt = (currentIndex() + 1 + readyAhead).coerceIn(0, currentQueue().size)
                     onInsertNextTrack(insertAt, nextTrack)
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "ensureWavePrefetch error: ${e.message}")
             }
         }

@@ -1,14 +1,19 @@
 package com.maks.music.voice
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.maks.music.MainActivity
 import com.maks.music.MaksApplication
 
@@ -23,26 +28,48 @@ class VoiceForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 app.voiceEngine.stop()
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_SHUTDOWN_ALL -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                 stopSelf()
                 app.shutdownApp()
                 return START_NOT_STICKY
             }
         }
 
+        val hasRecordPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasRecordPermission) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         ensureNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            0
+        }
+        val started = runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgsType)
+            true
+        }.getOrDefault(false)
+        if (!started) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         app.voiceEngine.startAlwaysListening()
         return START_STICKY
     }
 
     override fun onDestroy() {
-        (application as MaksApplication).voiceEngine.stop()
+        runCatching { (application as MaksApplication).voiceEngine.stop() }
         super.onDestroy()
     }
 

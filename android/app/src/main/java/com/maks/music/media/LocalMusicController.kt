@@ -8,7 +8,6 @@ import android.media.AudioManager
 import android.net.Uri
 import android.util.LruCache
 import androidx.annotation.OptIn
-import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -88,10 +87,9 @@ class LocalMusicController(
     @Volatile
     private var hasCompletedInitialScan: Boolean = false
 
-    private var visualizer: android.media.audiofx.Visualizer? = null
     val musicEnergy = MutableStateFlow(0f)
 
-    private val artworkBytesCache = object : LruCache<String, ByteArray>(8 * 1024 * 1024) {
+    private val artworkBytesCache = object : LruCache<String, ByteArray>(4 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
     }
 
@@ -108,8 +106,13 @@ class LocalMusicController(
     var onLikeStateChanged: ((Boolean) -> Unit)? = null
     var onStereoBalanceChanged: ((Float) -> Unit)? = null
 
+    @Volatile
     private var queue: List<LocalTrack> = emptyList()
+
+    @Volatile
     private var originalQueue: List<LocalTrack> = emptyList()
+
+    @Volatile
     private var currentIndex: Int = -1
     private var currentWaveSettings: WaveSettings = WaveSettings()
     private var progressJob: Job? = null
@@ -139,7 +142,6 @@ class LocalMusicController(
                 consecutivePlaybackErrors = 0
             }
             _uiState.update { it.copy(isPlaying = isPlaying) }
-            runCatching { visualizer?.enabled = isPlaying }
             if (!isPlaying) {
                 musicEnergy.value = 0f
             }
@@ -310,7 +312,17 @@ class LocalMusicController(
     private fun ensurePlaybackServiceStarted() {
         runCatching {
             val intent = Intent(context, MaksPlaybackService::class.java)
-            ContextCompat.startForegroundService(context, intent)
+            // MediaSessionService сам переводит себя в foreground при старте воспроизведения;
+            // принудительный startForegroundService до начала play() роняет Android 12-15 с ForegroundServiceDidNotStartInTimeException.
+            context.startService(intent)
+        }
+    }
+
+    fun onAudioEnergySample(energy: Float) {
+        if (_uiState.value.isPlaying) {
+            musicEnergy.value = energy.coerceIn(0f, 1f)
+        } else {
+            musicEnergy.value = 0f
         }
     }
 
@@ -321,7 +333,6 @@ class LocalMusicController(
         val sessionId = exoPlayer.audioSessionId
         if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId != 0) {
             equalizer.attachToAudioSession(sessionId)
-            attachVisualizer(sessionId)
         }
 
         startProgressTicker()
@@ -331,55 +342,12 @@ class LocalMusicController(
         }
     }
 
-    private fun attachVisualizer(audioSessionId: Int) {
-        runCatching {
-            visualizer?.enabled = false
-            visualizer?.release()
-            visualizer = android.media.audiofx.Visualizer(audioSessionId).apply {
-                captureSize = android.media.audiofx.Visualizer.getCaptureSizeRange()[0]
-                setDataCaptureListener(
-                    object : android.media.audiofx.Visualizer.OnDataCaptureListener {
-                        override fun onWaveFormDataCapture(
-                            v: android.media.audiofx.Visualizer?,
-                            waveform: ByteArray?,
-                            rate: Int,
-                        ) = Unit
-
-                        override fun onFftDataCapture(
-                            v: android.media.audiofx.Visualizer?,
-                            fft: ByteArray?,
-                            rate: Int,
-                        ) {
-                            if (fft == null || fft.size < 16) return
-                            var sum = 0f
-                            for (i in 2 until 14 step 2) {
-                                val re = fft[i].toFloat()
-                                val im = fft[i + 1].toFloat()
-                                sum += kotlin.math.hypot(re, im)
-                            }
-                            val normalized = (sum / 420f).coerceIn(0f, 1f)
-                            musicEnergy.value = normalized
-                        }
-                    },
-                    android.media.audiofx.Visualizer.getMaxCaptureRate() / 2,
-                    false,
-                    true,
-                )
-                enabled = player?.isPlaying == true
-            }
-        }
-    }
-
     fun unbindPlayer() {
         progressJob?.cancel()
         trackMetaJob?.cancel()
-        player?.removeListener(playerListener)
+        runCatching { player?.removeListener(playerListener) }
         equalizer.release()
-        runCatching {
-            visualizer?.enabled = false
-            visualizer?.release()
-        }
-        visualizer = null
+        musicEnergy.value = 0f
         player = null
     }
 
@@ -429,15 +397,18 @@ class LocalMusicController(
 
         return withContext(Dispatchers.IO) {
             val existingKeys = runCatching { memoryDb.getLikedTrackKeys() }.getOrDefault(emptySet())
-            var added = 0
+            val toInsert = ArrayList<Triple<String, String, String>>()
+            val seenBatch = HashSet<String>()
             for (meta in remoteLikes) {
                 val key = MusicMemoryDb.trackKey(meta.artist, meta.title)
-                if (key.isNotBlank() && key !in existingKeys) {
-                    runCatching {
-                        memoryDb.addLike("ya_${meta.id}", meta.artist, meta.title)
-                        added++
-                    }
+                if (key.isNotBlank() && key !in existingKeys && seenBatch.add(key)) {
+                    toInsert += Triple("ya_${meta.id}", meta.artist, meta.title)
                 }
+            }
+            val added = if (toInsert.isNotEmpty()) {
+                runCatching { memoryDb.addLikesBatch(toInsert) }.getOrDefault(0)
+            } else {
+                0
             }
             if (added > 0) {
                 waveEngine.tasteMapEngine.invalidate()
@@ -997,7 +968,7 @@ class LocalMusicController(
         val current = currentTrack()
         val p = player
         if (isUserSkip && current != null && p != null) {
-            val secPlayed = (p.currentPosition / 1000L).toInt()
+            val secPlayed = runCatching { (p.currentPosition / 1000L).toInt() }.getOrDefault(0)
             val durSec = (current.durationMs / 1000L).toInt()
             if (durSec > 0 && secPlayed < (durSec * 0.7)) {
                 val ratio = (secPlayed.toFloat() / durSec.toFloat()).coerceIn(0f, 1f)
@@ -1054,7 +1025,8 @@ class LocalMusicController(
 
     fun prev(): LocalTrack? {
         val p = player
-        if (p != null && p.currentPosition > 4_000L) {
+        val curPos = if (p != null) runCatching { p.currentPosition }.getOrDefault(0L) else 0L
+        if (p != null && curPos > 4_000L) {
             seekTo(0L)
             return currentTrack()
         }
@@ -1066,7 +1038,7 @@ class LocalMusicController(
     }
 
     fun pause() {
-        player?.pause()
+        runCatching { player?.pause() }
     }
 
     fun resume() {
@@ -1078,10 +1050,12 @@ class LocalMusicController(
         val p = player
         if (p != null) {
             ducking.setCrossfadeImmediate(1.0f)
-            if (p.playbackState == Player.STATE_IDLE || p.mediaItemCount == 0) {
-                playCurrentIndex(useFadeIn = false)
-            } else {
-                p.play()
+            runCatching {
+                if (p.playbackState == Player.STATE_IDLE || p.mediaItemCount == 0) {
+                    playCurrentIndex(useFadeIn = false)
+                } else {
+                    p.play()
+                }
             }
         } else {
             pendingPlayWhenBound = true
@@ -1097,7 +1071,7 @@ class LocalMusicController(
         waveBuildJob?.cancel()
         likedActionJob?.cancel()
         trackMetaJob?.cancel()
-        player?.stop()
+        runCatching { player?.stop() }
         ducking.setCrossfadeImmediate(1.0f)
         _uiState.update { it.copy(isPlaying = false, positionMs = 0L) }
     }
@@ -1105,7 +1079,7 @@ class LocalMusicController(
     fun seekTo(positionMs: Long) {
         crossfadeOutTriggeredForTrackId = null
         ducking.setCrossfadeImmediate(1.0f)
-        player?.seekTo(positionMs)
+        runCatching { player?.seekTo(positionMs) }
         _uiState.update { it.copy(positionMs = positionMs) }
     }
 
@@ -1318,7 +1292,7 @@ class LocalMusicController(
         if (bitmap.isRecycled) return null
         artworkBytesCache.get(trackId)?.let { return it }
         return runCatching {
-            val maxSide = 512
+            val maxSide = 256
             val scaled = if (bitmap.width > maxSide || bitmap.height > maxSide) {
                 val ratio = minOf(maxSide.toFloat() / bitmap.width, maxSide.toFloat() / bitmap.height)
                 Bitmap.createScaledBitmap(
@@ -1330,13 +1304,15 @@ class LocalMusicController(
             } else {
                 bitmap
             }
-            ByteArrayOutputStream().use { out ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            val bytes = ByteArrayOutputStream().use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 75, out)
                 out.toByteArray()
-            }.also { bytes ->
-                if (scaled !== bitmap) scaled.recycle()
-                artworkBytesCache.put(trackId, bytes)
             }
+            if (scaled !== bitmap) scaled.recycle()
+            // Защита от Binder TransactionTooLargeException в MediaSession/Bluetooth AVRCP
+            if (bytes.size > 96 * 1024) return@runCatching null
+            artworkBytesCache.put(trackId, bytes)
+            bytes
         }.getOrNull()
     }
 
@@ -1377,9 +1353,16 @@ class LocalMusicController(
 
         val cachedBytes = artworkBytesCache.get(track.id)
         val initialItem = buildMediaItem(track, artworkBytes = cachedBytes)
-        p.setMediaItem(initialItem)
-        p.prepare()
-        p.play()
+        val startedOk = runCatching {
+            p.setMediaItem(initialItem)
+            p.prepare()
+            p.play()
+            true
+        }.getOrDefault(false)
+        if (!startedOk) {
+            _uiState.update { it.copy(isPlaying = false) }
+            return
+        }
 
         if (useFadeIn && crossfadeMs > 0L) {
             ducking.fadeCrossfade(1.0f, crossfadeMs)
@@ -1421,9 +1404,23 @@ class LocalMusicController(
                     }
                     onLikeStateChanged?.invoke(liked)
 
-                    if (cachedBytes == null && artBytes != null && p.mediaItemCount > 0 && p.currentMediaItem?.mediaId == track.id) {
-                        val updatedItem = buildMediaItem(track, artworkBytes = artBytes)
-                        runCatching { p.replaceMediaItem(0, updatedItem) }
+                    val activePlayer = player
+                    if (
+                        cachedBytes == null &&
+                        artBytes != null &&
+                        activePlayer != null &&
+                        activePlayer === p
+                    ) {
+                        runCatching {
+                            if (
+                                activePlayer.playbackState != Player.STATE_IDLE &&
+                                activePlayer.mediaItemCount > 0 &&
+                                activePlayer.currentMediaItem?.mediaId == track.id
+                            ) {
+                                val updatedItem = buildMediaItem(track, artworkBytes = artBytes)
+                                activePlayer.replaceMediaItem(0, updatedItem)
+                            }
+                        }
                     }
                 }
             }
@@ -1449,9 +1446,10 @@ class LocalMusicController(
         progressJob = scope.launch {
             while (isActive) {
                 val p = player
-                if (p != null && p.isPlaying) {
-                    val pos = p.currentPosition.coerceAtLeast(0L)
-                    val dur = p.duration.takeIf { d -> d > 0 } ?: _uiState.value.durationMs
+                val playing = p != null && runCatching { p.isPlaying }.getOrDefault(false)
+                if (p != null && playing) {
+                    val pos = runCatching { p.currentPosition.coerceAtLeast(0L) }.getOrDefault(_uiState.value.positionMs)
+                    val dur = runCatching { p.duration.takeIf { d -> d > 0 } }.getOrNull() ?: _uiState.value.durationMs
                     val prevState = _uiState.value
                     if (prevState.positionMs != pos || prevState.durationMs != dur) {
                         _uiState.update {

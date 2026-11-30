@@ -250,19 +250,24 @@ private fun LiveMeshGradientBackground(
         }
     }
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        val shader = remember { RuntimeShader(YANDEX_WAVE_AGSL) }
+    val agslShader = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        remember { runCatching { RuntimeShader(YANDEX_WAVE_AGSL) }.getOrNull() }
+    } else {
+        null
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && agslShader != null) {
         Canvas(modifier = modifier) {
             if (size.width <= 4f || size.height <= 4f) return@Canvas
-            shader.setFloatUniform("iResolution", size.width, size.height)
-            shader.setFloatUniform("iTime", timeSec)
-            shader.setFloatUniform("iIntensity", intensity)
-            shader.setFloatUniform("iEnergy", smoothEnergy)
-            shader.setFloatUniform("iFlow", flowX, flowY)
-            shader.setFloatUniform("c1", c1.red, c1.green, c1.blue)
-            shader.setFloatUniform("c2", c2.red, c2.green, c2.blue)
-            shader.setFloatUniform("c3", c3.red, c3.green, c3.blue)
-            drawRect(brush = ShaderBrush(shader))
+            agslShader.setFloatUniform("iResolution", size.width, size.height)
+            agslShader.setFloatUniform("iTime", timeSec)
+            agslShader.setFloatUniform("iIntensity", intensity)
+            agslShader.setFloatUniform("iEnergy", smoothEnergy)
+            agslShader.setFloatUniform("iFlow", flowX, flowY)
+            agslShader.setFloatUniform("c1", c1.red, c1.green, c1.blue)
+            agslShader.setFloatUniform("c2", c2.red, c2.green, c2.blue)
+            agslShader.setFloatUniform("c3", c3.red, c3.green, c3.blue)
+            drawRect(brush = ShaderBrush(agslShader))
         }
     } else {
         Canvas(modifier = modifier) {

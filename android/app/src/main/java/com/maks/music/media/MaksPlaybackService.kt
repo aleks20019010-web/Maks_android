@@ -148,6 +148,9 @@ class MaksPlaybackService : MediaSessionService() {
         )
 
         stereoBalanceProcessor.setBalance(app.musicController.uiState.value.stereoBalance)
+        stereoBalanceProcessor.onEnergySample = { energy ->
+            app.musicController.onAudioEnergySample(energy)
+        }
         app.musicController.bindPlayer(exoPlayer)
         app.musicController.onLikeStateChanged = { isLiked ->
             updateCustomLayout(isLiked)
@@ -164,7 +167,9 @@ class MaksPlaybackService : MediaSessionService() {
     }
 
     private fun updateCustomLayout(isLiked: Boolean) {
-        mediaSession?.setCustomLayout(buildCustomButtons(isLiked))
+        runCatching {
+            mediaSession?.setCustomLayout(buildCustomButtons(isLiked))
+        }
     }
 
     private fun buildCustomButtons(isLiked: Boolean): ImmutableList<CommandButton> {
@@ -193,12 +198,15 @@ class MaksPlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         val app = application as MaksApplication
+        stereoBalanceProcessor.onEnergySample = null
         app.musicController.onLikeStateChanged = null
         app.musicController.onStereoBalanceChanged = null
         app.musicController.unbindPlayer()
-        mediaSession?.run {
-            player.release()
-            release()
+        runCatching {
+            mediaSession?.run {
+                player.release()
+                release()
+            }
         }
         mediaSession = null
         super.onDestroy()

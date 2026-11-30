@@ -386,7 +386,7 @@ class OfflineVoiceEngine(
             "Effects: speaker=$speakerActive aec=${aec?.enabled} ns=${ns?.enabled} agc=${agc?.enabled}"
         )
 
-        val recognizer = Recognizer(model, SAMPLE_RATE.toFloat())
+        var recognizer: Recognizer? = null
         val buffer = ShortArray(2048)
 
         var wasTtsSpeaking = false
@@ -394,6 +394,7 @@ class OfflineVoiceEngine(
         var consecutiveReadErrors = 0
 
         try {
+            recognizer = Recognizer(model, SAMPLE_RATE.toFloat())
             recorder.startRecording()
             _state.value = if (pushToTalkOnly) VoiceEngineState.LISTENING_COMMAND else VoiceEngineState.LISTENING_WAKE
 
@@ -492,6 +493,8 @@ class OfflineVoiceEngine(
                     }
                 }
             }
+        } catch (_: Throwable) {
+            _state.value = VoiceEngineState.ERROR
         } finally {
             setBluetoothMicActive(false)
             activeRecorder = null
@@ -501,7 +504,7 @@ class OfflineVoiceEngine(
             runCatching { aec?.release() }
             runCatching { ns?.release() }
             runCatching { agc?.release() }
-            runCatching { recognizer.close() }
+            runCatching { recognizer?.close() }
             _micLevel.value = 0f
             if (_state.value != VoiceEngineState.MODEL_MISSING && _state.value != VoiceEngineState.ERROR) {
                 _state.value = VoiceEngineState.IDLE

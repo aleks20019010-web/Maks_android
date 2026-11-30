@@ -12,13 +12,25 @@ import java.io.File
 import java.util.Calendar
 
 class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
-    context,
-    resolveExternalDbPath(context),
+    context.applicationContext,
+    DB_NAME,
     null,
     DB_VERSION,
 ) {
+    private val appContext = context.applicationContext
+    private val writeLock = Any()
+    private val backupLock = Any()
+
     init {
-        migrateLegacyDbIfNeeded(context)
+        migrateExternalDbToInternalIfNeeded(appContext)
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        runCatching { db.enableWriteAheadLogging() }
+        runCatching {
+            db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -143,93 +155,152 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
     }
 
     fun seedInitialLikesIfNeeded() {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (prefs.getBoolean(KEY_INITIAL_LIKES_SEEDED_V2, false)) return
         val bundled = loadBundledLikedEntries()
         val now = System.currentTimeMillis()
 
-        runCatching {
-            val db = writableDatabase
-            db.beginTransaction()
-            try {
-                for ((artist, title) in INITIAL_SEED_LIKES) {
-                    val key = trackKey(artist, title)
-                    if (key.isBlank()) continue
-                    val cv = ContentValues().apply {
-                        put("track_key", key)
-                        put("track_id", "seed_$key")
-                        put("artist", artist)
-                        put("title", title)
-                        put("ts", now)
+        val seededOk = synchronized(writeLock) {
+            if (prefs.getBoolean(KEY_INITIAL_LIKES_SEEDED_V2, false)) return
+            runCatching {
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
+                    for ((artist, title) in INITIAL_SEED_LIKES) {
+                        val key = trackKey(artist, title)
+                        if (key.isBlank()) continue
+                        val cv = ContentValues().apply {
+                            put("track_key", key)
+                            put("track_id", "seed_$key")
+                            put("artist", artist)
+                            put("title", title)
+                            put("ts", now)
+                        }
+                        db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
                     }
-                    db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
-                }
-                for (item in bundled) {
-                    val key = trackKey(item.artist, item.title)
-                    if (key.isBlank()) continue
-                    val storedId = if (item.trackId.isNotBlank()) "ya_${item.trackId}" else "asset_$key"
-                    val itemTs = if (item.ts > 0L) item.ts else now
-                    val cv = ContentValues().apply {
-                        put("track_key", key)
-                        put("track_id", storedId)
-                        put("artist", item.artist)
-                        put("title", item.title)
-                        put("ts", itemTs)
+                    for (item in bundled) {
+                        val key = trackKey(item.artist, item.title)
+                        if (key.isBlank()) continue
+                        val storedId = if (item.trackId.isNotBlank()) "ya_${item.trackId}" else "asset_$key"
+                        val itemTs = if (item.ts > 0L) item.ts else now
+                        val cv = ContentValues().apply {
+                            put("track_key", key)
+                            put("track_id", storedId)
+                            put("artist", item.artist)
+                            put("title", item.title)
+                            put("ts", itemTs)
+                        }
+                        db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
                     }
-                    db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+                    db.setTransactionSuccessful()
+                    true
+                } finally {
+                    if (db.inTransaction()) {
+                        runCatching { db.endTransaction() }
+                    }
                 }
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
-            }
+            }.getOrDefault(false)
         }
-        prefs.edit().putBoolean(KEY_INITIAL_LIKES_SEEDED_V2, true).apply()
-        writeExternalBackupSnapshot()
+        if (seededOk) {
+            prefs.edit().putBoolean(KEY_INITIAL_LIKES_SEEDED_V2, true).apply()
+            writeExternalBackupSnapshot()
+        }
     }
 
     fun recordPlay(trackId: String, artist: String, title: String) {
         val now = System.currentTimeMillis()
-        insertEvent(now, "play_start", trackId, artist, title, 0, "")
-        updateArtist(artist, deltaWeight = +0.15, playInc = 1, ts = now)
+        synchronized(writeLock) {
+            insertEventLocked(now, "play_start", trackId, artist, title, 0, "")
+            updateArtistLocked(artist, deltaWeight = +0.15, playInc = 1, ts = now)
+        }
     }
 
     fun recordFinish(trackId: String, artist: String, title: String, durationSec: Int) {
         val now = System.currentTimeMillis()
-        insertEvent(now, "play_finish", trackId, artist, title, durationSec, "")
-        updateArtist(artist, deltaWeight = +0.45, finishInc = 1, ts = now)
+        synchronized(writeLock) {
+            insertEventLocked(now, "play_finish", trackId, artist, title, durationSec, "")
+            updateArtistLocked(artist, deltaWeight = +0.45, finishInc = 1, ts = now)
+        }
     }
 
     fun recordSkip(trackId: String, artist: String, title: String, secPlayed: Int) {
         val now = System.currentTimeMillis()
-        insertEvent(now, "skip", trackId, artist, title, secPlayed, "")
-        updateArtist(artist, deltaWeight = -0.60, skipInc = 1, ts = now)
+        synchronized(writeLock) {
+            insertEventLocked(now, "skip", trackId, artist, title, secPlayed, "")
+            updateArtistLocked(artist, deltaWeight = -0.60, skipInc = 1, ts = now)
+        }
     }
 
     fun addLike(trackId: String, artist: String, title: String) {
         val now = System.currentTimeMillis()
-        insertEvent(now, "like", trackId, artist, title, 0, "")
-        updateArtist(artist, deltaWeight = +1.50, likeInc = 1, ts = now)
-        val key = trackKey(artist, title)
-        if (key.isNotBlank()) {
-            runCatching {
-                val cv = ContentValues().apply {
-                    put("track_key", key)
-                    put("track_id", trackId)
-                    put("artist", artist)
-                    put("title", title)
-                    put("ts", now)
+        var wroteLike = false
+        synchronized(writeLock) {
+            insertEventLocked(now, "like", trackId, artist, title, 0, "")
+            updateArtistLocked(artist, deltaWeight = +1.50, likeInc = 1, ts = now)
+            val key = trackKey(artist, title)
+            if (key.isNotBlank()) {
+                runCatching {
+                    val cv = ContentValues().apply {
+                        put("track_key", key)
+                        put("track_id", trackId)
+                        put("artist", artist)
+                        put("title", title)
+                        put("ts", now)
+                    }
+                    writableDatabase.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    wroteLike = true
                 }
-                writableDatabase.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
+        }
+        if (wroteLike) {
             writeExternalBackupSnapshot()
         }
+    }
+
+    fun addLikesBatch(items: List<Triple<String, String, String>>): Int {
+        if (items.isEmpty()) return 0
+        val now = System.currentTimeMillis()
+        val added = synchronized(writeLock) {
+            runCatching {
+                val db = writableDatabase
+                var count = 0
+                db.beginTransaction()
+                try {
+                    for ((trackId, artist, title) in items) {
+                        val key = trackKey(artist, title)
+                        if (key.isBlank()) continue
+                        val cv = ContentValues().apply {
+                            put("track_key", key)
+                            put("track_id", trackId)
+                            put("artist", artist)
+                            put("title", title)
+                            put("ts", now)
+                        }
+                        val rowId = db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+                        if (rowId != -1L) count++
+                    }
+                    db.setTransactionSuccessful()
+                    count
+                } finally {
+                    if (db.inTransaction()) {
+                        runCatching { db.endTransaction() }
+                    }
+                }
+            }.getOrDefault(0)
+        }
+        if (added > 0) {
+            writeExternalBackupSnapshot()
+        }
+        return added
     }
 
     fun removeLike(artist: String, title: String) {
         val key = trackKey(artist, title)
         if (key.isBlank()) return
-        runCatching {
-            writableDatabase.delete("liked_tracks", "track_key = ?", arrayOf(key))
+        synchronized(writeLock) {
+            runCatching {
+                writableDatabase.delete("liked_tracks", "track_key = ?", arrayOf(key))
+            }
         }
         writeExternalBackupSnapshot()
     }
@@ -279,16 +350,18 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
 
     fun blacklistTrack(trackId: String, artist: String, title: String) {
         val now = System.currentTimeMillis()
-        insertEvent(now, "dislike_track", trackId, artist, title, 0, "")
-        updateArtist(artist, deltaWeight = -2.0, dislikeInc = 1, ts = now)
-        runCatching {
-            val cv = ContentValues().apply {
-                put("track_id", trackId)
-                put("artist", artist)
-                put("title", title)
-                put("ts", now)
+        synchronized(writeLock) {
+            insertEventLocked(now, "dislike_track", trackId, artist, title, 0, "")
+            updateArtistLocked(artist, deltaWeight = -2.0, dislikeInc = 1, ts = now)
+            runCatching {
+                val cv = ContentValues().apply {
+                    put("track_id", trackId)
+                    put("artist", artist)
+                    put("title", title)
+                    put("ts", now)
+                }
+                writableDatabase.insertWithOnConflict("blacklist_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
-            writableDatabase.insertWithOnConflict("blacklist_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         }
         writeExternalBackupSnapshot()
     }
@@ -298,22 +371,26 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         if (clean.isEmpty()) return
         val key = clean.lowercase()
         val now = System.currentTimeMillis()
-        insertEvent(now, "dislike_artist", "", clean, "", 0, "")
-        runCatching {
-            val cv = ContentValues().apply {
-                put("artist_key", key)
-                put("artist_display", clean)
-                put("ts", now)
+        synchronized(writeLock) {
+            insertEventLocked(now, "dislike_artist", "", clean, "", 0, "")
+            runCatching {
+                val cv = ContentValues().apply {
+                    put("artist_key", key)
+                    put("artist_display", clean)
+                    put("ts", now)
+                }
+                writableDatabase.insertWithOnConflict("blacklist_artists", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
-            writableDatabase.insertWithOnConflict("blacklist_artists", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         }
         writeExternalBackupSnapshot()
     }
 
     fun unblacklistTrack(trackId: String) {
         if (trackId.isBlank()) return
-        runCatching {
-            writableDatabase.delete("blacklist_tracks", "track_id = ?", arrayOf(trackId))
+        synchronized(writeLock) {
+            runCatching {
+                writableDatabase.delete("blacklist_tracks", "track_id = ?", arrayOf(trackId))
+            }
         }
         writeExternalBackupSnapshot()
     }
@@ -321,8 +398,10 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
     fun unblacklistArtist(artistKey: String) {
         val cleanKey = artistKey.trim().lowercase()
         if (cleanKey.isBlank()) return
-        runCatching {
-            writableDatabase.delete("blacklist_artists", "artist_key = ?", arrayOf(cleanKey))
+        synchronized(writeLock) {
+            runCatching {
+                writableDatabase.delete("blacklist_artists", "artist_key = ?", arrayOf(cleanKey))
+            }
         }
         writeExternalBackupSnapshot()
     }
@@ -582,85 +661,91 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         var importedBlArtists = 0
         var importedStats = 0
 
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            root.optJSONArray("likedTracks")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val artist = obj.optString("artist")
-                    val title = obj.optString("title")
-                    val key = obj.optString("trackKey").ifBlank { trackKey(artist, title) }
-                    if (key.isBlank()) continue
-                    val cv = ContentValues().apply {
-                        put("track_key", key)
-                        put("track_id", obj.optString("trackId").ifBlank { "imp_$key" })
-                        put("artist", artist)
-                        put("title", title)
-                        put("ts", obj.optLong("ts", now))
+        synchronized(writeLock) {
+            runCatching {
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
+                    root.optJSONArray("likedTracks")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val artist = obj.optString("artist")
+                            val title = obj.optString("title")
+                            val key = obj.optString("trackKey").ifBlank { trackKey(artist, title) }
+                            if (key.isBlank()) continue
+                            val cv = ContentValues().apply {
+                                put("track_key", key)
+                                put("track_id", obj.optString("trackId").ifBlank { "imp_$key" })
+                                put("artist", artist)
+                                put("title", title)
+                                put("ts", obj.optLong("ts", now))
+                            }
+                            db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                            importedLikes++
+                        }
                     }
-                    db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                    importedLikes++
+
+                    root.optJSONArray("blacklistedTracks")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val id = obj.optString("trackId")
+                            if (id.isBlank()) continue
+                            val cv = ContentValues().apply {
+                                put("track_id", id)
+                                put("artist", obj.optString("artist"))
+                                put("title", obj.optString("title"))
+                                put("ts", obj.optLong("ts", now))
+                            }
+                            db.insertWithOnConflict("blacklist_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                            importedBlTracks++
+                        }
+                    }
+
+                    root.optJSONArray("blacklistedArtists")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val display = obj.optString("artistDisplay").trim()
+                            val key = obj.optString("artistKey").trim().lowercase().ifBlank { display.lowercase() }
+                            if (key.isBlank()) continue
+                            val cv = ContentValues().apply {
+                                put("artist_key", key)
+                                put("artist_display", display.ifBlank { key })
+                                put("ts", obj.optLong("ts", now))
+                            }
+                            db.insertWithOnConflict("blacklist_artists", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                            importedBlArtists++
+                        }
+                    }
+
+                    root.optJSONArray("artistStats")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val display = obj.optString("artistDisplay").trim()
+                            val key = obj.optString("artistKey").trim().lowercase().ifBlank { display.lowercase() }
+                            if (key.isBlank()) continue
+                            val cv = ContentValues().apply {
+                                put("artist_key", key)
+                                put("artist_display", display.ifBlank { key })
+                                put("weight", obj.optDouble("weight", 0.0))
+                                put("plays", obj.optInt("plays", 0))
+                                put("finishes", obj.optInt("finishes", 0))
+                                put("skips", obj.optInt("skips", 0))
+                                put("likes", obj.optInt("likes", 0))
+                                put("dislikes", obj.optInt("dislikes", 0))
+                                put("last_ts", obj.optLong("lastTs", now))
+                            }
+                            db.insertWithOnConflict("artist_stats", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                            importedStats++
+                        }
+                    }
+
+                    db.setTransactionSuccessful()
+                } finally {
+                    if (db.inTransaction()) {
+                        runCatching { db.endTransaction() }
+                    }
                 }
             }
-
-            root.optJSONArray("blacklistedTracks")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val id = obj.optString("trackId")
-                    if (id.isBlank()) continue
-                    val cv = ContentValues().apply {
-                        put("track_id", id)
-                        put("artist", obj.optString("artist"))
-                        put("title", obj.optString("title"))
-                        put("ts", obj.optLong("ts", now))
-                    }
-                    db.insertWithOnConflict("blacklist_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                    importedBlTracks++
-                }
-            }
-
-            root.optJSONArray("blacklistedArtists")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val display = obj.optString("artistDisplay").trim()
-                    val key = obj.optString("artistKey").trim().lowercase().ifBlank { display.lowercase() }
-                    if (key.isBlank()) continue
-                    val cv = ContentValues().apply {
-                        put("artist_key", key)
-                        put("artist_display", display.ifBlank { key })
-                        put("ts", obj.optLong("ts", now))
-                    }
-                    db.insertWithOnConflict("blacklist_artists", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                    importedBlArtists++
-                }
-            }
-
-            root.optJSONArray("artistStats")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val display = obj.optString("artistDisplay").trim()
-                    val key = obj.optString("artistKey").trim().lowercase().ifBlank { display.lowercase() }
-                    if (key.isBlank()) continue
-                    val cv = ContentValues().apply {
-                        put("artist_key", key)
-                        put("artist_display", display.ifBlank { key })
-                        put("weight", obj.optDouble("weight", 0.0))
-                        put("plays", obj.optInt("plays", 0))
-                        put("finishes", obj.optInt("finishes", 0))
-                        put("skips", obj.optInt("skips", 0))
-                        put("likes", obj.optInt("likes", 0))
-                        put("dislikes", obj.optInt("dislikes", 0))
-                        put("last_ts", obj.optLong("lastTs", now))
-                    }
-                    db.insertWithOnConflict("artist_stats", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                    importedStats++
-                }
-            }
-
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
         writeExternalBackupSnapshot()
 
@@ -673,15 +758,37 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
     }
 
     private fun writeExternalBackupSnapshot() {
-        runCatching {
-            val dir = externalDirOrNull() ?: return
-            dir.mkdirs()
-            val backupFile = File(dir, BACKUP_JSON_NAME)
-            backupFile.writeText(exportPreferencesJson(), Charsets.UTF_8)
+        synchronized(backupLock) {
+            runCatching {
+                val payload = exportPreferencesJson()
+                val appBackupDir = appContext.getExternalFilesDir(null) ?: appContext.filesDir
+                appBackupDir.mkdirs()
+                val appTarget = File(appBackupDir, BACKUP_JSON_NAME)
+                val appTmp = File(appBackupDir, "$BACKUP_JSON_NAME.tmp")
+                appTmp.writeText(payload, Charsets.UTF_8)
+                if (!appTmp.renameTo(appTarget)) {
+                    appTmp.copyTo(appTarget, overwrite = true)
+                    appTmp.delete()
+                }
+
+                // Лучшая попытка сохранить копию в Music/Maks только если папка доступна на запись
+                val pubDir = externalDirOrNull()
+                if (pubDir != null && (pubDir.exists() || pubDir.mkdirs()) && pubDir.canWrite()) {
+                    runCatching {
+                        val pubTarget = File(pubDir, BACKUP_JSON_NAME)
+                        val pubTmp = File(pubDir, "$BACKUP_JSON_NAME.tmp")
+                        pubTmp.writeText(payload, Charsets.UTF_8)
+                        if (!pubTmp.renameTo(pubTarget)) {
+                            pubTmp.copyTo(pubTarget, overwrite = true)
+                            pubTmp.delete()
+                        }
+                    }
+                }
+            }
         }
     }
 
-    private fun insertEvent(
+    private fun insertEventLocked(
         ts: Long,
         type: String,
         trackId: String,
@@ -706,7 +813,7 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         }
     }
 
-    private fun updateArtist(
+    private fun updateArtistLocked(
         artist: String,
         deltaWeight: Double,
         playInc: Int = 0,
@@ -766,7 +873,9 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
                 }
                 db.setTransactionSuccessful()
             } finally {
-                db.endTransaction()
+                if (db.inTransaction()) {
+                    runCatching { db.endTransaction() }
+                }
             }
         }
     }
@@ -850,35 +959,29 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
             File(base, "Maks")
         }.getOrNull()
 
-        private fun resolveExternalDbPath(context: Context): String {
-            val dir = externalDirOrNull()
-            if (dir != null) {
-                runCatching { dir.mkdirs() }
-                val externalFile = File(dir, DB_NAME)
-                if (dir.exists() && dir.canWrite()) {
-                    return externalFile.absolutePath
-                }
-            }
-            return context.getDatabasePath(DB_NAME).absolutePath
-        }
+        /**
+         * Живая SQLite БД всегда хранится в приватной внутренней памяти приложения
+         * (безопасно для Android 11-15 Scoped Storage / FUSE и WAL-блокировок).
+         * Если ранее БД создавалась в Music/Maks/maks_memory.db — однократно копируем её внутрь.
+         */
+        private fun migrateExternalDbToInternalIfNeeded(context: Context) {
+            runCatching {
+                val internalFile = context.getDatabasePath(DB_NAME)
+                if (internalFile.exists() && internalFile.length() > 0L) return
+                val externalDir = externalDirOrNull() ?: return
+                val legacyExternal = File(externalDir, DB_NAME)
+                if (!legacyExternal.exists() || !legacyExternal.canRead() || legacyExternal.length() <= 0L) return
 
-        private fun migrateLegacyDbIfNeeded(context: Context) {
-            val targetPath = resolveExternalDbPath(context)
-            val targetFile = File(targetPath)
-            val legacyFile = context.getDatabasePath(DB_NAME)
-            if (legacyFile.exists() && legacyFile.absolutePath != targetFile.absolutePath && !targetFile.exists()) {
-                runCatching {
-                    targetFile.parentFile?.mkdirs()
-                    legacyFile.copyTo(targetFile, overwrite = false)
-                    File("${legacyFile.path}-wal").takeIf { it.exists() }?.copyTo(
-                        File("${targetFile.path}-wal"),
-                        overwrite = false,
-                    )
-                    File("${legacyFile.path}-shm").takeIf { it.exists() }?.copyTo(
-                        File("${targetFile.path}-shm"),
-                        overwrite = false,
-                    )
-                }
+                internalFile.parentFile?.mkdirs()
+                legacyExternal.copyTo(internalFile, overwrite = false)
+                File("${legacyExternal.path}-wal").takeIf { it.exists() && it.canRead() }?.copyTo(
+                    File("${internalFile.path}-wal"),
+                    overwrite = false,
+                )
+                File("${legacyExternal.path}-shm").takeIf { it.exists() && it.canRead() }?.copyTo(
+                    File("${internalFile.path}-shm"),
+                    overwrite = false,
+                )
             }
         }
     }
