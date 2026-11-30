@@ -158,11 +158,15 @@ class LocalTtsManager(
 
             @Deprecated("Deprecated in Android API")
             override fun onError(utteranceId: String?) {
-                notifySpeechFinished()
+                if (utteranceId == null || utteranceId == lastUtteranceId) {
+                    notifySpeechFinished()
+                }
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                notifySpeechFinished()
+                if (utteranceId == null || utteranceId == lastUtteranceId) {
+                    notifySpeechFinished()
+                }
             }
         })
         isFallbackReady = true
@@ -199,6 +203,8 @@ class LocalTtsManager(
 
         val token = speechToken.incrementAndGet()
         stopActiveAudio()
+        // Мгновенно выставляем флаг до старта синтеза, чтобы Vosk не услышал собственный голос Макса
+        _isSpeaking.value = true
 
         val engine = sherpaTts
         if (engine != null) {
@@ -309,10 +315,16 @@ class LocalTtsManager(
     }
 
     private fun speakWithFallback(reply: MaksReply) {
-        val engine = fallbackTts ?: return
-        if (!isFallbackReady) return
+        val engine = fallbackTts
+        if (engine == null || !isFallbackReady) {
+            notifySpeechFinished()
+            return
+        }
         val textToSpeak = reply.displayText.trim()
-        if (textToSpeak.isEmpty()) return
+        if (textToSpeak.isEmpty()) {
+            notifySpeechFinished()
+            return
+        }
 
         notifySpeechStarted()
         engine.setSpeechRate((reply.speechRate * userSpeechRateMultiplier).coerceIn(0.75f, 1.5f))

@@ -28,10 +28,13 @@ import {
   BUNDLED_GENRE_ALIAS_COUNT,
   DEMO_LOCAL_LIBRARY,
   LocalTrackItem,
+  genreDisplayLabel,
   matchGenreTracks,
   matchMoodTracks,
   pickPersonalityReply,
+  pickWakeReply,
   resolveMusicCommand,
+  searchLibraryTracks,
 } from './core/maksMusicEngine';
 import { EQ_BAND_LABELS, EQ_PRESETS, LocalWebAudioEngine } from './core/localAudioEngine';
 import { AvatarMode, PlasmaAvatar } from './components/PlasmaAvatar';
@@ -206,7 +209,11 @@ export function App() {
       setModeLabel(label);
       setPositionSec(0);
       setIsPlaying(true);
-      audioEngine.applyEqPreset(eqIndex >= 0 ? eqIndex : 0);
+      if (eqIndex >= 0) {
+        audioEngine.applyEqPreset(eqIndex);
+      } else {
+        eqBands.forEach((db, idx) => audioEngine.setBandGain(idx, db));
+      }
       audioEngine.setEqEnabled(eqEnabled);
       audioEngine.setBassBoostEnabled(bassBoost);
       audioEngine.setBalance(stereoBalance);
@@ -226,7 +233,7 @@ export function App() {
       });
       return true;
     },
-    [audioEngine, eqIndex, eqEnabled, bassBoost, stereoBalance],
+    [audioEngine, eqIndex, eqBands, eqEnabled, bassBoost, stereoBalance],
   );
 
   const buildSmartWave = useCallback(
@@ -442,8 +449,15 @@ export function App() {
         }
       }
 
+      const cleanWake = low.replace(/[,.!?;:]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (cleanWake === 'макс' || cleanWake === 'макса' || cleanWake === 'максу' || cleanWake === 'эй макс') {
+        const wakeReply = pickWakeReply();
+        showMaksToast(wakeReply.displayText, 'curious', false, wakeReply.speechRate, wakeReply.speechPitch);
+        return;
+      }
+
       const res = resolveMusicCommand(trimmed, library);
-      let eventKey = 'MUSIC_PLAY';
+      let eventKey = 'PLAY_WAVE';
       let slots: Record<string, string> = {};
 
       switch (res.intent) {
@@ -457,41 +471,47 @@ export function App() {
             );
             if (matched.length > 0) {
               startQueue(matched, res.entityValue);
-              eventKey = 'MUSIC_ARTIST_PLAY';
+              eventKey = 'PLAY_ARTIST';
               slots = { artist: res.entityValue };
             } else {
-              eventKey = 'MUSIC_NOT_FOUND';
+              eventKey = 'PLAY_SEARCH_NOT_FOUND';
               slots = { query: res.entityValue };
             }
           } else if (res.entityType === 'genre' && res.entityValue) {
-            const matched = matchGenreTracks(res.entityValue, library).filter((t) => !blacklistedIds.has(t.id));
+            const matched = matchGenreTracks(res.entityValue, library, res.language).filter(
+              (t) => !blacklistedIds.has(t.id),
+            );
+            const label = genreDisplayLabel(res.entityValue, res.language);
             if (matched.length > 0) {
-              startQueue(matched, `Жанр: ${res.entityValue}`);
-              eventKey = 'MUSIC_GENRE_PLAY';
-              slots = { genre: res.entityValue };
+              startQueue(matched, `Жанр: ${label}`);
+              eventKey = 'PLAY_GENRE';
+              slots = { genre: label };
             } else {
-              eventKey = 'MUSIC_NOT_FOUND';
-              slots = { query: res.entityValue };
+              eventKey = 'PLAY_SEARCH_NOT_FOUND';
+              slots = { query: label };
             }
           } else if (res.entityType === 'mood' && res.entityValue) {
-            const matched = matchMoodTracks(res.entityValue, library).filter((t) => !blacklistedIds.has(t.id));
+            const matched = matchMoodTracks(res.entityValue, library, res.language).filter(
+              (t) => !blacklistedIds.has(t.id),
+            );
             if (matched.length > 0) {
               startQueue(matched, `Настроение: ${res.entityValue}`);
-              eventKey = 'MUSIC_MOOD_PLAY';
+              eventKey = 'PLAY_MOOD';
               slots = { mood: res.entityValue };
             } else {
-              eventKey = 'MUSIC_NOT_FOUND';
+              eventKey = 'PLAY_SEARCH_NOT_FOUND';
               slots = { query: res.entityValue };
             }
-          } else if (res.entityType === 'track' && res.entityValue) {
-            const q = res.entityValue.toLowerCase();
-            const matched = library.filter((t) => `${t.artist} ${t.title}`.toLowerCase().includes(q));
+          } else if ((res.entityType === 'track' || res.entityType === 'search') && res.entityValue) {
+            const matched = searchLibraryTracks(res.entityValue, library, res.language).filter(
+              (t) => !blacklistedIds.has(t.id),
+            );
             if (matched.length > 0) {
               startQueue(matched, matched[0].title);
-              eventKey = 'MUSIC_TRACK_PLAY';
-              slots = { track: `${matched[0].artist} — ${matched[0].title}` };
+              eventKey = res.entityType === 'track' ? 'PLAY_TRACK' : 'PLAY_SEARCH_FOUND';
+              slots = { artist: matched[0].artist, title: matched[0].title };
             } else {
-              eventKey = 'MUSIC_NOT_FOUND';
+              eventKey = 'PLAY_SEARCH_NOT_FOUND';
               slots = { query: res.entityValue };
             }
           } else {
@@ -502,8 +522,25 @@ export function App() {
                 : res.language === 'not-russian'
                   ? 'Зарубежная волна'
                   : 'Моя волна';
-            startQueue(wave, label);
-            eventKey = 'MUSIC_PLAY';
+            if (wave.length > 0) {
+              startQueue(wave, label);
+              eventKey =
+                res.language === 'russian'
+                  ? 'PLAY_WAVE_RUSSIAN'
+                  : res.language === 'not-russian'
+                    ? 'PLAY_WAVE_FOREIGN'
+                    : 'PLAY_WAVE';
+            } else {
+              eventKey = 'PLAY_SEARCH_NOT_FOUND';
+              slots = {
+                query:
+                  res.language === 'russian'
+                    ? 'русская музыка'
+                    : res.language === 'not-russian'
+                      ? 'зарубежная музыка'
+                      : 'музыка',
+              };
+            }
           }
           break;
         }
@@ -511,9 +548,9 @@ export function App() {
           const liked = library.filter((t) => likedIds.has(t.id));
           if (liked.length > 0) {
             startQueue(liked, 'Мои лайки');
-            eventKey = 'MUSIC_MY_LIKES';
+            eventKey = 'PLAY_LOCAL_LIKED';
           } else {
-            eventKey = 'MUSIC_LIKES_EMPTY';
+            eventKey = 'PLAY_LOCAL_LIKED_EMPTY';
           }
           break;
         }
@@ -537,28 +574,29 @@ export function App() {
           return;
         case 'MUSIC_LIKE':
           if (currentTrack) {
-            if (!likedIds.has(currentTrack.id)) handleToggleLikeTrack(currentTrack);
-            eventKey = 'MUSIC_LIKED';
-            slots = { track: `${currentTrack.artist} — ${currentTrack.title}` };
+            const already = likedIds.has(currentTrack.id);
+            if (!already) handleToggleLikeTrack(currentTrack);
+            eventKey = already ? 'LIKE_ALREADY' : 'LIKE_ADDED';
+            slots = { artist: currentTrack.artist, title: currentTrack.title };
           } else {
-            eventKey = 'MUSIC_NOTHING_PLAYING';
+            eventKey = 'NO_TRACK_PLAYING';
           }
           break;
         case 'MUSIC_DISLIKE':
           if (currentTrack) {
             handleDislikeCurrent();
-            eventKey = 'MUSIC_DISLIKED';
-            slots = { track: `${currentTrack.artist} — ${currentTrack.title}` };
+            eventKey = 'DISLIKE_ADDED';
+            slots = { artist: currentTrack.artist, title: currentTrack.title };
           } else {
-            eventKey = 'MUSIC_NOTHING_PLAYING';
+            eventKey = 'NO_TRACK_PLAYING';
           }
           break;
         case 'MUSIC_NOW_PLAYING':
           if (currentTrack) {
-            eventKey = 'MUSIC_WHAT_PLAYING';
-            slots = { track: `${currentTrack.artist} — ${currentTrack.title}` };
+            eventKey = 'NOW_PLAYING';
+            slots = { artist: currentTrack.artist, title: currentTrack.title };
           } else {
-            eventKey = 'MUSIC_NOTHING_PLAYING';
+            eventKey = 'NO_TRACK_PLAYING';
           }
           break;
         case 'VOLUME_UP': {
@@ -577,20 +615,31 @@ export function App() {
           const v = res.volumeLevel ?? 50;
           setVolumePct(v);
           audioEngine.setVolumePercent(v);
-          eventKey = 'VOLUME_SET';
-          slots = { level: String(v) };
+          eventKey = v >= 100 ? 'VOLUME_MAX' : 'VOLUME_SET';
+          slots = { value: String(v), level: String(v) };
+          break;
+        }
+        case 'SMALLTALK': {
+          if (low.includes('спасибо') || low.includes('благодар')) eventKey = 'THANKS';
+          else if (low.includes('кто ты') || low.includes('как тебя зовут') || low.includes('ты кто'))
+            eventKey = 'WHO_ARE_YOU';
+          else if (low.includes('что ты умеешь') || low.includes('что умеешь') || low.includes('помощь'))
+            eventKey = 'WHAT_CAN_YOU_DO';
+          else if (low.includes('как дела') || low.includes('как ты') || low.includes('настроение'))
+            eventKey = 'HOW_ARE_YOU';
+          else eventKey = 'HELLO';
           break;
         }
         default: {
-          const matched = library.filter((t) =>
-            `${t.artist} ${t.title}`.toLowerCase().includes(res.normalizedText),
+          const matched = searchLibraryTracks(res.normalizedText, library).filter(
+            (t) => !blacklistedIds.has(t.id),
           );
           if (matched.length > 0) {
             startQueue(matched, matched[0].title);
-            eventKey = 'MUSIC_TRACK_PLAY';
-            slots = { track: `${matched[0].artist} — ${matched[0].title}` };
+            eventKey = 'PLAY_SEARCH_FOUND';
+            slots = { artist: matched[0].artist, title: matched[0].title };
           } else {
-            eventKey = 'MUSIC_NOT_FOUND';
+            eventKey = 'NOT_UNDERSTOOD';
             slots = { query: trimmed };
           }
         }
@@ -664,33 +713,60 @@ export function App() {
     (files: FileList | null) => {
       if (!files || files.length === 0) return;
       const added: LocalTrackItem[] = [];
+      const batchKeys = new Set<string>();
+      const stamp = Date.now();
+
       Array.from(files).forEach((file, idx) => {
-        if (!file.type.startsWith('audio/') && !/\.(mp3|flac|wav|ogg|m4a)$/i.test(file.name)) return;
-        const clean = file.name.replace(/\.[^.]+$/, '').replace(/_/g, ' ');
-        const parts = clean.split(/\s[-—]\s/);
-        const artist = parts.length >= 2 ? parts[0].trim() : 'Локальный файл';
-        const title = parts.length >= 2 ? parts.slice(1).join(' - ').trim() : clean;
-        const isRu = /[а-яё]/i.test(`${artist} ${title}`);
-        added.push({
-          id: `local-${Date.now()}-${idx}`,
-          artist,
-          title,
-          album: 'Устройство',
-          genre: isRu ? 'rusrock' : 'rock',
-          durationSec: 210,
-          isRussian: isRu,
-          objectUrl: URL.createObjectURL(file),
-        });
+        try {
+          if (
+            !file.type.startsWith('audio/') &&
+            !/\.(mp3|flac|wav|ogg|m4a|aac|opus|wma)$/i.test(file.name)
+          ) {
+            return;
+          }
+          const clean = file.name
+            .replace(/\.[^.]+$/, '')
+            .replace(/\s*\[[0-9a-zA-Z_-]{3,24}\]\s*$/, '')
+            .replace(/_/g, ' ')
+            .trim();
+          const parts = clean.split(/\s[-—–]\s/);
+          const artist = parts.length >= 2 && parts[0].trim() ? parts[0].trim() : 'Локальный файл';
+          const title = (parts.length >= 2 ? parts.slice(1).join(' - ').trim() : clean) || 'Без названия';
+          const dedupeKey = `${artist.toLowerCase()}::${title.toLowerCase()}`;
+          if (batchKeys.has(dedupeKey)) return;
+          batchKeys.add(dedupeKey);
+
+          const isRu = /[а-яё]/i.test(`${artist} ${title}`);
+          added.push({
+            id: `local-${stamp}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+            artist,
+            title,
+            album: 'Устройство',
+            genre: isRu ? 'rusrock' : 'rock',
+            durationSec: 210,
+            isRussian: isRu,
+            objectUrl: URL.createObjectURL(file),
+          });
+        } catch {
+          // Пропускаем повреждённый файл, не роняя импорт остальных
+        }
       });
 
       if (added.length > 0) {
-        const nextLib = [...added, ...library];
-        setLibrary(nextLib);
+        setLibrary((prev) => {
+          const existingKeys = new Set(
+            prev.map((t) => `${t.artist.toLowerCase()}::${t.title.toLowerCase()}`),
+          );
+          const uniqueAdded = added.filter(
+            (t) => !existingKeys.has(`${t.artist.toLowerCase()}::${t.title.toLowerCase()}`),
+          );
+          return uniqueAdded.length > 0 ? [...uniqueAdded, ...prev] : prev;
+        });
         startQueue(added, 'Мои файлы', 0);
         showMaksToast(`Добавлено локальных треков: ${added.length}`, 'happy');
       }
     },
-    [library, startQueue, showMaksToast],
+    [startQueue, showMaksToast],
   );
 
   const filteredLibrary = useMemo(() => {
@@ -748,7 +824,10 @@ export function App() {
         accept="audio/*,.mp3,.flac,.wav,.ogg,.m4a"
         multiple
         className="hidden"
-        onChange={(e) => handleUploadLocalFiles(e.target.files)}
+        onChange={(e) => {
+          handleUploadLocalFiles(e.target.files);
+          e.target.value = '';
+        }}
       />
 
       {/* Верхняя панель (3 зоны) */}

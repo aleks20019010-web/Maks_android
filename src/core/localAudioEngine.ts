@@ -119,12 +119,21 @@ export class LocalWebAudioEngine {
       if (!this.audioEl) {
         this.audioEl = new Audio();
         this.audioEl.crossOrigin = 'anonymous';
-        this.mediaSource = ctx.createMediaElementSource(this.audioEl);
-        this.mediaSource.connect(this.filters[0]);
+        try {
+          this.mediaSource = ctx.createMediaElementSource(this.audioEl);
+          this.mediaSource.connect(this.filters[0]);
+        } catch {
+          // Fallback to direct HTMLAudioElement output if MediaElementSource cannot attach
+        }
       }
       this.audioEl.src = track.objectUrl;
       this.audioEl.onended = onEnded;
-      void this.audioEl.play().catch(() => {});
+      this.audioEl.onerror = () => {
+        this.isPlaying = false;
+      };
+      void this.audioEl.play().catch(() => {
+        this.isPlaying = false;
+      });
     } else {
       this.startDemoSynth(track);
     }

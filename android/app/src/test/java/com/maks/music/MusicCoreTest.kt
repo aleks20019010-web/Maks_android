@@ -168,5 +168,73 @@ class MusicCoreTest {
         assertTrue(reply.displayText.isNotBlank())
         assertFalse(reply.displayText.contains("+"))
         assertFalse(reply.displayText.contains("sil<"))
+
+        val volReply = personality.respond("VOLUME_SET", mapOf("value" to "50", "level" to "50"), hour = 14)
+        assertTrue(volReply.displayText.contains("50"))
+        assertFalse(volReply.displayText.contains("{value}"))
+    }
+
+    @Test
+    fun `russian and foreign language genre commands resolve with correct language filter`() {
+        val rusRock = pipeline.process("включи рок")
+        assertEquals("play_genre", rusRock.command.action)
+        assertEquals("genre:rusrock", rusRock.command.entity?.value)
+        assertEquals("russian", rusRock.command.entity?.language)
+
+        val rusMetal = pipeline.process("включи русский метал")
+        assertEquals("play_genre", rusMetal.command.action)
+        assertEquals("genre:metal", rusMetal.command.entity?.value)
+        assertEquals("russian", rusMetal.command.entity?.language)
+
+        val rusPop = pipeline.process("включи русскую попсу")
+        assertEquals("play_genre", rusPop.command.action)
+        assertEquals("genre:pop", rusPop.command.entity?.value)
+        assertEquals("russian", rusPop.command.entity?.language)
+
+        val foreignRock = pipeline.process("включи зарубежный рок")
+        assertEquals("play_genre", foreignRock.command.action)
+        assertEquals("genre:rock", foreignRock.command.entity?.value)
+        assertEquals("not-russian", foreignRock.command.entity?.language)
+
+        val foreignWave = pipeline.process("включи зарубежную музыку")
+        assertEquals("play_wave", foreignWave.command.action)
+        assertEquals("not-russian", foreignWave.command.entity?.language)
+    }
+
+    @Test
+    fun `wake responses match time of day, avoid bare punctuation, and handle quick repeats`() {
+        assertEquals("", SpeechTextCleaner.toDisplayText("?"))
+        assertTrue(SpeechTextCleaner.toSpeechChunks("?").isEmpty())
+
+        val morning = personality.respondWake(hour = 8, nowMs = 1_000L)
+        assertTrue(morning.displayText.isNotBlank())
+        assertFalse(morning.displayText.lowercase().contains("вечер"))
+        assertFalse(morning.displayText.lowercase().contains("ноч"))
+
+        val repeat = personality.respondWake(hour = 8, nowMs = 5_000L)
+        assertTrue(repeat.displayText.isNotBlank())
+
+        val evening = personality.respondWake(hour = 20, nowMs = 60_000L)
+        assertTrue(evening.displayText.isNotBlank())
+        assertFalse(evening.displayText.lowercase().contains("утро"))
+
+        val night = personality.respondWake(hour = 2, nowMs = 120_000L)
+        assertTrue(night.displayText.isNotBlank())
+        assertFalse(night.displayText.lowercase().contains("утро"))
+
+        assertFalse(com.maks.music.core.TimeBucket.isNight(6))
+        assertFalse(com.maks.music.core.TimeBucket.isNight(7))
+        assertTrue(com.maks.music.core.TimeBucket.isNight(23))
+        assertTrue(com.maks.music.core.TimeBucket.isNight(5))
+    }
+
+    @Test
+    fun `russian track detection avoids false positives on foreign artist substrings`() {
+        assertTrue(com.maks.music.media.LocalTrack.detectRussian("Ария", "Штиль", "metal", "aria.mp3"))
+        assertTrue(com.maks.music.media.LocalTrack.detectRussian("Aria", "Shtil", "metal", "Aria - Shtil.mp3"))
+        assertTrue(com.maks.music.media.LocalTrack.detectRussian("Mot", "Kapkan", "pop", "Mot - Kapkan.mp3"))
+        assertFalse(com.maks.music.media.LocalTrack.detectRussian("Ariana Grande", "7 rings", "pop", "Ariana Grande - 7 rings.mp3"))
+        assertFalse(com.maks.music.media.LocalTrack.detectRussian("Motorhead", "Ace of Spades", "metal", "Motorhead - Ace of Spades.mp3"))
+        assertFalse(com.maks.music.media.LocalTrack.detectRussian("Metallica", "Nothing Else Matters", "rock metal", "Metallica - Nothing Else Matters.mp3"))
     }
 }

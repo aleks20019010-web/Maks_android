@@ -83,6 +83,15 @@ class OfflineVoiceEngine(
     @Volatile
     private var usingHeadsetMic: Boolean = false
 
+    @Volatile
+    private var listeningWindowActive: Boolean = false
+
+    private fun notifyListeningWindow(active: Boolean) {
+        if (listeningWindowActive == active) return
+        listeningWindowActive = active
+        onListeningWindowChanged(active)
+    }
+
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
             activeRecorder?.let { routeToPreferredMic(it) }
@@ -120,13 +129,13 @@ class OfflineVoiceEngine(
     fun triggerPushToTalk() {
         val now = System.currentTimeMillis()
         commandWindowUntilMs = now + COMMAND_WINDOW_MS
-        onListeningWindowChanged(true)
+        notifyListeningWindow(true)
         if (listenJob?.isActive != true) {
             listenJob = scope.launch {
                 val model = ensureModelLoaded()
                 if (model == null) {
                     commandWindowUntilMs = 0L
-                    onListeningWindowChanged(false)
+                    notifyListeningWindow(false)
                     return@launch
                 }
                 runAudioLoop(model, pushToTalkOnly = true)
@@ -145,7 +154,7 @@ class OfflineVoiceEngine(
         if (_state.value != VoiceEngineState.MODEL_MISSING) {
             _state.value = VoiceEngineState.IDLE
         }
-        onListeningWindowChanged(false)
+        notifyListeningWindow(false)
     }
 
     fun release() {
@@ -380,15 +389,45 @@ class OfflineVoiceEngine(
         val recognizer = Recognizer(model, SAMPLE_RATE.toFloat())
         val buffer = ShortArray(2048)
 
+        var wasTtsSpeaking = false
+        var ttsCooldownUntilMs = 0L
+        var consecutiveReadErrors = 0
+
         try {
             recorder.startRecording()
             _state.value = if (pushToTalkOnly) VoiceEngineState.LISTENING_COMMAND else VoiceEngineState.LISTENING_WAKE
 
             while (scope.isActive && listenJob?.isActive == true) {
                 val read = recorder.read(buffer, 0, buffer.size)
-                if (read <= 0) continue
+                if (read <= 0) {
+                    consecutiveReadErrors++
+                    if (consecutiveReadErrors >= 25) {
+                        _state.value = VoiceEngineState.ERROR
+                        break
+                    }
+                    runCatching { Thread.sleep(40L) }
+                    continue
+                }
+                consecutiveReadErrors = 0
 
+                val now = System.currentTimeMillis()
                 if (isTtsSpeaking()) {
+                    wasTtsSpeaking = true
+                    _micLevel.value = 0f
+                    continue
+                }
+                if (wasTtsSpeaking) {
+                    wasTtsSpeaking = false
+                    recognizer.reset()
+                    ttsCooldownUntilMs = now + POST_TTS_COOLDOWN_MS
+                    // Продлеваем окно ожидания команды после того, как Макс договорил приветствие
+                    if (commandWindowUntilMs > 0L) {
+                        commandWindowUntilMs = now + COMMAND_WINDOW_MS
+                    }
+                    _micLevel.value = 0f
+                    continue
+                }
+                if (now < ttsCooldownUntilMs) {
                     _micLevel.value = 0f
                     continue
                 }
@@ -412,7 +451,6 @@ class OfflineVoiceEngine(
                 val rms = sqrt(sumSq / read).toFloat()
                 _micLevel.value = (rms * 4.5f).coerceIn(0f, 1f)
 
-                val now = System.currentTimeMillis()
                 val inCommandWindow = now < commandWindowUntilMs
 
                 if (inCommandWindow && _state.value != VoiceEngineState.LISTENING_COMMAND) {
@@ -420,7 +458,7 @@ class OfflineVoiceEngine(
                     setBluetoothMicActive(true)
                 } else if (!inCommandWindow && _state.value == VoiceEngineState.LISTENING_COMMAND) {
                     setBluetoothMicActive(false)
-                    onListeningWindowChanged(false)
+                    notifyListeningWindow(false)
                     if (pushToTalkOnly) break
                     _state.value = VoiceEngineState.LISTENING_WAKE
                 }
@@ -429,11 +467,14 @@ class OfflineVoiceEngine(
                 if (isFinal) {
                     val text = extractField(recognizer.result, "text")
                     if (text.isNotEmpty()) {
-                        handleRecognizedText(text, inCommandWindow)
+                        val didWakeOnly = handleRecognizedText(text, inCommandWindow)
+                        if (didWakeOnly) {
+                            recognizer.reset()
+                        }
                         if (pushToTalkOnly) {
                             commandWindowUntilMs = 0L
                             setBluetoothMicActive(false)
-                            onListeningWindowChanged(false)
+                            notifyListeningWindow(false)
                             break
                         }
                     }
@@ -465,21 +506,22 @@ class OfflineVoiceEngine(
             if (_state.value != VoiceEngineState.MODEL_MISSING && _state.value != VoiceEngineState.ERROR) {
                 _state.value = VoiceEngineState.IDLE
             }
-            onListeningWindowChanged(false)
+            notifyListeningWindow(false)
         }
     }
 
-    private fun handleRecognizedText(raw: String, wasInCommandWindow: Boolean) {
+    private fun handleRecognizedText(raw: String, wasInCommandWindow: Boolean): Boolean {
         val text = raw.lowercase().trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty()) return false
 
         val afterWake = stripWakeWord(text)
         if (afterWake != null) {
             if (afterWake.isNotEmpty()) {
                 commandWindowUntilMs = 0L
                 setBluetoothMicActive(false)
-                onListeningWindowChanged(false)
+                notifyListeningWindow(false)
                 onCommandRecognized(afterWake, false)
+                return false
             } else {
                 val now = System.currentTimeMillis()
                 if (now - lastWakeAtMs > WAKE_DEBOUNCE_MS) {
@@ -487,11 +529,12 @@ class OfflineVoiceEngine(
                     commandWindowUntilMs = now + COMMAND_WINDOW_MS
                     _state.value = VoiceEngineState.LISTENING_COMMAND
                     setBluetoothMicActive(true)
-                    onListeningWindowChanged(true)
+                    notifyListeningWindow(true)
                     onWakeDetected()
+                    return true
                 }
             }
-            return
+            return false
         }
 
         if (text in HOT_WORDS) {
@@ -499,22 +542,23 @@ class OfflineVoiceEngine(
             val isResume = text == "продолжи" || text == "продолжить"
             val canRun = if (isResume) !playing else playing
             if (!canRun) {
-                return
+                return false
             }
             val now = System.currentTimeMillis()
             if (now - lastHotWordAtMs > HOT_DEBOUNCE_MS) {
                 lastHotWordAtMs = now
                 onCommandRecognized(text, true)
             }
-            return
+            return false
         }
 
         if (wasInCommandWindow) {
             commandWindowUntilMs = 0L
             setBluetoothMicActive(false)
-            onListeningWindowChanged(false)
+            notifyListeningWindow(false)
             onCommandRecognized(text, false)
         }
+        return false
     }
 
     private fun stripWakeWord(text: String): String? {
@@ -541,6 +585,7 @@ class OfflineVoiceEngine(
         private const val COMMAND_WINDOW_MS = 8_000L
         private const val HOT_DEBOUNCE_MS = 1_500L
         private const val WAKE_DEBOUNCE_MS = 2_500L
+        private const val POST_TTS_COOLDOWN_MS = 450L
 
         @Volatile var agcEnabled: Boolean = true
         @Volatile var micGainMultiplier: Float = 1.0f

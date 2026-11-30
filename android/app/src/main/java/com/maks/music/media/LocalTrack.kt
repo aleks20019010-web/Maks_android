@@ -25,6 +25,7 @@ data class LocalTrack(
         private val RUS_GENRE_HINTS = listOf("rus", "russian", "shanson", "bard", "рус", "шансон", "бард")
         private val RUS_ARTIST_LATIN_HINTS = setOf(
             "kino", "viktor tsoi", "tsoi", "korol i shut", "kish", "aria", "ariya",
+            "kipelov", "radio tapok", "epidemia", "melnitsa", "knyazz", "severny flot",
             "splin", "splean", "bi-2", "bi 2", "zemfira", "ddt", "alisa", "nautilus pompilius",
             "agata kristi", "lumen", "louna", "slot", "animal jazz", "tantsy minus",
             "mumiy troll", "leningrad", "noize mc", "oxxxymiron", "basta", "noggano",
@@ -37,7 +38,16 @@ data class LocalTrack(
             "lyube", "lube", "grigoriy leps", "leps", "stas mikhailov", "mikhail krug",
             "krug", "vladimir vysotsky", "vysotsky", "okudzhava", "sektor gaza",
             "grazhdanskaya oborona", "egor letov", "piknik", "krematoriy", "chaif",
-            "chizh", "mashina vremeni", "voskresenie", "akvarium", "grebenshchikov"
+            "chizh", "mashina vremeni", "voskresenie", "akvarium", "grebenshchikov",
+            "serebro", "t.a.t.u.", "tatu", "pharaoh", "kizaru", "eldzhey", "feduk",
+            "niletto", "klava koka", "jah khalib", "planka", "dora", "monetochka",
+            "gspd", "dead blonde", "pyrokinesis", "tri dnya dozhdya", "tarakany",
+            "naiv", "pilot", "kukryniksy", "bravo", "krovostok", "25/17", "anacondaz",
+            "pornofilmy", "wildways", "amatory", "stigmata"
+        )
+
+        private val RUS_ARTIST_LATIN_REGEX = Regex(
+            "(?:^|[^a-z0-9])(" + RUS_ARTIST_LATIN_HINTS.joinToString("|") { Regex.escape(it) } + ")(?:$|[^a-z0-9])"
         )
 
         fun detectRussian(artist: String, title: String, genre: String, fileName: String): Boolean {
@@ -51,10 +61,20 @@ data class LocalTrack(
             if (RUS_GENRE_HINTS.any { it in g }) return true
 
             val aLow = artist.lowercase().trim()
-            val fLow = fileName.lowercase()
-            return RUS_ARTIST_LATIN_HINTS.any { hint ->
-                aLow == hint || aLow.contains(hint) || fLow.startsWith("$hint -") || fLow.startsWith("$hint —")
+            if (aLow.isNotEmpty() && RUS_ARTIST_LATIN_REGEX.containsMatchIn(aLow)) {
+                return true
             }
+            val fLow = fileName.lowercase().trim()
+            if (fLow.isNotEmpty()) {
+                val sepIdx = listOf(" - ", " — ", " – ").map { fLow.indexOf(it) }.filter { it > 0 }.minOrNull()
+                if (sepIdx != null) {
+                    val fileArtist = fLow.substring(0, sepIdx).trim()
+                    if (fileArtist.isNotEmpty() && RUS_ARTIST_LATIN_REGEX.containsMatchIn(fileArtist)) {
+                        return true
+                    }
+                }
+            }
+            return false
         }
     }
 }

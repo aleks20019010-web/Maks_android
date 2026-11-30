@@ -7,10 +7,13 @@ import searchNoiseRaw from '../../android/app/src/main/assets/config/search_nois
 import intentRoutesRaw from '../../android/app/src/main/assets/config/intent_routes_music.json';
 
 import musicPlayRaw from '../../android/app/src/main/assets/responses/music_play.json';
+import musicContextRaw from '../../android/app/src/main/assets/responses/music_context.json';
+import musicExtraRaw from '../../android/app/src/main/assets/responses/music_extra.json';
 import appraisalRaw from '../../android/app/src/main/assets/responses/appraisal.json';
 import wakeRaw from '../../android/app/src/main/assets/responses/wake.json';
 import smalltalkRaw from '../../android/app/src/main/assets/responses/smalltalk.json';
 import errorsRaw from '../../android/app/src/main/assets/responses/errors.json';
+import identityRaw from '../../android/app/src/main/assets/config/identity.json';
 
 export type MusicIntent =
   | 'MUSIC_PLAY'
@@ -59,6 +62,7 @@ export interface PhraseOption {
   style?: string;
   weight?: number;
   night?: boolean;
+  drowsy?: boolean;
   emotion?: string;
   rate?: string;
   pitch?: string;
@@ -123,9 +127,15 @@ const GENERIC_MUSIC_WORDS = new Set([
 
 const LANG_MODIFIERS: Record<string, 'russian' | 'not-russian'> = {
   русская: 'russian', русскую: 'russian', русский: 'russian', русские: 'russian',
-  русского: 'russian', русской: 'russian', отечественная: 'russian', нашу: 'russian',
+  русского: 'russian', русской: 'russian', русское: 'russian',
+  отечественная: 'russian', отечественную: 'russian', отечественный: 'russian', отечественное: 'russian',
+  наша: 'russian', нашу: 'russian', наши: 'russian', наше: 'russian',
   зарубежная: 'not-russian', зарубежную: 'not-russian', зарубежный: 'not-russian',
-  иностранная: 'not-russian', иностранную: 'not-russian', английская: 'not-russian',
+  зарубежные: 'not-russian', зарубежного: 'not-russian', зарубежное: 'not-russian',
+  западная: 'not-russian', западную: 'not-russian', западный: 'not-russian',
+  западные: 'not-russian', западного: 'not-russian', западное: 'not-russian',
+  иностранная: 'not-russian', иностранную: 'not-russian', иностранный: 'not-russian', иностранное: 'not-russian',
+  английская: 'not-russian', английскую: 'not-russian', английский: 'not-russian', английское: 'not-russian',
 };
 
 const NUMBER_WORDS: Record<string, number> = {
@@ -147,7 +157,15 @@ for (const [intentName, phrases] of Object.entries(intentRoutesRaw as Record<str
 }
 
 const allResponses: Record<string, PhraseOption[]> = {};
-for (const bundle of [musicPlayRaw, appraisalRaw, wakeRaw, smalltalkRaw, errorsRaw]) {
+for (const bundle of [
+  musicPlayRaw,
+  musicContextRaw,
+  musicExtraRaw,
+  appraisalRaw,
+  wakeRaw,
+  smalltalkRaw,
+  errorsRaw,
+]) {
   for (const [key, list] of Object.entries(bundle as Record<string, unknown>)) {
     if (!Array.isArray(list)) continue;
     allResponses[key] = list.map((item) =>
@@ -155,6 +173,11 @@ for (const bundle of [musicPlayRaw, appraisalRaw, wakeRaw, smalltalkRaw, errorsR
     );
   }
 }
+
+const identityData = identityRaw as { name?: string; role?: string; purpose?: string };
+const IDENTITY_ABOUT = `Я ${identityData.name ?? 'Макс'}, ваш ${identityData.role ?? 'музыкальный помощник'}. ${identityData.purpose ?? ''}`.trim();
+const IDENTITY_CAN =
+  'Я умею включать русскую и зарубежную музыку, жанры, артистов, треки, вашу волну, лайки и управлять громкостью.';
 
 /** Точный порт workers/music/phon.py */
 export function phon(input: string): string {
@@ -194,10 +217,11 @@ export function cleanSpeechText(raw: string): string {
   t = t.replace(/sil<\[\s*(\d+)\s*]>/g, (_, msStr: string) =>
     Number(msStr) >= 150 ? ', ' : ' ',
   );
-  t = t.trim().replace(/^[,;:]+/, '').trim();
+  t = t.replace(/^[\s,;:?!]+/, '').trim();
   t = t.replace(/\s+([,.!?;:])/g, '$1');
   t = t.replace(/([,.!?])\s*[,.]+/g, '$1');
-  return t.replace(/\s+/g, ' ').trim();
+  t = t.replace(/^[\s,;:?!]+/, '').replace(/\s+/g, ' ').trim();
+  return /[а-яёa-z0-9]/i.test(t) ? t : '';
 }
 
 export function normalizeText(raw: string): string {
@@ -376,6 +400,19 @@ export function resolveMusicCommand(raw: string, library: LocalTrackItem[]): Par
 
     const candidate = filtered.filter((w) => !GENERIC_MUSIC_WORDS.has(w)).join(' ').trim();
     const candPhon = phon(candidate);
+    const candNoLang = language
+      ? candidate
+          .split(' ')
+          .filter((w) => w && !(w in LANG_MODIFIERS))
+          .join(' ')
+          .trim()
+      : '';
+
+    const effectiveGenreLang = (genreId: string): 'russian' | 'not-russian' | undefined => {
+      if (language) return language;
+      const clean = genreId.toLowerCase().replace(/^genre:/, '');
+      return clean.startsWith('rus') || clean === 'shanson' ? 'russian' : undefined;
+    };
 
     if (moodAliases[candidate]) {
       return {
@@ -388,25 +425,60 @@ export function resolveMusicCommand(raw: string, library: LocalTrackItem[]): Par
         confidence: 1.0,
       };
     }
-
-    if (genreAliases[candidate]) {
+    if (candNoLang && moodAliases[candNoLang]) {
       return {
         intent,
-        action: 'play_genre',
-        entityType: 'genre',
-        entityValue: genreAliases[candidate],
+        action: 'play_mood',
+        entityType: 'mood',
+        entityValue: moodAliases[candNoLang],
         language,
         normalizedText: normalized,
         confidence: 1.0,
       };
     }
 
-    // Локальные артисты (точный → phon → русские падежи → fuzzy)
+    if (genreAliases[candidate]) {
+      const genreId = genreAliases[candidate];
+      return {
+        intent,
+        action: 'play_genre',
+        entityType: 'genre',
+        entityValue: genreId,
+        language: effectiveGenreLang(genreId),
+        normalizedText: normalized,
+        confidence: 1.0,
+      };
+    }
+    if (candNoLang && genreAliases[candNoLang]) {
+      const genreId = genreAliases[candNoLang];
+      return {
+        intent,
+        action: 'play_genre',
+        entityType: 'genre',
+        entityValue: genreId,
+        language: effectiveGenreLang(genreId),
+        normalizedText: normalized,
+        confidence: 1.0,
+      };
+    }
+
+    // Локальные артисты (точный → phon → русские падежи → алиасы)
     const artistMap = new Map<string, string>();
+    const trackMap = new Map<string, string>();
     for (const t of library) {
       if (t.artist) {
         artistMap.set(t.artist.toLowerCase(), t.artist);
         artistMap.set(phon(t.artist), t.artist);
+      }
+      if (t.title && t.title.length >= 3) {
+        const label = `${t.artist} — ${t.title}`;
+        trackMap.set(t.title.toLowerCase(), label);
+        trackMap.set(phon(t.title), label);
+        if (t.artist) {
+          const combined = `${t.artist} ${t.title}`.toLowerCase();
+          trackMap.set(combined, label);
+          trackMap.set(phon(combined), label);
+        }
       }
     }
 
@@ -484,12 +556,27 @@ export function resolveMusicCommand(raw: string, library: LocalTrackItem[]): Par
       }
     }
 
+    // Точное/фонетическое совпадение по трекам в локальной библиотеке
+    const directTrack = trackMap.get(candidate) ?? trackMap.get(candPhon);
+    if (directTrack) {
+      return {
+        intent,
+        action: 'play_track',
+        entityType: 'track',
+        entityValue: candidate,
+        language,
+        normalizedText: normalized,
+        confidence: 0.96,
+      };
+    }
+
     // Поиск по локальной библиотеке (UNRESOLVED → play_search)
-    const searchQuery = normalized
-      .split(' ')
-      .filter((w) => w && !searchNoise.has(w))
-      .join(' ')
-      .trim() || candidate;
+    const searchQuery =
+      normalized
+        .split(' ')
+        .filter((w) => w && !searchNoise.has(w) && !(w in LANG_MODIFIERS))
+        .join(' ')
+        .trim() || candidate;
 
     return {
       intent,
@@ -505,49 +592,173 @@ export function resolveMusicCommand(raw: string, library: LocalTrackItem[]): Par
   return { intent: 'UNKNOWN', action: 'fallback', normalizedText: normalized, confidence };
 }
 
-export function matchGenreTracks(genreId: string, library: LocalTrackItem[]): LocalTrackItem[] {
-  const clean = genreId.toLowerCase().replace(/^genre:/, '');
+export function genreDisplayLabel(genreId: string, language?: 'russian' | 'not-russian'): string {
+  const clean = genreId.toLowerCase().replace(/^genre:/, '').trim();
+  const baseMap: Record<string, string> = {
+    rusrock: 'русский рок',
+    rock: 'рок',
+    metal: 'метал',
+    pop: 'поп',
+    ruspop: 'поп',
+    rusestrada: 'русскую эстраду',
+    alternative: 'альтернативу',
+    rap: 'рэп',
+    rusrap: 'рэп',
+    indie: 'инди',
+    jazz: 'джаз',
+    classical: 'классику',
+    blues: 'блюз',
+    folk: 'фолк',
+    hardcore: 'хардкор',
+    dnb: 'драм-н-бейс',
+    trance: 'транс',
+    house: 'хаус',
+    postrock: 'пост-рок',
+    shanson: 'шансон',
+    rnb: 'ар-н-би',
+    reggae: 'регги',
+    ska: 'ска',
+    industrial: 'индастриал',
+    electro: 'электронику',
+    electronic: 'электронику',
+    electronics: 'электронику',
+  };
+  const base = baseMap[clean] ?? (clean || 'музыку');
+  if (base.startsWith('русск') || base.startsWith('зарубеж')) return base;
+  if (language === 'russian') return clean === 'shanson' ? 'русский шансон' : `русский ${base}`;
+  if (language === 'not-russian') return `зарубежный ${base}`;
+  return base;
+}
+
+export function matchGenreTracks(
+  genreId: string,
+  library: LocalTrackItem[],
+  language?: 'russian' | 'not-russian',
+): LocalTrackItem[] {
+  const clean = genreId.toLowerCase().replace(/^genre:/, '').trim();
+  const effectiveLang: 'russian' | 'not-russian' | undefined =
+    language ?? (clean.startsWith('rus') || clean === 'shanson' ? 'russian' : undefined);
+
+  const langPool = library.filter((t) => {
+    if (effectiveLang === 'russian') return t.isRussian;
+    if (effectiveLang === 'not-russian') return !t.isRussian;
+    return true;
+  });
+  if (langPool.length === 0) return [];
+
   const hints = new Set<string>([clean, ...(genreTags[clean] ?? [])]);
+  if (clean === 'electro') {
+    ['electronic', 'electronics', 'edm', 'dance', 'house', 'techno', 'trance', 'dnb', 'dubstep'].forEach((t) =>
+      hints.add(t),
+    );
+  } else if (clean === 'rusrock') {
+    ['rusrock', 'rock', 'punk', 'postpunk', 'alternative', 'hardrock', 'folkrock', 'indie'].forEach((t) =>
+      hints.add(t),
+    );
+  } else if (clean === 'rusestrada') {
+    ['rusestrada', 'estrada', 'pop', 'ruspop'].forEach((t) => hints.add(t));
+  }
   for (const [alias, tags] of Object.entries(genreTags)) {
     if (alias === clean || tags.includes(clean)) {
       tags.forEach((t) => hints.add(t));
     }
   }
-  const matched = library.filter((t) =>
-    Array.from(hints).some((h) => t.genre.toLowerCase().includes(h)),
-  );
+
+  const matched = langPool.filter((t) => {
+    const hay = `${t.genre} ${t.album}`.toLowerCase();
+    return Array.from(hints).some((h) => hay.includes(h));
+  });
   if (matched.length > 0) return matched;
-  if (clean.startsWith('rus') || clean === 'shanson') {
-    return library.filter((t) => t.isRussian);
+  if (effectiveLang === 'russian' && (clean.startsWith('rus') || clean === 'shanson')) {
+    return langPool;
   }
   return [];
 }
 
-export function matchMoodTracks(moodName: string, library: LocalTrackItem[]): LocalTrackItem[] {
+export function matchMoodTracks(
+  moodName: string,
+  library: LocalTrackItem[],
+  language?: 'russian' | 'not-russian',
+): LocalTrackItem[] {
+  const langPool = library.filter((t) => {
+    if (language === 'russian') return t.isRussian;
+    if (language === 'not-russian') return !t.isRussian;
+    return true;
+  });
+  if (langPool.length === 0) return [];
+
   const m = moodName.toLowerCase();
   const hints =
     m.includes('энерг') || m.includes('бодр') || m.includes('агресс')
-      ? ['rock', 'metal', 'punk', 'dnb', 'dance']
+      ? ['rock', 'metal', 'punk', 'dnb', 'dance', 'electro']
       : m.includes('спокой') || m.includes('расслаб') || m.includes('мечтат')
-        ? ['classical', 'jazz', 'ambient', 'indie']
+        ? ['classical', 'jazz', 'ambient', 'indie', 'acoustic']
         : m.includes('груст') || m.includes('мрач')
-          ? ['blues', 'post', 'indie', 'rock']
+          ? ['blues', 'post', 'indie', 'rock', 'dark']
           : ['pop', 'dance', 'funk'];
 
-  const matched = library.filter((t) => hints.some((h) => t.genre.toLowerCase().includes(h)));
-  return matched.length > 0 ? matched : library;
+  const matched = langPool.filter((t) => {
+    const hay = `${t.genre} ${t.album} ${t.title}`.toLowerCase();
+    return hints.some((h) => hay.includes(h));
+  });
+  return matched.length > 0 ? matched : langPool;
+}
+
+export function searchLibraryTracks(
+  query: string,
+  library: LocalTrackItem[],
+  language?: 'russian' | 'not-russian',
+): LocalTrackItem[] {
+  const q = query.toLowerCase().replace(/ё/g, 'е').trim();
+  if (!q) return [];
+  const qPhon = phon(q);
+  const pool = library.filter((t) => {
+    if (language === 'russian') return t.isRussian;
+    if (language === 'not-russian') return !t.isRussian;
+    return true;
+  });
+
+  const scored: Array<{ track: LocalTrackItem; score: number }> = [];
+  for (const t of pool) {
+    const titleLow = t.title.toLowerCase().replace(/ё/g, 'е');
+    const artistLow = t.artist.toLowerCase().replace(/ё/g, 'е');
+    const combined = `${artistLow} ${titleLow}`.trim();
+    let score = 0;
+    if (titleLow === q || artistLow === q || combined === q) {
+      score = 1.0;
+    } else if (combined.includes(q) || phon(titleLow) === qPhon || phon(artistLow) === qPhon) {
+      score = 0.94;
+    } else {
+      score = Math.max(ratio(q, titleLow), ratio(q, artistLow), ratio(qPhon, phon(titleLow)), ratio(qPhon, phon(artistLow)));
+    }
+    if (score >= 0.72) scored.push({ track: t, score });
+  }
+  return scored.sort((a, b) => b.score - a.score).map((x) => x.track);
 }
 
 const DEFAULT_FALLBACKS: Record<string, string> = {
+  WAKE: 'Слушаю',
+  WAKE_SHORT: 'Да?',
+  WAKE_REPEAT: 'Я здесь, слушаю',
+  MORNING_GREETING: 'Доброе утро, слушаю',
+  EVENING_GREETING: 'Добрый вечер, слушаю',
+  NIGHT_GREETING: 'Доброй ночи, слушаю',
+  LONG_SILENCE_RETURN: 'С возвращением, слушаю',
   PLAY_WAVE: 'Включаю вашу локальную волну',
+  PLAY_WAVE_RUSSIAN: 'Включаю русскую волну',
+  PLAY_WAVE_FOREIGN: 'Включаю зарубежную волну',
   PLAY_ARTIST: 'Включаю {artist}',
   PLAY_GENRE: 'Включаю {genre}',
   PLAY_MOOD: 'Включаю {mood}',
+  PLAY_TRACK: 'Включаю {title}',
   PLAY_LOCAL_LIKED: 'Включаю ваши любимые треки',
-  PLAY_SEARCH_FOUND: 'Нашёл: {artist} — {title}',
+  PLAY_LOCAL_LIKED_EMPTY: 'В локальном плейлисте пока пусто',
+  PLAY_SEARCH_FOUND: 'Включаю {artist} — {title}',
   PLAY_SEARCH_NOT_FOUND: 'В локальной медиатеке не нашёл: {query}',
-  LIKE_ADDED: 'Сохранил в любимые треки',
-  DISLIKE_ADDED: 'Убрал, больше не буду предлагать',
+  LIKE_ADDED: 'Сохранил в любимые: {artist} — {title}',
+  LIKE_ALREADY: 'Уже в любимых: {artist} — {title}',
+  DISLIKE_ADDED: 'Убрал: {artist} — {title}',
+  DISLIKE_ALREADY: 'Этот трек уже убран',
   NEXT_TRACK: 'Дальше',
   PREV_TRACK: 'Предыдущий трек',
   PAUSE: 'Пауза',
@@ -555,29 +766,85 @@ const DEFAULT_FALLBACKS: Record<string, string> = {
   STOP: 'Остановил воспроизведение',
   VOLUME_UP: 'Сделал громче',
   VOLUME_DOWN: 'Сделал тише',
-  VOLUME_SET: 'Громкость {level} процентов',
+  VOLUME_SET: 'Громкость {value}',
+  VOLUME_MAX: 'Громкость на максимум',
   NOW_PLAYING: 'Сейчас играет {artist} — {title}',
   NO_TRACK_PLAYING: 'Сейчас ничего не играет',
+  HELLO: '{greeting}, слушаю',
+  THANKS: 'Всегда к вашим услугам',
+  WHO_ARE_YOU: '{identity_about}',
+  WHAT_CAN_YOU_DO: '{identity_can}',
+  HOW_ARE_YOU: 'Работаю стабильно, готов к музыке',
   CANCELLED: 'Хорошо, оставляю в волне',
   NOT_UNDERSTOOD: 'Не распознал музыкальную команду, попробуйте «включи рок» или «моя волна»',
 };
 
 const recentPhrases: string[] = [];
+let lastWakeAtMs = 0;
+let lastWakeBucket: string | null = null;
+
+function bucketForHour(hour: number): 'morning' | 'day' | 'evening' | 'night' {
+  if (hour >= 6 && hour <= 11) return 'morning';
+  if (hour >= 12 && hour <= 17) return 'day';
+  if (hour >= 18 && hour <= 22) return 'evening';
+  return 'night';
+}
+
+function greetingForHour(hour: number): string {
+  const b = bucketForHour(hour);
+  if (b === 'morning') return 'Доброе утро';
+  if (b === 'day') return 'Добрый день';
+  if (b === 'evening') return 'Добрый вечер';
+  return 'Доброй ночи';
+}
+
+export function pickWakeReply(hour = new Date().getHours(), nowMs = Date.now()): MaksVoiceReply {
+  const bucket = bucketForHour(hour);
+  const elapsedMs = lastWakeAtMs > 0 ? Math.max(0, nowMs - lastWakeAtMs) : Number.MAX_SAFE_INTEGER;
+  const isRepeat = lastWakeAtMs > 0 && elapsedMs <= 18_000;
+  const isFirstInBucket = lastWakeBucket !== bucket;
+  const isLongSilence = lastWakeAtMs > 0 && elapsedMs >= 45 * 60 * 1000;
+
+  lastWakeAtMs = nowMs;
+  lastWakeBucket = bucket;
+
+  let phraseSet = 'WAKE';
+  if (isRepeat) {
+    phraseSet = 'WAKE_REPEAT';
+  } else if (isFirstInBucket || isLongSilence) {
+    if (bucket === 'morning') phraseSet = 'MORNING_GREETING';
+    else if (bucket === 'evening') phraseSet = 'EVENING_GREETING';
+    else if (bucket === 'night') phraseSet = 'NIGHT_GREETING';
+    else phraseSet = isLongSilence ? 'LONG_SILENCE_RETURN' : 'WAKE';
+  } else if (Math.random() < 0.35) {
+    phraseSet = 'WAKE_SHORT';
+  }
+
+  return pickPersonalityReply(phraseSet, {}, undefined, hour);
+}
 
 export function pickPersonalityReply(
   phraseSet: string,
   params: Record<string, string> = {},
   fallback?: string,
+  hour = new Date().getHours(),
 ): MaksVoiceReply {
-  const hour = new Date().getHours();
-  const isNight = hour >= 23 || hour < 8;
+  const isNight = hour >= 23 || hour < 6;
   const key = isNight && allResponses[`${phraseSet}_NIGHT`] ? `${phraseSet}_NIGHT` : phraseSet;
-  const entries = allResponses[key] ?? [];
+  const rawEntries = allResponses[key] ?? [];
+  const entries = rawEntries.filter((e) => {
+    const clean = cleanSpeechText(e.text);
+    if (!clean) return false;
+    if (key.startsWith('WAKE') && clean.toLowerCase().includes('макс')) return false;
+    return true;
+  });
 
   let chosen: PhraseOption | undefined;
   if (entries.length > 0) {
-    const byNight = entries.filter((e) => Boolean(e.night) === isNight);
-    const pool = byNight.length > 0 ? byNight : entries;
+    const byTime = isNight
+      ? entries.filter((e) => Boolean(e.night) || e.style === 'night' || Boolean(e.drowsy))
+      : entries.filter((e) => !e.night && !e.drowsy && e.style !== 'night');
+    const pool = byTime.length > 0 ? byTime : entries;
     const fresh = pool.filter((e) => !recentPhrases.includes(e.text));
     const list = fresh.length > 0 ? fresh : pool;
     const total = list.reduce((acc, e) => acc + Math.max(0.1, e.weight ?? 1), 0);
@@ -594,8 +861,17 @@ export function pickPersonalityReply(
     if (recentPhrases.length > 5) recentPhrases.shift();
   }
 
+  const enriched: Record<string, string> = {
+    greeting: greetingForHour(hour),
+    identity_about: IDENTITY_ABOUT,
+    identity_can: IDENTITY_CAN,
+    ...params,
+  };
+  if (enriched.level && !enriched.value) enriched.value = enriched.level;
+  if (enriched.value && !enriched.level) enriched.level = enriched.value;
+
   let template = chosen?.text ?? fallback ?? DEFAULT_FALLBACKS[phraseSet] ?? '';
-  for (const [k, v] of Object.entries(params)) {
+  for (const [k, v] of Object.entries(enriched)) {
     template = template.replaceAll(`{${k}}`, v);
   }
   template = template.replace(/\{[a-zA-Z0-9_]+\}/g, '').trim();

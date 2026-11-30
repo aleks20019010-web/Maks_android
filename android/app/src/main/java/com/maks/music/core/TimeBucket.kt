@@ -17,5 +17,5 @@ object TimeBucket {
 
     fun current(): String = bucketForHour(currentHour())
 
-    fun isNight(hour: Int = currentHour()): Boolean = hour >= 23 || hour < 8
+    fun isNight(hour: Int = currentHour()): Boolean = hour >= 23 || hour < 6
 }

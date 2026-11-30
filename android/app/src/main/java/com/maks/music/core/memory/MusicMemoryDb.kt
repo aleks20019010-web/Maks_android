@@ -144,6 +144,7 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
 
     fun seedInitialLikesIfNeeded() {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_INITIAL_LIKES_SEEDED_V2, false)) return
         val bundled = loadBundledLikedEntries()
         val now = System.currentTimeMillis()
 

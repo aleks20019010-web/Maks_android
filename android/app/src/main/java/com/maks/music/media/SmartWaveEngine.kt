@@ -123,9 +123,17 @@ class SmartWaveEngine(
         allTracks: List<LocalTrack>,
         settings: WaveSettings,
         initialCount: Int = 3,
+        cachedBlacklistedTracks: Set<String>? = null,
+        cachedBlacklistedArtists: Set<String>? = null,
     ): List<LocalTrack> {
         if (allTracks.isEmpty()) return emptyList()
-        val filtered = filterCandidatePool(allTracks, settings, includeTasteMap = false)
+        val filtered = filterCandidatePool(
+            allTracks = allTracks,
+            settings = settings,
+            includeTasteMap = false,
+            cachedBlacklistedTracks = cachedBlacklistedTracks,
+            cachedBlacklistedArtists = cachedBlacklistedArtists,
+        )
         if (filtered.pool.isEmpty()) return emptyList()
 
         val candidates = filtered.pool.shuffled(random)
@@ -394,14 +402,40 @@ class SmartWaveEngine(
         allTracks: List<LocalTrack>,
         settings: WaveSettings,
         includeTasteMap: Boolean,
+        cachedBlacklistedTracks: Set<String>? = null,
+        cachedBlacklistedArtists: Set<String>? = null,
     ): FilteredPool {
-        val blacklistedTracks = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
-        val blacklistedArtists = runCatching { memoryDb.getBlacklistedArtists() }.getOrDefault(emptySet())
-        val artistWeights = runCatching { memoryDb.getArtistWeights() }.getOrDefault(emptyMap())
-        val habitScores = runCatching { memoryDb.getHabitScores(TimeBucket.current()) }.getOrDefault(emptyMap())
-        val trackStats = runCatching { memoryDb.getTrackPlayStats() }.getOrDefault(emptyMap())
-        val likedIds = runCatching { memoryDb.getLikedTrackIds() }.getOrDefault(emptySet())
-        val likedKeys = runCatching { memoryDb.getLikedTrackKeys() }.getOrDefault(emptySet())
+        val blacklistedTracks = cachedBlacklistedTracks
+            ?: runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
+        val blacklistedArtists = cachedBlacklistedArtists
+            ?: runCatching { memoryDb.getBlacklistedArtists() }.getOrDefault(emptySet())
+        val artistWeights = if (includeTasteMap) {
+            runCatching { memoryDb.getArtistWeights() }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
+        val habitScores = if (includeTasteMap) {
+            runCatching { memoryDb.getHabitScores(TimeBucket.current()) }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
+        val needStats = includeTasteMap || settings.character == WaveCharacter.FORGOTTEN || settings.character == WaveCharacter.NEW
+        val trackStats = if (needStats) {
+            runCatching { memoryDb.getTrackPlayStats() }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
+        val needLikes = includeTasteMap || settings.character == WaveCharacter.FAVORITES
+        val likedIds = if (needLikes) {
+            runCatching { memoryDb.getLikedTrackIds() }.getOrDefault(emptySet())
+        } else {
+            emptySet()
+        }
+        val likedKeys = if (needLikes) {
+            runCatching { memoryDb.getLikedTrackKeys() }.getOrDefault(emptySet())
+        } else {
+            emptySet()
+        }
         val tasteMap = if (includeTasteMap) {
             runCatching { tasteMapEngine.getOrBuild(allTracks) }.getOrNull()
         } else {

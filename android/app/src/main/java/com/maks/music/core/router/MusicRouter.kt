@@ -19,6 +19,10 @@ class MusicRouter(
     private val onReply: (userText: String?, reply: MaksReply) -> Unit,
 ) {
     private var nextCommandsUntilRemark: Int = Random.nextInt(5, 11)
+    private val recentArtistsToday = HashSet<String>()
+    private val recentTracksToday = HashSet<String>()
+    private var recentDayOfYear: Int = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_YEAR)
+    private val recentStopTimestamps = ArrayDeque<Long>()
 
     init {
         music.onAppraisalTriggered = { decision ->
@@ -39,10 +43,20 @@ class MusicRouter(
         }
     }
 
+    private fun resetDailyTrackingIfNeeded() {
+        val today = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_YEAR)
+        if (today != recentDayOfYear) {
+            recentDayOfYear = today
+            recentArtistsToday.clear()
+            recentTracksToday.clear()
+        }
+    }
+
     fun handleCommand(rawText: String, silentControls: Boolean = false) {
         val text = rawText.trim()
         if (text.isEmpty()) return
         val lower = text.lowercase()
+        resetDailyTrackingIfNeeded()
 
         // 1. Обработка YES / NO для pending-предложений Макса
         if (lower in YES_WORDS || lower in NO_WORDS) {
@@ -53,6 +67,7 @@ class MusicRouter(
                     music.blacklistArtist(artist)
                     val reply = personality.respond(
                         "DISLIKE_ADDED",
+                        params = mapOf("artist" to artist, "title" to ""),
                         fallbackText = "Хорошо, убрал $artist из волны",
                     )
                     onReply(text, reply)
@@ -105,7 +120,10 @@ class MusicRouter(
             "play_artist" -> {
                 val artist = entity?.value.orEmpty()
                 if (music.playArtist(artist)) {
-                    personality.respond("PLAY_ARTIST", mapOf("artist" to artist))
+                    val artistKey = artist.lowercase().trim()
+                    val isRepeat = artistKey.isNotEmpty() && !recentArtistsToday.add(artistKey)
+                    val phraseSet = if (isRepeat) "REPEAT_ARTIST" else "PLAY_ARTIST"
+                    personality.respond(phraseSet, mapOf("artist" to artist))
                 } else {
                     personality.respond("PLAY_SEARCH_NOT_FOUND", mapOf("query" to artist))
                 }
@@ -113,8 +131,9 @@ class MusicRouter(
 
             "play_genre" -> {
                 val genre = entity?.value.orEmpty()
-                val label = genre.removePrefix("genre:")
-                if (music.playGenre(genre)) {
+                val lang = entity?.language
+                val label = genreDisplayLabel(genre, lang)
+                if (music.playGenre(genre, lang)) {
                     personality.respond("PLAY_GENRE", mapOf("genre" to label), fallbackText = "Включаю $label")
                 } else {
                     personality.respond("PLAY_SEARCH_NOT_FOUND", mapOf("query" to label))
@@ -123,19 +142,28 @@ class MusicRouter(
 
             "play_mood" -> {
                 val mood = entity?.value.orEmpty()
-                if (music.playMood(mood)) {
+                val lang = entity?.language
+                if (music.playMood(mood, lang)) {
                     personality.respond("PLAY_MOOD", mapOf("mood" to mood))
                 } else {
-                    personality.respond("MUSIC_EMPTY_LIBRARY")
+                    personality.respond("PLAY_SEARCH_NOT_FOUND", mapOf("query" to mood))
                 }
             }
 
             "play_track", "play_search" -> {
                 val query = entity?.value.orEmpty()
-                val found = music.playSearch(query)
+                val lang = entity?.language
+                val found = music.playSearch(query, lang)
                 if (found != null) {
+                    val trackKey = "${found.artist.lowercase()}::${found.title.lowercase()}"
+                    val isRepeat = !recentTracksToday.add(trackKey)
+                    val phraseSet = when {
+                        isRepeat -> "REPEAT_TRACK"
+                        cmd.action == "play_track" -> "PLAY_TRACK"
+                        else -> "PLAY_SEARCH_FOUND"
+                    }
                     personality.respond(
-                        "PLAY_SEARCH_FOUND",
+                        phraseSet,
                         mapOf("artist" to found.artist, "title" to found.title),
                         fallbackText = "Включаю ${found.label}",
                     )
@@ -146,31 +174,33 @@ class MusicRouter(
 
             "play_local_liked" -> {
                 if (music.playLocalLiked()) {
-                    personality.respond("PLAY_PLAYLIST", mapOf("name" to "ваши любимые треки"))
+                    personality.respond("PLAY_LOCAL_LIKED")
                 } else {
-                    personality.respond(
-                        "PLAY_SEARCH_NOT_FOUND",
-                        mapOf("query" to "любимые треки"),
-                        fallbackText = "Список любимых треков пока пуст",
-                    )
+                    personality.respond("PLAY_LOCAL_LIKED_EMPTY")
                 }
             }
 
             "like_current" -> {
-                val t = music.likeCurrent()
-                if (t != null) {
-                    personality.respond("LIKE_ADDED", mapOf("title" to t.title, "artist" to t.artist))
-                } else {
+                val cur = music.currentTrack()
+                if (cur == null) {
                     personality.respond("NO_TRACK_PLAYING")
+                } else if (music.isCurrentTrackLiked()) {
+                    personality.respond("LIKE_ALREADY", mapOf("title" to cur.title, "artist" to cur.artist))
+                } else {
+                    val t = music.likeCurrent() ?: cur
+                    personality.respond("LIKE_ADDED", mapOf("title" to t.title, "artist" to t.artist))
                 }
             }
 
             "dislike_current" -> {
-                val t = music.dislikeCurrent()
-                if (t != null) {
-                    personality.respond("DISLIKE_ADDED", mapOf("title" to t.title, "artist" to t.artist))
-                } else {
+                val cur = music.currentTrack()
+                if (cur == null) {
                     personality.respond("NO_TRACK_PLAYING")
+                } else if (music.isTrackBlacklisted(cur.id)) {
+                    personality.respond("DISLIKE_ALREADY", mapOf("title" to cur.title, "artist" to cur.artist))
+                } else {
+                    val t = music.dislikeCurrent() ?: cur
+                    personality.respond("DISLIKE_ADDED", mapOf("title" to t.title, "artist" to t.artist))
                 }
             }
 
@@ -202,24 +232,41 @@ class MusicRouter(
 
             "stop" -> {
                 music.stop()
-                if (silentControls) null else personality.respond("STOP")
+                val now = System.currentTimeMillis()
+                recentStopTimestamps.addLast(now)
+                while (recentStopTimestamps.isNotEmpty() && now - recentStopTimestamps.first() > 120_000L) {
+                    recentStopTimestamps.removeFirst()
+                }
+                if (silentControls) {
+                    null
+                } else if (recentStopTimestamps.size >= 3) {
+                    recentStopTimestamps.clear()
+                    personality.respond("MANY_STOP")
+                } else {
+                    personality.respond("STOP")
+                }
             }
 
             "volume_up" -> {
                 val lvl = music.volumeUp()
-                if (silentControls) null else personality.respond("VOLUME_UP", mapOf("level" to "$lvl"))
+                if (silentControls) null else personality.respond("VOLUME_UP", mapOf("value" to "$lvl", "level" to "$lvl"))
             }
 
             "volume_down" -> {
                 val lvl = music.volumeDown()
-                if (silentControls) null else personality.respond("VOLUME_DOWN", mapOf("level" to "$lvl"))
+                if (silentControls) null else personality.respond("VOLUME_DOWN", mapOf("value" to "$lvl", "level" to "$lvl"))
             }
 
             "volume_set" -> {
                 val parsed = volumeParser.parseVolume(cmd.originalText)
                 if (parsed != null) {
                     val lvl = music.setSystemVolumePercent(parsed)
-                    personality.respond("VOLUME_SET", mapOf("level" to "$lvl"), fallbackText = "Громкость $lvl")
+                    val phraseSet = if (lvl >= 100) "VOLUME_MAX" else "VOLUME_SET"
+                    personality.respond(
+                        phraseSet,
+                        mapOf("value" to "$lvl", "level" to "$lvl"),
+                        fallbackText = if (lvl >= 100) "Громкость на максимум" else "Громкость $lvl",
+                    )
                 } else {
                     personality.respond("NOT_UNDERSTOOD")
                 }
@@ -241,8 +288,11 @@ class MusicRouter(
             "smalltalk" -> {
                 val phraseKey = when {
                     lower.contains("спасибо") || lower.contains("благодар") -> "THANKS"
+                    lower.contains("кто ты") || lower.contains("как тебя зовут") || lower.contains("ты кто") -> "WHO_ARE_YOU"
+                    lower.contains("что ты умеешь") || lower.contains("что умеешь") || lower.contains("помощь") -> "WHAT_CAN_YOU_DO"
+                    lower.contains("как дела") || lower.contains("как ты") || lower.contains("как настроение") -> "HOW_ARE_YOU"
                     lower.contains("привет") || lower.contains("здравств") || lower.contains("добр") -> "HELLO"
-                    else -> "SMALLTALK"
+                    else -> "HELLO"
                 }
                 personality.respond(phraseKey, fallbackText = "Я здесь, готов к музыке")
             }
@@ -259,5 +309,41 @@ class MusicRouter(
         private const val PENDING_BLACKLIST_ARTIST = "blacklist_artist"
         private val YES_WORDS = setOf("да", "давай", "конечно", "ага", "угу", "хорошо", "ок", "окей")
         private val NO_WORDS = setOf("нет", "не", "не надо", "неважно", "не важно", "не хочу", "отмена")
+
+        fun genreDisplayLabel(genreId: String, language: String?): String {
+            val clean = genreId.lowercase().removePrefix("genre:").trim()
+            val base = when (clean) {
+                "rusrock" -> "русский рок"
+                "rock" -> "рок"
+                "metal" -> "метал"
+                "pop", "ruspop" -> "поп"
+                "rusestrada" -> "русскую эстраду"
+                "alternative" -> "альтернативу"
+                "rap", "rusrap" -> "рэп"
+                "indie" -> "инди"
+                "jazz" -> "джаз"
+                "classical" -> "классику"
+                "blues" -> "блюз"
+                "folk" -> "фолк"
+                "hardcore" -> "хардкор"
+                "dnb" -> "драм-н-бейс"
+                "trance" -> "транс"
+                "house" -> "хаус"
+                "postrock" -> "пост-рок"
+                "shanson" -> "шансон"
+                "rnb" -> "ар-н-би"
+                "reggae" -> "регги"
+                "ska" -> "ска"
+                "industrial" -> "индастриал"
+                "electro", "electronic", "electronics" -> "электронику"
+                else -> clean.ifBlank { "музыку" }
+            }
+            if (base.startsWith("русск") || base.startsWith("зарубеж")) return base
+            return when (language) {
+                "russian" -> if (clean == "shanson") "русский шансон" else "русский $base"
+                "not-russian" -> "зарубежный $base"
+                else -> base
+            }
+        }
     }
 }

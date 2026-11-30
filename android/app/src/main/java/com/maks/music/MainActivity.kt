@@ -41,8 +41,8 @@ class MainActivity : ComponentActivity() {
         val audioPerm = audioPermissionName()
         val grantedNow = hasPermission(audioPerm) || results[audioPerm] == true
         hasAudioPermission = grantedNow
-        if (grantedNow && viewModel.playerState.value.libraryCount == 0) {
-            viewModel.refreshLibrary()
+        if (grantedNow) {
+            viewModel.refreshLibrary(forceRescan = true)
         }
         consumePendingVoiceActions()
     }
@@ -52,7 +52,7 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         hasAudioPermission = granted || hasPermission(audioPermissionName())
         if (hasAudioPermission) {
-            viewModel.refreshLibrary()
+            viewModel.refreshLibrary(forceRescan = true)
         }
     }
 

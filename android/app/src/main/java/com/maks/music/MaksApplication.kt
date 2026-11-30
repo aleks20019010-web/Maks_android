@@ -136,10 +136,12 @@ class MaksApplication : Application() {
             isTtsSpeaking = { ttsManager.isSpeaking.value },
             onWakeDetected = {
                 mainScope.launch {
-                    val wakeReply = personalityEngine.respond("WAKE", fallbackText = "Слушаю")
-                    _lastEmotion.value = "curious"
-                    showBanner(wakeReply.displayText, "curious", isPendingConfirmation = false)
-                    ttsManager.speak(wakeReply)
+                    val wakeReply = personalityEngine.respondWake()
+                    if (wakeReply.displayText.isNotBlank()) {
+                        _lastEmotion.value = "curious"
+                        showBanner(wakeReply.displayText, "curious", isPendingConfirmation = false)
+                        ttsManager.speak(wakeReply)
+                    }
                 }
             },
             onCommandRecognized = { recognizedText, isHotWord ->
@@ -161,6 +163,7 @@ class MaksApplication : Application() {
             settingsStore.state.collect { cfg ->
                 musicController.ducking.defaultDuckLevel = cfg.duckLevelPercent / 100f
                 ttsManager.userSpeechRateMultiplier = cfg.ttsSpeechRate
+                voiceEngine.applyMicGainSettings(cfg.agcEnabled, cfg.micGainMultiplier)
             }
         }
         mainScope.launch {

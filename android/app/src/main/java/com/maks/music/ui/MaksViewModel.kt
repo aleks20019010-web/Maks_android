@@ -34,15 +34,23 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
     // UI читает и пульсирует аватаром/спектром под бит.
     val musicEnergy: StateFlow<Float> = app.musicController.musicEnergy
 
-    fun refreshLibrary() {
+    fun refreshLibrary(forceRescan: Boolean = true) {
         viewModelScope.launch {
-            app.musicController.refreshLibrary()
+            runCatching { app.musicController.refreshLibrary(forceRescan = forceRescan) }
         }
     }
 
     fun addMusicFolder(treeUri: Uri) {
-        app.libraryScanner.addMusicFolder(treeUri)
-        refreshLibrary()
+        viewModelScope.launch {
+            val added = withContext(Dispatchers.IO) {
+                runCatching { app.libraryScanner.addMusicFolder(treeUri) }.getOrDefault(false)
+            }
+            if (added) {
+                runCatching { app.musicController.refreshLibrary(forceRescan = true) }
+            } else {
+                Toast.makeText(app, "Не удалось открыть выбранную папку", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     suspend fun loadTrackThumbnail(track: LocalTrack): Bitmap? = withContext(Dispatchers.IO) {
@@ -152,32 +160,26 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
     fun unblacklistEntry(entry: MusicMemoryDb.BlacklistedEntry) {
         if (entry.isArtist) app.memoryDb.unblacklistArtist(entry.id)
         else app.memoryDb.unblacklistTrack(entry.id)
+        app.musicController.refreshBlacklistCache()
     }
 
     fun triggerPushToTalk() = app.voiceEngine.triggerPushToTalk()
 
     fun setAgcEnabled(enabled: Boolean) {
         app.settingsStore.setAgcEnabled(enabled)
-        val gain = app.settingsStore.state.value.micGainMultiplier
-        runCatching {
-            val eng = app.voiceEngine
-            val m = eng.javaClass.methods.firstOrNull { it.name == "applyMicGainSettings" }
-            m?.invoke(eng, enabled, gain)
-        }
+        app.voiceEngine.applyMicGainSettings(enabled, app.settingsStore.state.value.micGainMultiplier)
     }
 
     fun setMicGainMultiplier(multiplier: Float) {
         val clamped = multiplier.coerceIn(0.5f, 3.0f)
         app.settingsStore.setMicGainMultiplier(clamped)
-        val agc = app.settingsStore.state.value.agcEnabled
-        runCatching {
-            val eng = app.voiceEngine
-            val m = eng.javaClass.methods.firstOrNull { it.name == "applyMicGainSettings" }
-            m?.invoke(eng, agc, clamped)
-        }
+        app.voiceEngine.applyMicGainSettings(app.settingsStore.state.value.agcEnabled, clamped)
     }
 
     fun setYandexDownloadDirUri(uri: String) {
         app.settingsStore.setYandexDownloadDirUri(uri)
+        if (uri.isNotBlank()) {
+            refreshLibrary(forceRescan = true)
+        }
     }
 }

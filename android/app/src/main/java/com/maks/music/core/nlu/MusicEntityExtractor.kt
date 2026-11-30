@@ -30,6 +30,12 @@ class MusicEntityExtractor(
     assets: AssetProvider,
     private val catalogProvider: () -> LocalCatalogLookup,
 ) {
+    private data class FuzzyEntry(
+        val key: String,
+        val phonKey: String,
+        val value: String,
+    )
+
     private val playTriggers: Set<String>
     private val noiseWords: Set<String>
     private val artistHints: Set<String>
@@ -38,6 +44,9 @@ class MusicEntityExtractor(
     private val genreAliases: Map<String, String>
     private val artistAliases: Map<String, String>
     private val artistAliasesPhon: Map<String, String>
+    private val moodFuzzyEntries: List<FuzzyEntry>
+    private val genreFuzzyEntries: List<FuzzyEntry>
+    private val artistAliasFuzzyEntries: List<FuzzyEntry>
 
     init {
         val wordsObj = runCatching {
@@ -68,6 +77,9 @@ class MusicEntityExtractor(
                 if (p.length >= 2) putIfAbsent(p, v)
             }
         }
+        moodFuzzyEntries = moodAliases.map { (k, v) -> FuzzyEntry(k, Phonetic.phon(k), v) }
+        genreFuzzyEntries = genreAliases.map { (k, v) -> FuzzyEntry(k, Phonetic.phon(k), v) }
+        artistAliasFuzzyEntries = artistAliases.map { (k, v) -> FuzzyEntry(k, Phonetic.phon(k), v) }
     }
 
     fun extract(normalizedText: String, intent: MusicIntent): Entity {
@@ -85,7 +97,7 @@ class MusicEntityExtractor(
             )
         }
 
-        // Извлекаем языковой модификатор (русская / зарубежная)
+        // Извлекаем языковой модификатор (русская / зарубежная / западная)
         val tokens = text.split(Regex("""\s+""")).filter { it.isNotEmpty() }
         var detectedLang: String? = null
         for (tok in tokens) {
@@ -158,11 +170,24 @@ class MusicEntityExtractor(
         return cleaned.ifEmpty { null }
     }
 
+    private fun effectiveGenreLanguage(genreId: String, explicitLang: String?): String? {
+        if (explicitLang != null) return explicitLang
+        val clean = genreId.lowercase().removePrefix("genre:")
+        return if (clean.startsWith("rus") || clean == "shanson") "russian" else null
+    }
+
+    private fun stripLangTokens(candidate: String): String =
+        candidate.split(Regex("""\s+"""))
+            .filter { it.isNotEmpty() && it !in LANG_MODIFIERS }
+            .joinToString(" ")
+            .trim()
+
     private fun matchCandidate(candidate: String, language: String?): Entity {
         val candLow = candidate.lowercase().trim()
         val candPhon = Phonetic.phon(candLow)
+        val candNoLang = if (language != null) stripLangTokens(candLow) else ""
 
-        // 1. Точное совпадение по настроению (mood_aliases.json)
+        // 1. Точное совпадение по настроению (сначала целиком, затем без языкового модификатора)
         moodAliases[candLow]?.let { moodName ->
             return Entity(
                 type = "mood",
@@ -173,8 +198,20 @@ class MusicEntityExtractor(
                 language = language,
             )
         }
+        if (candNoLang.isNotEmpty() && candNoLang != candLow) {
+            moodAliases[candNoLang]?.let { moodName ->
+                return Entity(
+                    type = "mood",
+                    value = moodName,
+                    state = EntityState.FOUND,
+                    matchConfidence = 1.0,
+                    source = "mood_lang_exact",
+                    language = language,
+                )
+            }
+        }
 
-        // 2. Точное совпадение по жанру (genre_aliases.json — выше локальных названий треков!)
+        // 2. Точное совпадение по жанру (сначала целиком для «русский рок»/«зарубежный рок», затем без языка для «русский метал»/«русская попса»)
         genreAliases[candLow]?.let { genreId ->
             return Entity(
                 type = "genre",
@@ -182,8 +219,20 @@ class MusicEntityExtractor(
                 state = EntityState.FOUND,
                 matchConfidence = 1.0,
                 source = "genre_exact",
-                language = language,
+                language = effectiveGenreLanguage(genreId, language),
             )
+        }
+        if (candNoLang.isNotEmpty() && candNoLang != candLow) {
+            genreAliases[candNoLang]?.let { genreId ->
+                return Entity(
+                    type = "genre",
+                    value = genreId,
+                    state = EntityState.FOUND,
+                    matchConfidence = 1.0,
+                    source = "genre_lang_exact",
+                    language = effectiveGenreLanguage(genreId, language),
+                )
+            }
         }
 
         val catalog = catalogProvider()
@@ -238,17 +287,18 @@ class MusicEntityExtractor(
 
         // 5. Fuzzy-поиск среди настроений, жанров, локальных артистов и словаря алиасов
         val candidates = mutableListOf<EntityCandidate>()
+        val genreMoodQuery = if (candNoLang.isNotEmpty()) candNoLang else candLow
 
-        bestFuzzy(candLow, moodAliases, MIN_MATCH_CONFIDENCE)?.let { (v, s) ->
+        bestFuzzyPrecomputed(genreMoodQuery, moodFuzzyEntries, MIN_MATCH_CONFIDENCE)?.let { (v, s) ->
             candidates += EntityCandidate("mood", v, s, "mood_fuzzy")
         }
-        bestFuzzy(candLow, genreAliases, MIN_MATCH_CONFIDENCE)?.let { (v, s) ->
+        bestFuzzyPrecomputed(genreMoodQuery, genreFuzzyEntries, MIN_MATCH_CONFIDENCE)?.let { (v, s) ->
             candidates += EntityCandidate("genre", v, s, "genre_fuzzy")
         }
-        bestFuzzy(candLow, artists, ARTIST_FUZZY_THRESHOLD)?.let { (v, s) ->
+        bestFuzzyMap(candLow, artists, ARTIST_FUZZY_THRESHOLD)?.let { (v, s) ->
             candidates += EntityCandidate("artist", v, s, "artist_fuzzy")
         }
-        bestFuzzy(candLow, artistAliases, ARTIST_ALIAS_FUZZY_THRESHOLD)?.let { (v, s) ->
+        bestFuzzyPrecomputed(candLow, artistAliasFuzzyEntries, ARTIST_ALIAS_FUZZY_THRESHOLD)?.let { (v, s) ->
             val resolved = resolveAgainstLocalArtists(v, artists)
             candidates += EntityCandidate("artist", resolved, s, "artist_alias_fuzzy")
         }
@@ -256,6 +306,7 @@ class MusicEntityExtractor(
         if (candidates.isNotEmpty()) {
             val sorted = candidates.sortedByDescending { it.score }
             val top = sorted.first()
+            val outLang = if (top.type == "genre") effectiveGenreLanguage(top.value, language) else language
             if (sorted.size >= 2 && (top.score - sorted[1].score) < AMBIGUITY_GAP && top.value != sorted[1].value) {
                 return Entity(
                     type = top.type,
@@ -264,7 +315,7 @@ class MusicEntityExtractor(
                     matchConfidence = top.score,
                     candidates = sorted.take(3),
                     source = top.source,
-                    language = language,
+                    language = outLang,
                 )
             }
             return Entity(
@@ -274,7 +325,7 @@ class MusicEntityExtractor(
                 matchConfidence = top.score,
                 candidates = sorted.take(3),
                 source = top.source,
-                language = language,
+                language = outLang,
             )
         }
 
@@ -294,7 +345,23 @@ class MusicEntityExtractor(
         return localArtists[low] ?: localArtists[Phonetic.phon(low)] ?: canonical
     }
 
-    private fun bestFuzzy(query: String, map: Map<String, String>, threshold: Double): Pair<String, Double>? {
+    private fun bestFuzzyPrecomputed(query: String, entries: List<FuzzyEntry>, threshold: Double): Pair<String, Double>? {
+        var bestVal: String? = null
+        var bestScore = 0.0
+        val qPhon = Phonetic.phon(query)
+        for (entry in entries) {
+            val s1 = Phonetic.ratio(query, entry.key)
+            val s2 = Phonetic.ratio(qPhon, entry.phonKey)
+            val score = maxOf(s1, s2)
+            if (score > bestScore) {
+                bestScore = score
+                bestVal = entry.value
+            }
+        }
+        return if (bestVal != null && bestScore >= threshold) bestVal to bestScore else null
+    }
+
+    private fun bestFuzzyMap(query: String, map: Map<String, String>, threshold: Double): Pair<String, Double>? {
         var bestVal: String? = null
         var bestScore = 0.0
         val qPhon = Phonetic.phon(query)
@@ -389,6 +456,8 @@ class MusicEntityExtractor(
             "наша" to "russian", "нашу" to "russian", "наши" to "russian", "наше" to "russian",
             "зарубежная" to "not-russian", "зарубежную" to "not-russian", "зарубежный" to "not-russian",
             "зарубежные" to "not-russian", "зарубежного" to "not-russian", "зарубежное" to "not-russian",
+            "западная" to "not-russian", "западную" to "not-russian", "западный" to "not-russian",
+            "западные" to "not-russian", "западного" to "not-russian", "западное" to "not-russian",
             "иностранная" to "not-russian", "иностранную" to "not-russian", "иностранный" to "not-russian", "иностранное" to "not-russian",
             "английская" to "not-russian", "английскую" to "not-russian", "английский" to "not-russian", "английское" to "not-russian"
         )
