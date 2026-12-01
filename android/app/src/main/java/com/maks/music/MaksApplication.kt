@@ -164,6 +164,7 @@ class MaksApplication : Application() {
                 musicController.ducking.defaultDuckLevel = cfg.duckLevelPercent / 100f
                 ttsManager.userSpeechRateMultiplier = cfg.ttsSpeechRate
                 voiceEngine.applyMicGainSettings(cfg.agcEnabled, cfg.micGainMultiplier)
+                OfflineVoiceEngine.pauseListeningOnHeadset = cfg.pauseListeningOnHeadset
             }
         }
         mainScope.launch {

@@ -166,11 +166,10 @@ class OfflineVoiceEngine(
         }
     }
 
-    private fun isSpeakerOutputActive(): Boolean {
+    private fun isHeadsetConnected(): Boolean {
         val am = audioManager ?: return false
-        if (usingHeadsetMic) return false
         val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        val hasExternalOutput = outputs.any {
+        return outputs.any {
             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
                 it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                 it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
@@ -179,7 +178,13 @@ class OfflineVoiceEngine(
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                     (it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
         }
-        if (hasExternalOutput) return false
+    }
+
+    private fun isSpeakerOutputActive(): Boolean {
+        val am = audioManager ?: return false
+        if (usingHeadsetMic) return false
+        if (isHeadsetConnected()) return false
+        val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         return outputs.any { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
     }
 
@@ -187,19 +192,24 @@ class OfflineVoiceEngine(
         val am = audioManager ?: return
         val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
 
+        // Проводную/USB-гарнитуру можно использовать безопасно — она не ломает аудиопрофиль.
+        // Bluetooth-гарнитуру (SCO/HFP) НАМЕРЕННО НЕ выбираем как микрофон:
+        // переключение Bluetooth в SCO/HFP сбрасывает стерео A2DP, переводит звук в моно-звонок
+        // и заставляет системный вывод звука «прыгать» при паузе музыки.
         val wiredHeadset = inputs.firstOrNull {
             it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                 it.type == AudioDeviceInfo.TYPE_USB_HEADSET
         }
-        val btHeadset = inputs.firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+        val builtinMic = inputs.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC
         }
 
-        val targetMic = wiredHeadset ?: btHeadset
-        if (targetMic != null) {
-            recorder.setPreferredDevice(targetMic)
+        if (wiredHeadset != null) {
+            recorder.setPreferredDevice(wiredHeadset)
             usingHeadsetMic = true
+        } else if (builtinMic != null) {
+            recorder.setPreferredDevice(builtinMic)
+            usingHeadsetMic = false
         } else {
             recorder.setPreferredDevice(null)
             usingHeadsetMic = false
@@ -207,32 +217,18 @@ class OfflineVoiceEngine(
     }
 
     private fun setBluetoothMicActive(active: Boolean) {
+        // Не активируем Bluetooth SCO/HFP, чтобы Bluetooth всегда оставался в чистом A2DP-профиле.
+        // При сбросе (active == false) на всякий случай очищаем communication-маршрут, если система его удерживала.
+        if (active) return
         val am = audioManager ?: return
-        val hasBtSco = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
-            .any {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-            }
-        if (!hasBtSco) return
-
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (active) {
-                    val commDevice = am.availableCommunicationDevices
-                        .firstOrNull {
-                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                        }
-                    if (commDevice != null) am.setCommunicationDevice(commDevice)
-                } else {
+                if (am.communicationDevice != null) {
                     am.clearCommunicationDevice()
                 }
             } else {
                 @Suppress("DEPRECATION")
-                if (active) {
-                    am.startBluetoothSco()
-                    am.isBluetoothScoOn = true
-                } else {
+                if (am.isBluetoothScoOn) {
                     am.isBluetoothScoOn = false
                     am.stopBluetoothSco()
                 }
@@ -309,19 +305,13 @@ class OfflineVoiceEngine(
 
     @SuppressLint("MissingPermission")
     private fun createBestRecorder(minBuf: Int, speakerActive: Boolean): AudioRecord? {
-        val sources = if (speakerActive) {
-            listOf(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC,
-            )
-        } else {
-            listOf(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC,
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            )
-        }
+        // НИКОГДА не используем AudioSource.VOICE_COMMUNICATION для фоновой прослушки:
+        // VOICE_COMMUNICATION переводит AudioFlinger/Bluetooth в режим звонка (HFP/SCO),
+        // из-за чего при паузе музыки системный вывод звука скачет с Bluetooth на другой профиль.
+        val sources = listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+        )
         for (src in sources) {
             val rec = runCatching {
                 AudioRecord(
@@ -412,6 +402,10 @@ class OfflineVoiceEngine(
                 consecutiveReadErrors = 0
 
                 val now = System.currentTimeMillis()
+                if (!pushToTalkOnly && pauseListeningOnHeadset && isHeadsetConnected() && now >= commandWindowUntilMs) {
+                    _micLevel.value = 0f
+                    continue
+                }
                 if (isTtsSpeaking()) {
                     wasTtsSpeaking = true
                     _micLevel.value = 0f
@@ -593,6 +587,7 @@ class OfflineVoiceEngine(
         @Volatile var agcEnabled: Boolean = true
         @Volatile var micGainMultiplier: Float = 1.0f
         @Volatile var isMusicPlaying: Boolean = false
+        @Volatile var pauseListeningOnHeadset: Boolean = false
 
         private const val TABLE_MIC_GAIN = 2.8f
         private const val HEADSET_MIC_GAIN = 1.35f

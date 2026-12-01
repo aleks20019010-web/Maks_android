@@ -13,6 +13,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
@@ -76,6 +77,13 @@ class MaksPlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         val app = application as MaksApplication
+
+        // Явно подключаем Media3 MediaNotificationProvider, чтобы система (шторка, экран блокировки
+        // и капсула / бар у камеры в HyperOS/MIUI/OneUI) гарантированно получала MediaStyle-уведомление.
+        setMediaNotificationProvider(
+            DefaultMediaNotificationProvider.Builder(this).build()
+        )
+
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -151,19 +159,33 @@ class MaksPlaybackService : MediaSessionService() {
         stereoBalanceProcessor.onEnergySample = { energy ->
             app.musicController.onAudioEnergySample(energy)
         }
-        app.musicController.bindPlayer(exoPlayer)
+
+        // ВАЖНО: сначала создаём и регистрируем MediaSession через addSession(session),
+        // и только ПОСЛЕ этого привязываем ExoPlayer (который сразу может запустить play()).
+        // Иначе MediaSessionService не знает о сессии и не создаёт медиа-уведомление / бар у камеры!
+        val session = MediaSession.Builder(this, sessionPlayer)
+            .setCallback(sessionCallback)
+            .setSessionActivity(sessionActivityIntent)
+            .setCustomLayout(buildCustomButtons(isLiked = app.musicController.uiState.value.isCurrentLiked))
+            .build()
+        mediaSession = session
+        addSession(session)
+
+        exoPlayer.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) {
+                    runCatching { onUpdateNotification(session, /* startInForegroundRequired = */ true) }
+                }
+            }
+        })
+
         app.musicController.onLikeStateChanged = { isLiked ->
             updateCustomLayout(isLiked)
         }
         app.musicController.onStereoBalanceChanged = { balance ->
             stereoBalanceProcessor.setBalance(balance)
         }
-
-        mediaSession = MediaSession.Builder(this, sessionPlayer)
-            .setCallback(sessionCallback)
-            .setSessionActivity(sessionActivityIntent)
-            .setCustomLayout(buildCustomButtons(isLiked = app.musicController.uiState.value.isCurrentLiked))
-            .build()
+        app.musicController.bindPlayer(exoPlayer)
     }
 
     private fun updateCustomLayout(isLiked: Boolean) {
@@ -192,6 +214,13 @@ class MaksPlaybackService : MediaSessionService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val player = mediaSession?.player
+        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
+            stopSelf()
+        }
+    }
+
     fun setStereoBalance(balance: Float) {
         stereoBalanceProcessor.setBalance(balance)
     }
@@ -204,6 +233,7 @@ class MaksPlaybackService : MediaSessionService() {
         app.musicController.unbindPlayer()
         runCatching {
             mediaSession?.run {
+                removeSession(this)
                 player.release()
                 release()
             }
