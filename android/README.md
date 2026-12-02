@@ -1,48 +1,38 @@
-# Макс Музыка — автономный локальный порт для Android
+# Макс Музыка — Android-клиент (`android/`)
 
-100% оффлайн нативное Android-приложение (Kotlin + Jetpack Compose + Media3 ExoPlayer + Vosk + встроенный Android TTS), в которое перенесено **только музыкальное ядро Макса**: без Яндекс.Музыки, без токенов, без Yandex SpeechKit, без погоды и управления ПК.
+Нативное Android-приложение (**Kotlin + Jetpack Compose + Media3 ExoPlayer + Vosk ASR + Sherpa-ONNX Piper TTS**) с локальным музыкальным ядром Макса, рекомендательной системой «Моей волны» уровня стриминговых сервисов и опциональной поддержкой **Яндекс Музыки (Rotor)**.
 
-В `AndroidManifest.xml` даже **нет разрешения `INTERNET`** — приложение физически не ходит в сеть.
-
-## Что перенесено
+## Архитектура модулей
 
 * **Музыкальный NLU (`core/nlu/`):**
-  * `TextNormalizer`, `VolumeParser` (цифры и слова), `MusicIntentResolver` (по `config/intent_routes_music.json` + fuzzy), `MusicEntityExtractor` (локальная медиатека, `phon()`, падежи артистов, жанры важнее одноимённых треков, настроения, языковой фильтр «русская/зарубежная», «мои лайки»), `MusicDecisionEngine`, `NluContext`.
+  * `TextNormalizer`, `VolumeParser` (цифры и числительные словами), `MusicIntentResolver` (по `config/intent_routes_music.json` + нечёткий поиск), `MusicEntityExtractor` (локальная медиатека, фонетическое сопоставление `phon()`, падежи и алиасы артистов из `config/aliases.json`, приоритет жанров над одноимёнными треками, настроения, языковой фильтр «русская/зарубежная», «мои лайки»), `MusicDecisionEngine`, `NluContext`.
 * **Ядро личности (`core/personality/`):**
-  * Загружает оригинальные `responses/music_*.json`, `appraisal.json`, `wake.json`, `smalltalk.json`.
-  * `SpeechTextCleaner` вычищает ударения `+` и преобразует паузы `sil<[150]>` в паузы встроенного Android `TextToSpeech` (`playSilentUtterance`), сохраняя интонацию и ночной стиль Макса.
-* **Локальная память и оценка пропусков (`core/memory/`):**
-  * `MusicMemoryDb` (SQLite WAL): история прослушиваний, веса артистов, привычки по времени суток (`morning`/`day`/`evening`/`night`), локальные лайки и чёрный список.
-  * `AppraisalPolicy`: 3 скипа одного артиста подряд → Макс предлагает убрать артиста из волны (`Да` / `Нет`).
-* **Локальный плеер (`media/`):**
-  * `LocalLibraryScanner` на базе `MediaStore.Audio.Media` (поддержка MP3/FLAC/M4A/OGG + извлечение обложек).
-  * `SmartWaveEngine` — локальная «Моя Волна» с весами, привычками, фильтром языка и защитой от повторов.
-  * `MaksPlaybackService` (`Media3 / ExoPlayer` + `MediaSession` для кнопок наушников и Bluetooth), плавный `DuckingController` (100 мс вниз / 1000 мс вверх) и 7 пресетов `EqualizerController`.
-* **Оффлайн голос и UI (`voice/`, `ui/`):**
-  * Встроенный Android `TextToSpeech` (ru-RU).
-  * `OfflineVoiceEngine` + `VoiceForegroundService` на `vosk-android` с аппаратным `AcousticEchoCanceler`: wake-word «Макс», быстрые hot-words без wake-word («дальше», «назад», «пауза», «продолжи», «стоп», «тише», «громче», «лайк», «не нравится») и Push-to-Talk.
-  * Jetpack Compose UI с плазменным аватаром (`PlasmaAvatar`), зеркальным спектром, обложками, эквалайзером и чатом.
+  * Загружает `responses/music_*.json`, `appraisal.json`, `wake.json`, `smalltalk.json`.
+  * `SpeechTextCleaner` обрабатывает ударения `+` и паузы `sil<[ms]>`, обеспечивая естественную интонацию Макса.
+* **Долговременная память и профиль вкуса (`core/memory/`):**
+  * `MusicMemoryDb` (SQLite WAL во внутреннем хранилище приложения с автоматическим резервным снапшотом): история прослушиваний с индексацией по `track_id` и нормализованному ключу `artist::title`, градация скипов по доле прослушанного трека (`<10с / <12%`, `<30с / <35%`, `35..55%`, `55..72%`, `>=72%` как дослушивание), веса артистов, привычки по времени суток (`morning`/`day`/`evening`/`night`), лайки и чёрный список.
+  * `TasteMapEngine`: байесовская симпатия к артистам (`artistBayesianAffinity`), байесовский коэффициент дослушивания треков (`completionRate`), экспоненциальное затухание истории (период полураспада 16 дней), детектор «выгорания» часто повторяющихся треков (`isFatigued`), поиск «забытых фаворитов» (`forgottenFavoriteIds`, не звучавших > 5 дней) и «восходящих хитов» (`risingGemIds`), двунаправленный граф совместного прослушивания артистов в сессиях (`relatedArtists`) и матрица жанров по времени суток (`bucketGenreAffinity`).
+  * `AppraisalPolicy`: при 3 ранних/средних скипах одного артиста подряд Макс предлагает убрать артиста из волны (`Да` / `Нет`).
+* **Рекомендательная система и плеер (`media/`):**
+  * `SmartWaveEngine` + `WaveCoordinator`:
+    * Строгое соблюдение всех настроек «Моей волны» (**Характер**: *Всё подряд / Любимое / Давно не слушал / Новое*; **Настроение**: *Любое / Бодрое / Спокойное / Тяжёлое*; **Язык**: *Любой / Русский / Зарубежный*; **Жанр**: *Любой / Рок / Электроника / Поп / Рэп / Метал / Инди / Джаз / Классика*) с сохранением выбранных настроек между перезапусками.
+    * Сценарное чередование слотов (`CORE_FAVORITE`, `FLOW_ANCHOR`, `REDISCOVERY`, `EXPLORATION`), разнесение одинаковых артистов (окно до 6 треков) и альбомов, а также переранжирование предстоящего хвоста очереди в реальном времени (`rerankUpcomingQueue`) после каждого лайка, дослушивания или скипа.
+  * `EmbeddedCoverParser` + `GenreSimilarity` + `LocalLibraryScanner`:
+    * Бинарный парсер тегов жанра и обложек из `ID3v2`, `FLAC`, `MP4/M4A`, `Ogg/Opus`, декодирование числовых жанров `ID3v1`, фоновое обогащение жанров и наследование жанра по альбому/артисту для файлов без тега.
+    * 6-ступенчатое извлечение обложек с дисковым и память-кэшем.
+  * `YandexMusicClient` + `YandexQueueBridge`:
+    * Предзагрузка треков с профильных жанровых, языковых и муд-станций Яндекс Ротора, ранжирование входящих пакетов по локальной карте вкуса (`scoreRemoteMeta`), аккуратное вплетение между локальными рекомендациями и отправка обратной связи (`trackFinished`, `skip`, `like`, `dislike`) обратно в Яндекс Ротор.
+  * `MaksPlaybackService` + `LocalMusicController`:
+    * `Media3 / ExoPlayer` + `MediaSession` + `DefaultMediaNotificationProvider` для отображения плеера на экране блокировки, в шторке уведомлений, в статус-баре / области камеры (Dynamic Island) и на Bluetooth-магнитолах/наушниках.
+    * `EqualizerController` (5 полос, 7 пресетов, `BassBoost`), `StereoBalanceAudioProcessor` (баланс стерео и потоковый расчёт PCM RMS-энергии для визуализатора), `DuckingController` и плавный `crossfade`.
+* **Оффлайн-голос и интерфейс (`voice/`, `ui/`):**
+  * `OfflineVoiceEngine` + `VoiceForegroundService` на базе `vosk-android`: wake-word «Макс», быстрые голосовые команды без wake-word и Push-to-Talk без захвата Bluetooth SCO (`VOICE_COMMUNICATION`), благодаря чему Bluetooth-наушники всегда остаются в качественном стерео-профиле `A2DP`.
+  * `LocalTtsManager`: локальный нейросетевой голос `Sherpa-ONNX Piper` (`USAGE_MEDIA`) с фолбэком на системный `TextToSpeech`.
+  * Jetpack Compose UI с адаптивным шейдерным фоном (`AGSL`), `PlasmaAvatar`, зеркальным спектром, синхронизированными текстами песен (`LyricsExtractor`), настройками «Моей волны» и адаптацией поля ввода команды над экранной клавиатурой (`imePadding`).
 
-## Сборка APK прямо на GitHub (без Android Studio)
+## Сборка и тесты
 
-В репозиторий добавлен workflow `.github/workflows/build-android-apk.yml`:
-
-1. Запушь изменения в ветку `main` (или `master`) — сборка запустится автоматически.
-   Либо открой вкладку **Actions → Build Maks Music Android APK → Run workflow** и выбери:
-   * `include_vosk_model = true` — автоматически скачает и вошьёт русскую оффлайн-модель `vosk-model-small-ru-0.22` (~40 МБ) прямо внутрь APK.
-   * `build_type = debug` (ставится сразу без ключей) или `release`.
-2. Дождись окончания прогона (прогоняются юнит-тесты `testDebugUnitTest` + собирается APK).
-3. Внизу страницы прогона в блоке **Artifacts** скачай **`maks-music-android-apk`** и установи `.apk` на телефон.
-4. При пуше тега вида `v1.0.0` (`git tag v1.0.0 && git push origin v1.0.0`) GitHub автоматически создаст **Release** с прикреплённым `.apk`.
-5. *(Опционально для подписи своим релизным ключом)*: добавь в *Settings → Secrets and variables → Actions* секреты `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`. Если секреты не заданы, APK подписывается стандартным debug-ключом и всё равно ставится на телефон.
-
-## Локальная сборка в Android Studio (опционально)
-
-1. Открой папку `android/` в **Android Studio (Ladybug / 2024.2+)** с JDK 17.
-2. Запусти юнит-тесты ядра (проверяют реальные JSON-ассеты Макса):
-   ```bash
-   gradle testDebugUnitTest
-   ```
-3. **Для оффлайн-распознавания голоса (Vosk) при локальной сборке:**
-   * Скачай и распакуй `vosk-model-small-ru-0.22` с [alphacephei.com/vosk/models](https://alphacephei.com/vosk/models) в `android/app/src/main/assets/models/vosk-model-small-ru-0.22/` (либо на телефон в `Android/data/com.maks.music/files/models/vosk-model-small-ru-0.22/`).
-4. **Для встроенного русского TTS:** убедись, что на телефоне скачан оффлайн русский пакет голоса (*Настройки → Система → Язык и ввод → Синтез речи*, Google Speech Services или RHVoice).
+```bash
+./gradlew testDebugUnitTest
+./gradlew assembleDebug
+```
