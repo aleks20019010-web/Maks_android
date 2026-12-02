@@ -9,10 +9,7 @@ import {
   Music2,
   Pause,
   Play,
-  Repeat,
-  Repeat1,
   Search,
-  Shuffle,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -84,7 +81,6 @@ export function App() {
   const [librarySearch, setLibrarySearch] = useState<string>('');
 
   const [library, setLibrary] = useState<LocalTrackItem[]>(DEMO_LOCAL_LIBRARY);
-  const [originalQueue, setOriginalQueue] = useState<LocalTrackItem[]>(DEMO_LOCAL_LIBRARY);
   const [queue, setQueue] = useState<LocalTrackItem[]>(DEMO_LOCAL_LIBRARY);
   const [queueIdx, setQueueIdx] = useState<number>(0);
   const [modeLabel, setModeLabel] = useState<string>('Моя волна');
@@ -92,8 +88,7 @@ export function App() {
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [positionSec, setPositionSec] = useState<number>(0);
   const [volumePct, setVolumePct] = useState<number>(72);
-  const [isShuffle, setIsShuffle] = useState<boolean>(false);
-  const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
+  const [repeatMode] = useState<RepeatMode>('off');
   const [sleepMinutes, setSleepMinutes] = useState<number | null>(null);
 
   const [eqEnabled, setEqEnabled] = useState<boolean>(true);
@@ -198,12 +193,9 @@ export function App() {
   );
 
   const startQueue = useCallback(
-    (tracks: LocalTrackItem[], label: string, startIndex = 0, preserveOriginal = false) => {
+    (tracks: LocalTrackItem[], label: string, startIndex = 0) => {
       if (tracks.length === 0) return false;
       const safeIdx = Math.max(0, Math.min(startIndex, tracks.length - 1));
-      if (!preserveOriginal) {
-        setOriginalQueue(tracks);
-      }
       setQueue(tracks);
       setQueueIdx(safeIdx);
       setModeLabel(label);
@@ -219,14 +211,14 @@ export function App() {
       audioEngine.setBalance(stereoBalance);
       audioEngine.playTrack(tracks[safeIdx], () => {
         if (repeatRef.current === 'one') {
-          startQueue(tracks, label, safeIdx, true);
+          startQueue(tracks, label, safeIdx);
           return;
         }
         const nextIndex = safeIdx + 1;
         if (nextIndex < tracks.length) {
-          startQueue(tracks, label, nextIndex, true);
+          startQueue(tracks, label, nextIndex);
         } else if (repeatRef.current === 'all') {
-          startQueue(tracks, label, 0, true);
+          startQueue(tracks, label, 0);
         } else {
           setIsPlaying(false);
         }
@@ -272,7 +264,7 @@ export function App() {
         }
       }
       if (!isUserSkip && repeatMode === 'one') {
-        startQueue(queue, modeLabel, queueIdx, true);
+        startQueue(queue, modeLabel, queueIdx);
         return;
       }
       const nextIdx = (queueIdx + 1) % queue.length;
@@ -281,7 +273,7 @@ export function App() {
         setIsPlaying(false);
         return;
       }
-      startQueue(queue, modeLabel, nextIdx, true);
+      startQueue(queue, modeLabel, nextIdx);
     },
     [queue, queueIdx, modeLabel, repeatMode, startQueue, showMaksToast, audioEngine],
   );
@@ -294,7 +286,7 @@ export function App() {
       return;
     }
     const prevIdx = (queueIdx - 1 + queue.length) % queue.length;
-    startQueue(queue, modeLabel, prevIdx, true);
+    startQueue(queue, modeLabel, prevIdx);
   }, [queue, queueIdx, modeLabel, positionSec, audioEngine, startQueue]);
 
   const handleTogglePlay = useCallback(() => {
@@ -307,7 +299,7 @@ export function App() {
       setIsPlaying(false);
     } else {
       if (positionSec === 0) {
-        startQueue(queue, modeLabel, queueIdx, true);
+        startQueue(queue, modeLabel, queueIdx);
       } else {
         audioEngine.resume();
         setIsPlaying(true);
@@ -323,27 +315,6 @@ export function App() {
     },
     [currentTrack, audioEngine],
   );
-
-  const handleToggleShuffle = useCallback(() => {
-    const nextShuffle = !isShuffle;
-    setIsShuffle(nextShuffle);
-    if (queue.length <= 1) return;
-    const cur = queue[queueIdx];
-    if (nextShuffle) {
-      const rest = queue.filter((_, i) => i !== queueIdx).sort(() => Math.random() - 0.5);
-      const nextQ = cur ? [cur, ...rest] : rest;
-      setQueue(nextQ);
-      setQueueIdx(0);
-    } else {
-      const idx = cur ? originalQueue.findIndex((t) => t.id === cur.id) : 0;
-      setQueue(originalQueue);
-      setQueueIdx(Math.max(0, idx));
-    }
-  }, [isShuffle, queue, queueIdx, originalQueue]);
-
-  const handleCycleRepeat = useCallback(() => {
-    setRepeatMode((prev) => (prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off'));
-  }, []);
 
   const handleToggleLikeTrack = useCallback((track: LocalTrackItem) => {
     setLikedIds((prev) => {
@@ -984,9 +955,9 @@ export function App() {
 
               {consoleMode === 'player' ? (
                 <>
-                  {/* Круговой прецизионный циферблат с плазменной сферой */}
-                  <div className="my-5 flex flex-col items-center">
-                    <div className="relative h-64 w-64 flex items-center justify-center">
+                  {/* Круговой прецизионный циферблат с плазменной сферой (компактнее и выше) */}
+                  <div className="my-2 flex flex-col items-center">
+                    <div className="relative h-48 w-48 flex items-center justify-center">
                       <svg viewBox="0 0 256 256" className="absolute inset-0 h-full w-full pointer-events-none">
                         <defs>
                           <linearGradient id="dialGrad" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -1046,63 +1017,31 @@ export function App() {
                         )}
                       </svg>
 
-                      <div className="relative h-48 w-48 rounded-full border border-white/10 bg-[radial-gradient(circle,_#14182b_0%,_#0a0c16_100%)] flex items-center justify-center shadow-inner">
+                      <div className="relative h-36 w-36 rounded-full border border-white/10 bg-[radial-gradient(circle,_#14182b_0%,_#0a0c16_100%)] flex items-center justify-center shadow-inner">
                         <PlasmaAvatar mode={avatarMode} audioLevelRef={audioEnergyRef} onClick={handleBrowserVoice} />
                       </div>
                     </div>
-
-                    <div className="mt-2 font-mono-tabular text-xs text-[#77809e]">
-                      <span className="text-[#c5cce2]">{formatClock(positionSec)}</span>
-                      <span className="mx-1">/</span>
-                      <span>{formatClock(durationSec)}</span>
-                    </div>
                   </div>
 
-                  {/* Название трека + Лайк / Дизлайк */}
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <h1 className="text-xl font-bold tracking-tight text-[#f5f7ff] truncate">
-                        {currentTrack ? currentTrack.title : 'Включите Мою волну'}
-                      </h1>
-                      <p className="mt-0.5 text-sm text-[#77809e] truncate">
-                        {currentTrack
-                          ? `${currentTrack.artist} · ${modeLabel}${sleepMinutes !== null ? ` · Сон ${sleepMinutes} мин` : ''}`
-                          : 'Выберите трек в медиатеке'}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={handleDislikeCurrent}
-                        aria-label="Не нравится"
-                        className="flex h-10 w-10 items-center justify-center rounded-full text-[#77809e] hover:bg-white/5 hover:text-amber-300 transition-colors cursor-pointer"
-                      >
-                        <ThumbsDown className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => currentTrack && handleToggleLikeTrack(currentTrack)}
-                        aria-label="Нравится"
-                        className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
-                          isCurrentLiked ? 'text-rose-400' : 'text-[#c5cce2] hover:bg-white/5 hover:text-rose-300'
-                        }`}
-                      >
-                        <Heart className={`h-5 w-5 ${isCurrentLiked ? 'fill-rose-400' : ''}`} />
-                      </button>
-                    </div>
+                  {/* Название трека сдвинуто вверх сразу под обложку */}
+                  <div className="text-center">
+                    <h1 className="text-xl font-bold tracking-tight text-[#f5f7ff] truncate">
+                      {currentTrack ? currentTrack.title : 'Включите Мою волну'}
+                    </h1>
+                    <p className="mt-0.5 text-sm text-[#a78bfa] truncate">
+                      {currentTrack ? (
+                        <>
+                          <span>{currentTrack.artist}</span>
+                          <span className="text-[#77809e]"> · {modeLabel}{sleepMinutes !== null ? ` · Сон ${sleepMinutes} мин` : ''}</span>
+                        </>
+                      ) : (
+                        <span className="text-[#77809e]">Выберите волну ниже или трек в медиатеке</span>
+                      )}
+                    </p>
                   </div>
 
-                  {/* 64-полосная волна + тонкий неоновый ползунок */}
-                  <div className="mt-4 space-y-2">
-                    <MirrorSpectrum
-                      audioEngine={audioEngine}
-                      isPlaying={isPlaying}
-                      isVoiceActive={isSpeaking || isListening}
-                      progress={progressFraction}
-                      trackSeed={currentTrack ? currentTrack.id.length * 13 + queueIdx : 7}
-                      onSeekFraction={(f) => handleSeek(f * durationSec)}
-                      audioEnergyRef={audioEnergyRef}
-                    />
+                  {/* Тонкий неоновый ползунок (визуализатор убран) */}
+                  <div className="mt-2.5 space-y-1">
                     <input
                       type="range"
                       min={0}
@@ -1119,19 +1058,15 @@ export function App() {
                     </div>
                   </div>
 
-                  {/* Тактильные тёмные кнопки управления + светящаяся орбитальная Play/Pause */}
-                  <div className="mt-5 flex items-center justify-between px-2">
+                  {/* Кнопки управления плеером сдвинуты вверх: Дизлайк | Назад | Play/Pause | Вперёд | Лайк */}
+                  <div className="mt-2 flex items-center justify-evenly px-2">
                     <button
                       type="button"
-                      onClick={handleToggleShuffle}
-                      aria-label="Перемешать"
-                      className={`flex h-10 w-10 items-center justify-center rounded-full border transition-colors cursor-pointer ${
-                        isShuffle
-                          ? 'border-[#a78bfa]/60 bg-[#8b5cf6]/20 text-[#4fd1ff]'
-                          : 'border-white/[0.08] bg-[#141726] text-[#77809e] hover:text-white'
-                      }`}
+                      onClick={handleDislikeCurrent}
+                      aria-label="Не нравится"
+                      className="flex h-11 w-11 items-center justify-center rounded-full border border-white/[0.08] bg-[#141726] text-[#77809e] hover:text-amber-300 transition-colors cursor-pointer"
                     >
-                      <Shuffle className="h-4 w-4" />
+                      <ThumbsDown className="h-4 w-4" />
                     </button>
                     <button
                       type="button"
@@ -1145,7 +1080,7 @@ export function App() {
                       type="button"
                       onClick={handleTogglePlay}
                       aria-label={isPlaying ? 'Пауза' : 'Играть'}
-                      className="relative flex h-[70px] w-[70px] items-center justify-center rounded-full bg-[radial-gradient(circle,_#282747_0%,_#15172b_100%)] text-white ring-2 ring-[#8b5cf6] shadow-[0_0_28px_rgba(139,92,246,0.52)] hover:scale-[1.03] active:scale-[0.98] transition-transform cursor-pointer"
+                      className="relative flex h-[68px] w-[68px] items-center justify-center rounded-full bg-[radial-gradient(circle,_#282747_0%,_#15172b_100%)] text-white ring-2 ring-[#8b5cf6] shadow-[0_0_28px_rgba(139,92,246,0.52)] hover:scale-[1.03] active:scale-[0.98] transition-transform cursor-pointer"
                     >
                       {isPlaying ? <Pause className="h-7 w-7 fill-white" /> : <Play className="h-7 w-7 fill-white ml-0.5" />}
                     </button>
@@ -1159,35 +1094,137 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={handleCycleRepeat}
-                      aria-label="Повтор"
-                      className={`flex h-10 w-10 items-center justify-center rounded-full border transition-colors cursor-pointer ${
-                        repeatMode !== 'off'
-                          ? 'border-[#a78bfa]/60 bg-[#8b5cf6]/20 text-[#4fd1ff]'
-                          : 'border-white/[0.08] bg-[#141726] text-[#77809e] hover:text-white'
+                      onClick={() => currentTrack && handleToggleLikeTrack(currentTrack)}
+                      aria-label="Нравится"
+                      className={`flex h-11 w-11 items-center justify-center rounded-full border transition-colors cursor-pointer ${
+                        isCurrentLiked
+                          ? 'border-rose-400/50 bg-[#141726] text-rose-400'
+                          : 'border-white/[0.08] bg-[#141726] text-[#c5cce2] hover:text-rose-300'
                       }`}
                     >
-                      {repeatMode === 'one' ? <Repeat1 className="h-4 w-4" /> : <Repeat className="h-4 w-4" />}
+                      <Heart className={`h-5 w-5 ${isCurrentLiked ? 'fill-rose-400' : ''}`} />
                     </button>
                   </div>
 
-                  {/* Сдвоенная стеклянная панель быстрых действий */}
-                  <div className="mt-5 grid grid-cols-2 divide-x divide-white/[0.08] overflow-hidden rounded-2xl border border-white/[0.08] bg-[#131624]">
+                  {/* Бесконечная карусель «Моей волны» в стиле Яндекс Музыки между кнопками управления и нижней панелью */}
+                  <div className="mt-4 -mx-3 overflow-x-auto no-scrollbar">
+                    <div className="flex items-end gap-1 px-3 pb-1 min-w-max">
+                      {[
+                        {
+                          title: 'Только на русском',
+                          cmd: 'включи русскую волну',
+                          top: '#ff2a6d',
+                          core: '#8a0832',
+                          badge: 'Р',
+                        },
+                        {
+                          title: 'Радостно на душе',
+                          cmd: 'включи бодрую музыку',
+                          top: '#ff7b29',
+                          core: '#9c2d06',
+                          badge: '☀',
+                        },
+                        {
+                          title: 'Бежать быстрее ветра',
+                          cmd: 'включи энергичную музыку',
+                          top: '#5378b5',
+                          core: '#1f3054',
+                          badge: '⚡',
+                        },
+                        {
+                          title: 'Это поп!',
+                          cmd: 'включи поп',
+                          top: '#e01e84',
+                          core: '#6b093b',
+                          badge: '✦',
+                        },
+                        {
+                          title: 'Русский рок',
+                          cmd: 'включи русский рок',
+                          top: '#e53935',
+                          core: '#6e0e10',
+                          badge: '🎸',
+                        },
+                        {
+                          title: 'Любимое',
+                          cmd: 'включи мои лайки',
+                          top: '#ff3366',
+                          core: '#7a0b2b',
+                          badge: '♥',
+                        },
+                        {
+                          title: 'Спокойно на душе',
+                          cmd: 'включи спокойную музыку',
+                          top: '#26a69a',
+                          core: '#0b423d',
+                          badge: '〰',
+                        },
+                        {
+                          title: 'Тяжёлый звук',
+                          cmd: 'включи метал',
+                          top: '#8e24aa',
+                          core: '#380947',
+                          badge: '⚡',
+                        },
+                      ].map((orb, idx) => {
+                        const isCenter = idx === 1 || idx === 2;
+                        return (
+                          <button
+                            key={orb.title}
+                            type="button"
+                            onClick={() => executeCommand(orb.cmd)}
+                            className={`group relative flex w-28 h-32 shrink-0 flex-col items-center justify-start pt-2 transition-transform hover:scale-105 cursor-pointer ${
+                              isCenter ? '-translate-y-1.5' : 'translate-y-1 opacity-90'
+                            }`}
+                          >
+                            {/* 3D-эмблема на вершине сферы */}
+                            <span
+                              style={{
+                                background: `linear-gradient(135deg, ${orb.top}, ${orb.core})`,
+                                boxShadow: `0 0 18px ${orb.top}80`,
+                              }}
+                              className="z-10 flex h-9 w-9 items-center justify-center rounded-2xl border border-white/40 text-sm font-black text-white shadow-lg"
+                            >
+                              {orb.badge}
+                            </span>
+                            {/* Светящийся 3D-купол волны */}
+                            <div
+                              style={{
+                                background: `radial-gradient(circle at 50% 22%, ${orb.top}f2 0%, ${orb.core}eb 54%, rgba(7,8,15,0.96) 92%)`,
+                                boxShadow: `0 -6px 24px ${orb.top}45`,
+                              }}
+                              className="-mt-3 flex h-24 w-28 flex-col items-center justify-start rounded-t-full border-t border-white/30 px-2 pt-5 text-center"
+                            >
+                              <span className="text-[11px] font-semibold leading-tight text-white line-clamp-2">
+                                {orb.title}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Сдвоенная стеклянная панель «Моя волна | Избранное» */}
+                  <div className="mt-3 grid grid-cols-2 divide-x divide-white/[0.08] overflow-hidden rounded-2xl border border-white/[0.08] bg-[#131624]">
                     <button
                       type="button"
-                      onClick={() => startQueue(buildSmartWave(), 'Моя волна')}
+                      onClick={() => {
+                        setPanelTab('wave');
+                        startQueue(buildSmartWave(), 'Моя волна');
+                      }}
                       className="flex items-center justify-center gap-2 py-3 text-xs font-medium text-[#f5f7ff] hover:bg-white/[0.04] transition-colors cursor-pointer"
                     >
                       <Sparkles className="h-4 w-4 text-[#a78bfa]" />
-                      Моя волна
+                      {modeLabel}
                     </button>
                     <button
                       type="button"
-                      onClick={() => setConsoleMode('core')}
+                      onClick={() => executeCommand('включи мои лайки')}
                       className="flex items-center justify-center gap-2 py-3 text-xs font-medium text-[#f5f7ff] hover:bg-white/[0.04] transition-colors cursor-pointer"
                     >
-                      <Mic className="h-4 w-4 text-[#4fd1ff]" />
-                      Ядро Макса
+                      <Heart className="h-4 w-4 text-rose-400 fill-rose-400" />
+                      Избранное
                     </button>
                   </div>
                 </>
@@ -1549,7 +1586,7 @@ export function App() {
                       return (
                         <div
                           key={`${track.id}-${idx}`}
-                          onClick={() => startQueue(queue, modeLabel, idx, true)}
+                          onClick={() => startQueue(queue, modeLabel, idx)}
                           className={`flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors cursor-pointer ${
                             active
                               ? 'bg-[#8b5cf6]/18 border border-[#8b5cf6]/35'
