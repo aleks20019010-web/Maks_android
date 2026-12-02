@@ -361,6 +361,9 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
   const activeIdx = ((baseSlot % total) + total) % total;
   const activePreset = presets[activeIdx];
 
+  const leftPreset = presets[(activeIdx - 1 + total) % total];
+  const rightPreset = presets[(activeIdx + 1) % total];
+
   const slots: Array<{
     key: number;
     preset: Wave3dWebPreset;
@@ -389,6 +392,17 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
 
   slots.sort((a, b) => a.cosT - b.cosT);
 
+  const cosmicSparks = [
+    { x: 14, y: 26, size: 2.5, color: leftPreset.neonColor, opacity: 0.45 },
+    { x: 28, y: 74, size: 2.0, color: activePreset.neonColor, opacity: 0.38 },
+    { x: 46, y: 18, size: 3.0, color: activePreset.neonColor, opacity: 0.5 },
+    { x: 64, y: 82, size: 2.2, color: rightPreset.neonColor, opacity: 0.42 },
+    { x: 84, y: 28, size: 2.6, color: rightPreset.neonColor, opacity: 0.48 },
+    { x: 20, y: 48, size: 1.8, color: '#ffffff', opacity: 0.35 },
+    { x: 78, y: 52, size: 2.0, color: '#ffffff', opacity: 0.35 },
+    { x: 52, y: 86, size: 2.4, color: activePreset.neonColor, opacity: 0.4 },
+  ];
+
   return (
     <div
       onPointerDown={handlePointerDown}
@@ -396,137 +410,94 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
       className="relative my-3 h-48 w-full select-none overflow-visible touch-pan-y cursor-grab active:cursor-grabbing"
-      style={{ perspective: '900px' }}
+      style={{ perspective: '950px' }}
     >
-      {/* Фоновое свечение под центральной карточкой */}
+      {/* Мягкая космическая туманность в глубине сцены (без колец, дуг, линий и платформ) */}
       <div
-        className="pointer-events-none absolute left-1/2 top-1/2 h-32 w-64 -translate-x-1/2 -translate-y-1/2 rounded-full blur-2xl transition-colors duration-300"
-        style={{ background: `${activePreset.neonColor}55` }}
+        className="pointer-events-none absolute left-1/2 top-1/2 h-36 w-72 -translate-x-1/2 -translate-y-1/2 rounded-full blur-3xl transition-colors duration-300"
+        style={{
+          background: `radial-gradient(circle, ${activePreset.neonColor}44 0%, ${leftPreset.neonColor}1c 52%, transparent 80%)`,
+        }}
       />
 
-      {/* Неоновые 3D-рельсы кольца (задняя приподнятая дуга + передние лазерные дуги) */}
-      <svg
-        viewBox="0 0 420 192"
-        className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
-      >
-        <defs>
-          <linearGradient id="neonRailGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stopColor="#1ea7ff" stopOpacity="0.8" />
-            <stop offset="25%" stopColor="#8b5cf6" stopOpacity="0.95" />
-            <stop offset="50%" stopColor={activePreset.neonColor} stopOpacity="1" />
-            <stop offset="75%" stopColor="#ff7a18" stopOpacity="0.95" />
-            <stop offset="100%" stopColor="#14e0b0" stopOpacity="0.8" />
-          </linearGradient>
-        </defs>
-        {/* Задняя верхняя неоновая дуга под приподнятым задним рядом карточек */}
-        <path
-          d="M 32 76 A 182 54 0 0 1 388 76"
-          fill="none"
-          stroke="url(#neonRailGrad)"
-          strokeWidth="1.8"
-          strokeOpacity="0.52"
+      {/* Свободно парящие световые микрочастицы в 3D-пространстве */}
+      {cosmicSparks.map((spark, idx) => (
+        <span
+          key={idx}
+          className="pointer-events-none absolute rounded-full"
+          style={{
+            left: `${spark.x}%`,
+            top: `${spark.y}%`,
+            width: `${spark.size}px`,
+            height: `${spark.size}px`,
+            backgroundColor: '#ffffff',
+            opacity: spark.opacity,
+            boxShadow: `0 0 8px 2px ${spark.color}`,
+          }}
         />
-        {/* Передняя верхняя дуга */}
-        <path
-          d="M 24 62 A 188 32 0 0 0 396 62"
-          fill="none"
-          stroke="url(#neonRailGrad)"
-          strokeWidth="2.2"
-          strokeOpacity="0.82"
-        />
-        {/* Нижняя главная неоновая рельса с bloom */}
-        <path
-          d="M 12 132 A 198 40 0 0 0 408 132"
-          fill="none"
-          stroke="url(#neonRailGrad)"
-          strokeWidth="8"
-          strokeOpacity="0.38"
-        />
-        <path
-          d="M 12 132 A 198 40 0 0 0 408 132"
-          fill="none"
-          stroke="url(#neonRailGrad)"
-          strokeWidth="2.5"
-          strokeOpacity="1"
-        />
-        {/* Лазерные вспышки сверху и снизу центральной карточки */}
-        <circle cx="210" cy="64" r="11" fill={activePreset.neonColor} fillOpacity="0.65" />
-        <circle cx="210" cy="64" r="3.2" fill="#ffffff" />
-        <circle cx="210" cy="171" r="14" fill={activePreset.neonColor} fillOpacity="0.75" />
-        <circle cx="210" cy="171" r="3.8" fill="#ffffff" />
-      </svg>
+      ))}
 
-      {/* Карточки по кругу: единая непрерывная эллиптическая 3D-орбита без скачков на боковых краях */}
+      {/* Единое объёмное 3D-колесо свободно парящих карточек с перспективой и свободным пространством между соседями */}
       {slots.map((slot) => {
         const isCenter = Math.abs(slot.slotOffset) < 0.36;
         const depthNorm = Math.max(0, Math.min(1, (slot.cosT + 1) * 0.5));
-        const depthPerspective = 0.92 + 0.08 * slot.cosT;
-        const radiusX = 156;
-        const xPx = slot.sinT * radiusX * depthPerspective;
-        // Единая формула эллипса для всех 360°: передний центр (+20px), края (-11px), задний центр (-42px)
-        const yPx = -11 + slot.cosT * 31;
-        const scale = 0.56 + depthNorm * 0.46;
-        const scaleX = scale * (0.76 + 0.24 * Math.abs(slot.cosT));
-        const rotY = -slot.sinT * 42;
-        const opacity = 0.56 + depthNorm * 0.44;
-        const reflectionFade = Math.max(0, Math.min(1, (slot.cosT + 0.1) / 1.1));
+        const cameraDist = 3.8;
+        const perspScale = (cameraDist - 1) / (cameraDist - slot.cosT);
+        const centerFocusFactor = Math.max(0, Math.min(1, 1 - Math.abs(slot.slotOffset) / 0.85));
+        const focusBoost = 1 + 0.08 * centerFocusFactor;
+        const uniformScale = perspScale * focusBoost;
+
+        const radiusX = 164;
+        const orbitCenterY = -9;
+        const orbitRadiusY = 36;
+        const projXFactor = 0.76 + 0.24 * perspScale;
+        const projYFactor = 0.84 + 0.16 * perspScale;
+        const xPx = slot.sinT * radiusX * projXFactor;
+        const yPx = orbitCenterY + slot.cosT * orbitRadiusY * projYFactor;
+        const rotY = -slot.sinT * 50;
+        const rotX = slot.cosT * 5.5;
+        const opacity = 0.48 + depthNorm * 0.52;
 
         return (
-          <React.Fragment key={slot.key}>
-            {/* Зеркальное отражение карточек в полу (плавно затухает в 0 на боковых краях) */}
-            {reflectionFade > 0.01 && (
-              <div
-                className="pointer-events-none absolute left-1/2 top-1/2 h-[92px] w-[92px] -ml-[46px] -mt-[46px] rounded-[20px]"
-                style={{
-                  transform: `translate3d(${xPx}px, ${yPx + 72}px, 0px) rotateY(${rotY}deg) scale(${scaleX}, ${-scale * 0.52})`,
-                  opacity: opacity * 0.28 * reflectionFade * reflectionFade,
-                  background: `linear-gradient(180deg, transparent 20%, ${slot.preset.deepColor}aa 68%, ${slot.preset.neonColor}cc 100%)`,
-                  border: `1.2px solid ${slot.preset.neonColor}77`,
-                  zIndex: Math.round((slot.cosT + 1) * 40),
-                }}
-              />
-            )}
-
-            {/* Сама 3D-карточка — запуск волны ТОЛЬКО по клику/нажатию на карточку */}
-            <button
-              type="button"
-              onClick={() => {
-                if (!movedRef.current) {
-                  animateToSlot(wheelPosRef.current + slot.slotOffset, true);
-                }
-              }}
-              className="absolute left-1/2 top-1/2 flex h-[92px] w-[92px] -ml-[46px] -mt-[46px] flex-col items-center justify-between overflow-hidden rounded-[20px] p-2 text-center transition-shadow"
-              style={{
-                transform: `translate3d(${xPx}px, ${yPx}px, 0px) rotateY(${rotY}deg) scale(${scaleX}, ${scale})`,
-                opacity,
-                backgroundColor: '#05060e',
-                backgroundImage: `
-                  linear-gradient(135deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 38%, transparent 55%),
-                  radial-gradient(circle at 50% 24%, ${slot.preset.neonColor}${isCenter ? 'ee' : 'bb'} 0%, ${slot.preset.deepColor}f5 58%, #05060e 100%)
-                `,
-                border: `${isCenter ? '2.4px' : '1.6px'} solid ${isCenter ? '#ffffff' : slot.preset.neonColor}`,
-                boxShadow: isCenter
-                  ? `0 0 26px ${slot.preset.neonColor}ee, inset 0 0 18px ${slot.preset.neonColor}88`
-                  : `0 0 14px ${slot.preset.neonColor}88, inset 0 1px 1px rgba(255,255,255,0.35)`,
-                zIndex: Math.round((slot.cosT + 2) * 100),
-              }}
+          <button
+            key={slot.key}
+            type="button"
+            onClick={() => {
+              if (!movedRef.current) {
+                animateToSlot(wheelPosRef.current + slot.slotOffset, true);
+              }
+            }}
+            className="absolute left-1/2 top-1/2 flex h-[74px] w-[72px] -ml-[36px] -mt-[37px] flex-col items-center justify-between overflow-hidden rounded-[18px] px-1.5 py-1.5 text-center transition-shadow"
+            style={{
+              transform: `translate3d(${xPx}px, ${yPx}px, 0px) rotateY(${rotY}deg) rotateX(${rotX}deg) scale(${uniformScale})`,
+              opacity,
+              backgroundColor: '#05060e',
+              backgroundImage: `
+                linear-gradient(135deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 38%, transparent 55%),
+                radial-gradient(circle at 50% 26%, ${slot.preset.neonColor}${isCenter ? 'ee' : 'b8'} 0%, ${slot.preset.deepColor}f2 60%, #05060e 100%)
+              `,
+              border: `${isCenter ? '2.2px' : '1.5px'} solid ${isCenter ? '#ffffff' : slot.preset.neonColor}`,
+              boxShadow: isCenter
+                ? `0 0 24px ${slot.preset.neonColor}e6, inset 0 0 14px ${slot.preset.neonColor}80`
+                : `0 0 12px ${slot.preset.neonColor}75, inset 0 1px 1px rgba(255,255,255,0.3)`,
+              zIndex: Math.round((slot.cosT + 2) * 100),
+            }}
+          >
+            <div className="mt-0.5 flex scale-90 items-center justify-center">
+              {render3dSvgIcon(slot.preset.icon, slot.preset.neonColor)}
+            </div>
+            <span
+              className="whitespace-pre-line text-[9.8px] font-extrabold leading-[1.1] text-white"
+              style={{ textShadow: '0 1.5px 5px rgba(0,0,0,0.95)' }}
             >
-              <div className="mt-1 flex items-center justify-center">
-                {render3dSvgIcon(slot.preset.icon, slot.preset.neonColor)}
-              </div>
-              <span
-                className="whitespace-pre-line text-[11px] font-extrabold leading-[1.12] text-white"
-                style={{ textShadow: '0 2px 6px rgba(0,0,0,0.95)' }}
-              >
-                {slot.preset.title}
-              </span>
-              {isCenter ? (
-                <span className="mb-0.5 h-1.5 w-1.5 rounded-full bg-white shadow-[0_0_8px_#fff]" />
-              ) : (
-                <span className="h-1 w-1" />
-              )}
-            </button>
-          </React.Fragment>
+              {slot.preset.title}
+            </span>
+            {isCenter ? (
+              <span className="h-1.5 w-1.5 rounded-full bg-white shadow-[0_0_6px_#fff]" />
+            ) : (
+              <span className="h-1 w-1" />
+            )}
+          </button>
         );
       })}
     </div>

@@ -553,25 +553,28 @@ internal fun Wave3dCarouselScene(
                 )
             }
             .pointerInput(totalCards) {
-                // Дополнительный 3D hit-test по экранным координатам сцены на случай тапа в край наклонённой/масштабированной карточки
+                // Дополнительный 3D hit-test по экранным координатам сцены для точного выбора любой карточки в 3D-пространстве
                 detectTapGestures { tapOffset ->
                     val sw = size.width.toFloat()
                     val sh = size.height.toFloat()
-                    val rx = sw * 0.44f
-                    val cy0 = (-11).dp.toPx()
-                    val ry0 = 31.dp.toPx()
-                    val baseCardHalf = 46.dp.toPx()
+                    val rx = sw * 0.455f
+                    val cy0 = (-9).dp.toPx()
+                    val ry0 = 36.dp.toPx()
+                    val baseCardHalf = 36.dp.toPx()
+                    val camDist = 3.8f
 
                     val hit = latestVisibleSlots.asReversed().firstOrNull { slot ->
                         val sinT = sin(slot.thetaRad)
                         val cosT = cos(slot.thetaRad)
-                        val depthNorm = ((cosT + 1f) * 0.5f).coerceIn(0f, 1f)
-                        val depthPerspective = 0.92f + 0.08f * cosT
-                        val cardCx = sw * 0.5f + sinT * rx * depthPerspective
-                        val cardCy = sh * 0.5f + cy0 + cosT * ry0
-                        val baseScale = 0.56f + 0.46f * depthNorm
-                        val halfW = baseCardHalf * baseScale * (0.76f + 0.24f * abs(cosT))
-                        val halfH = baseCardHalf * baseScale
+                        val perspScale = (camDist - 1f) / (camDist - cosT)
+                        val focusBoost = 1f + 0.08f * (1f - (abs(slot.slotOffset) / 0.85f).coerceIn(0f, 1f))
+                        val uniformScale = perspScale * focusBoost
+                        val projXFactor = 0.76f + 0.24f * perspScale
+                        val projYFactor = 0.84f + 0.16f * perspScale
+                        val cardCx = sw * 0.5f + sinT * rx * projXFactor
+                        val cardCy = sh * 0.5f + cy0 + cosT * ry0 * projYFactor
+                        val halfW = baseCardHalf * uniformScale
+                        val halfH = baseCardHalf * uniformScale
                         abs(tapOffset.x - cardCx) <= halfW && abs(tapOffset.y - cardCy) <= halfH
                     }
                     if (hit != null) {
@@ -584,105 +587,51 @@ internal fun Wave3dCarouselScene(
         val density = LocalDensity.current
         val sceneWidthPx = with(density) { maxWidth.toPx() }
         val sceneHeightPx = with(density) { maxHeight.toPx() }
-        val radiusX = sceneWidthPx * 0.44f
+        val radiusX = sceneWidthPx * 0.455f
 
-        // Единая непрерывная эллиптическая 3D-орбита без скачков на краях (cosT = 0):
-        // Передний центр (cosT = +1) -> +20.dp, боковые края (cosT = 0) -> -11.dp, задний центр (cosT = -1) -> -42.dp.
-        val orbitCenterY = with(density) { (-11).dp.toPx() }
-        val orbitRadiusY = with(density) { 31.dp.toPx() }
+        // Истинная 3D-траектория наклонённого колеса с перспективой:
+        // Передняя часть (cosT = +1) ближе к камере и ниже (+27.dp),
+        // задняя часть (cosT = -1) уходит в глубину и выше (-45.dp).
+        val orbitCenterY = with(density) { (-9).dp.toPx() }
+        val orbitRadiusY = with(density) { 36.dp.toPx() }
+        val cameraDist = 3.8f
 
-        // Helper-функция единой гладкой геометрии карточки на любом угле 360°
-        fun computeCardTransform(slot: Projected3dCardSlot): FloatArray {
-            val sinT = sin(slot.thetaRad)
-            val cosT = cos(slot.thetaRad)
-            val depthNorm = ((cosT + 1f) * 0.5f).coerceIn(0f, 1f)
-            val depthPerspective = 0.92f + 0.08f * cosT
-            val xPx = sinT * radiusX * depthPerspective
-            val yPx = orbitCenterY + cosT * orbitRadiusY
-            val baseScale = 0.56f + 0.46f * depthNorm
-            val perspectiveWidthFactor = 0.76f + 0.24f * abs(cosT)
-            val scaleX = baseScale * perspectiveWidthFactor
-            val scaleY = baseScale
-            val rotY = -sinT * 42f
-            val alpha = (0.56f + 0.44f * depthNorm).coerceIn(0.56f, 1f)
-            return floatArrayOf(xPx, yPx, scaleX, scaleY, rotY, alpha, cosT)
-        }
-
-        // 1. Задняя полусфера карточек (z < 0, рисуется ДО неоновых колец орбиты для правильного 3D-перекрытия)
-        visibleSlots.filter { it.lighting.depthZ < 0f }.forEach { slot ->
-            key(slot.virtualSlot) {
-                val tr = computeCardTransform(slot)
-                val xPx = tr[0]
-                val yPx = tr[1]
-                val scaleX = tr[2]
-                val scaleY = tr[3]
-                val rotY = tr[4]
-                val cardAlpha = tr[5]
-                val isWavePlaying = slot.spec.settings == currentSettings
-
-                Wave3dGenreCardNode(
-                    spec = slot.spec,
-                    lighting = slot.lighting,
-                    isCenterFocused = false,
-                    isWavePlaying = isWavePlaying,
-                    isBackHemisphere = true,
-                    rotationYDeg = rotY,
-                    scaleX = scaleX,
-                    scaleY = scaleY,
-                    alpha = cardAlpha,
-                    onClick = { activateSlotClick(slot) },
-                    modifier = Modifier
-                        .offset { IntOffset(xPx.roundToInt(), yPx.roundToInt()) },
-                )
-            }
-        }
-
-        // 2. Зеркальное 3D-отражение передних карточек на глянцевом полу (плавно затухает в 0 на боковых краях)
-        visibleSlots.filter { it.lighting.depthZ >= -0.10f }.forEach { slot ->
-            key("refl_${slot.virtualSlot}") {
-                val tr = computeCardTransform(slot)
-                val xPx = tr[0]
-                val cardY = tr[1]
-                val scaleX = tr[2]
-                val scaleY = tr[3]
-                val rotY = tr[4]
-                val cosT = tr[6]
-                val reflectionFade = ((cosT + 0.10f) / 1.10f).coerceIn(0f, 1f)
-                val reflectionY = cardY + with(density) { 72.dp.toPx() }
-
-                Wave3dCardFloorReflection(
-                    spec = slot.spec,
-                    alpha = 0.28f * reflectionFade * reflectionFade,
-                    rotationYDeg = rotY,
-                    scaleX = scaleX,
-                    scaleY = scaleY * 0.55f,
-                    modifier = Modifier
-                        .offset { IntOffset(xPx.roundToInt(), reflectionY.roundToInt()) },
-                )
-            }
-        }
-
-        // 3. Неоновые 3D-кольца орбиты (задняя дуга, передние лазерные дуги и свечение пола)
+        // 1. Мягкая космическая атмосфера и парящие световые частицы (без колец, дуг, линий, платформ и отражений)
         Canvas(modifier = Modifier.fillMaxSize()) {
-            draw3dOrbitRailsAndLighting(
+            drawCosmicFloatingAtmosphere(
                 activeColor = activeCard.neonColor,
                 leftColor = cards[((activeCardIndex - 1 + totalCards) % totalCards)].neonColor,
                 rightColor = cards[((activeCardIndex + 1) % totalCards)].neonColor,
+                wheelAnglePhase = wheelPos.value,
                 sceneWidth = sceneWidthPx,
                 sceneHeight = sceneHeightPx,
             )
         }
 
-        // 4. Передняя полусфера 3D-карточек (z >= 0), использующая ту же самую непрерывную формулу эллипса
-        visibleSlots.filter { it.lighting.depthZ >= 0f }.forEach { slot ->
+        // 2. Единое 3D-колесо свободно парящих карточек, отсортированных по глубине Z (от дальних к передней центральной)
+        visibleSlots.forEach { slot ->
             key(slot.virtualSlot) {
-                val tr = computeCardTransform(slot)
-                val xPx = tr[0]
-                val yPx = tr[1]
-                val scaleX = tr[2]
-                val scaleY = tr[3]
-                val rotY = tr[4]
-                val cardAlpha = tr[5]
+                val sinT = sin(slot.thetaRad)
+                val cosT = cos(slot.thetaRad)
+                val depthNorm = ((cosT + 1f) * 0.5f).coerceIn(0f, 1f)
+
+                // Перспективный масштаб камеры по глубине Z = cos(theta)
+                val perspScale = (cameraDist - 1f) / (cameraDist - cosT)
+                val centerFocusFactor = (1f - (abs(slot.slotOffset) / 0.85f).coerceIn(0f, 1f))
+                val focusBoost = 1f + 0.08f * centerFocusFactor
+                // Одинаковая базовая форма без искажения пропорций (scaleX == scaleY)
+                val uniformScale = perspScale * focusBoost
+
+                // Перспективная 3D -> 2D проекция координат колеса (X_3D, Y_3D, Z_3D)
+                val projXFactor = 0.76f + 0.24f * perspScale
+                val projYFactor = 0.84f + 0.16f * perspScale
+                val xPx = sinT * radiusX * projXFactor
+                val yPx = orbitCenterY + cosT * orbitRadiusY * projYFactor
+
+                // Естественный касательный 3D-поворот карточек по окружности колеса
+                val rotY = -sinT * 50f
+                val rotX = cosT * 5.5f
+                val cardAlpha = (0.48f + 0.52f * depthNorm).coerceIn(0.48f, 1f)
                 val isCenter = abs(slot.slotOffset) < 0.36f
                 val isWavePlaying = slot.spec.settings == currentSettings
 
@@ -691,10 +640,10 @@ internal fun Wave3dCarouselScene(
                     lighting = slot.lighting,
                     isCenterFocused = isCenter,
                     isWavePlaying = isWavePlaying,
-                    isBackHemisphere = false,
+                    isBackHemisphere = cosT < 0f,
                     rotationYDeg = rotY,
-                    scaleX = scaleX,
-                    scaleY = scaleY,
+                    rotationXDeg = rotX,
+                    uniformScale = uniformScale,
                     alpha = cardAlpha,
                     onClick = { activateSlotClick(slot) },
                     modifier = Modifier
@@ -702,218 +651,94 @@ internal fun Wave3dCarouselScene(
                 )
             }
         }
-
-        // 5. Передние лазерные блики (Hotspot Lens Flares) сверху и снизу центральной карточки
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCenterFrontLaserFlares(
-                activeColor = activeCard.neonColor,
-                sceneWidth = sceneWidthPx,
-                sceneHeight = sceneHeightPx,
-            )
-        }
     }
 }
 
 /**
- * Отрисовка 3D-орбиты с увеличенным наклоном камеры, задней и передней неоновыми дугами цилиндра.
+ * Мягкое космическое свечение и свободно парящие световые микрочастицы вокруг 3D-карточек.
+ * Не содержит никаких колец, окружностей, дуг, рельс, платформ или горизонтальных полос.
  */
-private fun DrawScope.draw3dOrbitRailsAndLighting(
+private fun DrawScope.drawCosmicFloatingAtmosphere(
     activeColor: Color,
     leftColor: Color,
     rightColor: Color,
+    wheelAnglePhase: Float,
     sceneWidth: Float,
     sceneHeight: Float,
 ) {
     if (sceneWidth <= 8f || sceneHeight <= 8f) return
 
     val cx = sceneWidth * 0.5f
-    val cy = sceneHeight * 0.56f
-    val rx = sceneWidth * 0.47f
-    val ryBottom = sceneHeight * 0.27f
-    val bottomRingCenterY = cy + sceneHeight * 0.09f
-    val topRingCenterY = cy - sceneHeight * 0.16f
+    val cy = sceneHeight * 0.52f
 
-    // Фоновое объёмное свечение под центральной карточкой
+    // Мягкая глубокая космическая туманность позади колеса
     drawCircle(
         brush = Brush.radialGradient(
-            0.0f to activeColor.copy(alpha = 0.38f),
-            0.50f to activeColor.copy(alpha = 0.14f),
+            0.0f to activeColor.copy(alpha = 0.26f),
+            0.45f to leftColor.copy(alpha = 0.10f),
+            0.78f to rightColor.copy(alpha = 0.04f),
             1.0f to Color.Transparent,
-            center = Offset(cx, cy + sceneHeight * 0.08f),
-            radius = sceneWidth * 0.45f,
+            center = Offset(cx, cy + sceneHeight * 0.05f),
+            radius = sceneWidth * 0.46f,
         ),
-        radius = sceneWidth * 0.45f,
-        center = Offset(cx, cy + sceneHeight * 0.08f),
+        radius = sceneWidth * 0.46f,
+        center = Offset(cx, cy + sceneHeight * 0.05f),
     )
 
-    val railBrush = Brush.horizontalGradient(
-        0.0f to Color(0xFF1CB0FF).copy(alpha = 0.72f),
-        0.24f to leftColor.copy(alpha = 0.90f),
-        0.50f to activeColor,
-        0.76f to rightColor.copy(alpha = 0.90f),
-        1.0f to Color(0xFF00F5B8).copy(alpha = 0.72f),
-        startX = cx - rx,
-        endX = cx + rx,
-    )
-
-    // Задняя верхняя дуга 3D-кольца (проходит под приподнятым задним рядом карточек)
-    val backArcTopLeft = Offset(cx - rx * 0.92f, topRingCenterY - ryBottom * 0.95f)
-    val backArcSize = Size(rx * 1.84f, ryBottom * 1.90f)
-    drawArc(
-        brush = railBrush,
-        startAngle = 192f,
-        sweepAngle = 156f,
-        useCenter = false,
-        topLeft = backArcTopLeft,
-        size = backArcSize,
-        alpha = 0.32f,
-        style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round),
-    )
-
-    // Передняя верхняя неоновая дуга 3D-цилиндра
-    val topRectTopLeft = Offset(cx - rx * 0.96f, topRingCenterY - ryBottom * 0.75f)
-    val topRectSize = Size(rx * 1.92f, ryBottom * 1.50f)
-    drawArc(
-        brush = railBrush,
-        startAngle = 8f,
-        sweepAngle = 164f,
-        useCenter = false,
-        topLeft = topRectTopLeft,
-        size = topRectSize,
-        alpha = 0.40f,
-        style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round),
-    )
-    drawArc(
-        brush = railBrush,
-        startAngle = 8f,
-        sweepAngle = 164f,
-        useCenter = false,
-        topLeft = topRectTopLeft,
-        size = topRectSize,
-        alpha = 0.86f,
-        style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round),
-    )
-
-    // Нижняя главная неоновая рельса 3D-колеса (эллиптическая дуга с мягким bloom-свечением)
-    val bottomRectTopLeft = Offset(cx - rx, bottomRingCenterY - ryBottom)
-    val bottomRectSize = Size(rx * 2f, ryBottom * 2f)
-
-    // Широкий неоновый ореол нижней рельсы
-    drawArc(
-        brush = railBrush,
-        startAngle = -6f,
-        sweepAngle = 192f,
-        useCenter = false,
-        topLeft = bottomRectTopLeft,
-        size = bottomRectSize,
-        alpha = 0.38f,
-        style = Stroke(width = 12.dp.toPx(), cap = StrokeCap.Round),
-    )
-    drawArc(
-        brush = railBrush,
-        startAngle = -6f,
-        sweepAngle = 192f,
-        useCenter = false,
-        topLeft = bottomRectTopLeft,
-        size = bottomRectSize,
-        alpha = 0.70f,
-        style = Stroke(width = 4.5.dp.toPx(), cap = StrokeCap.Round),
-    )
-    // Яркая сердцевина лазерного луча
-    drawArc(
-        brush = Brush.horizontalGradient(
-            0.0f to Color(0xFF38BDF8).copy(alpha = 0.85f),
-            0.25f to leftColor,
-            0.50f to Color.White,
-            0.75f to rightColor,
-            1.0f to Color(0xFF00F5B8).copy(alpha = 0.85f),
-            startX = cx - rx,
-            endX = cx + rx,
+    // Лёгкие боковые атмосферные облака глубины (без геометрических контуров)
+    drawCircle(
+        brush = Brush.radialGradient(
+            0.0f to leftColor.copy(alpha = 0.16f),
+            0.65f to Color.Transparent,
+            center = Offset(cx - sceneWidth * 0.28f, cy - sceneHeight * 0.04f),
+            radius = sceneWidth * 0.28f,
         ),
-        startAngle = 2f,
-        sweepAngle = 176f,
-        useCenter = false,
-        topLeft = bottomRectTopLeft,
-        size = bottomRectSize,
-        alpha = 0.98f,
-        style = Stroke(width = 2.0.dp.toPx(), cap = StrokeCap.Round),
+        radius = sceneWidth * 0.28f,
+        center = Offset(cx - sceneWidth * 0.28f, cy - sceneHeight * 0.04f),
     )
+    drawCircle(
+        brush = Brush.radialGradient(
+            0.0f to rightColor.copy(alpha = 0.16f),
+            0.65f to Color.Transparent,
+            center = Offset(cx + sceneWidth * 0.28f, cy - sceneHeight * 0.04f),
+            radius = sceneWidth * 0.28f,
+        ),
+        radius = sceneWidth * 0.28f,
+        center = Offset(cx + sceneWidth * 0.28f, cy - sceneHeight * 0.04f),
+    )
+
+    // Свободно парящие космические световые частицы в 3D-пространстве
+    val particleCount = 18
+    for (i in 0 until particleCount) {
+        val seed = i * 1.732f
+        val angle = seed * 2.4f - wheelAnglePhase * 0.18f
+        val radialNorm = 0.22f + ((i * 37) % 100) / 100f * 0.72f
+        val px = cx + sin(angle) * (sceneWidth * 0.44f * radialNorm)
+        val py = cy + cos(angle * 0.85f + seed) * (sceneHeight * 0.34f * radialNorm)
+        val sparkAlpha = (0.18f + 0.32f * ((sin(seed + wheelAnglePhase * 0.35f) + 1f) * 0.5f)).coerceIn(0.12f, 0.50f)
+        val sparkColor = when (i % 3) {
+            0 -> activeColor
+            1 -> leftColor
+            else -> rightColor
+        }
+        val sparkRadius = (1.1f + (i % 3) * 0.65f).dp.toPx()
+
+        drawCircle(
+            color = sparkColor.copy(alpha = sparkAlpha * 0.45f),
+            radius = sparkRadius * 2.4f,
+            center = Offset(px, py),
+        )
+        drawCircle(
+            color = Color.White.copy(alpha = sparkAlpha),
+            radius = sparkRadius * 0.75f,
+            center = Offset(px, py),
+        )
+    }
 }
 
 /**
- * Яркие лазерные вспышки (Lens Flares) над и под центральной 3D-карточкой.
- */
-private fun DrawScope.drawCenterFrontLaserFlares(
-    activeColor: Color,
-    sceneWidth: Float,
-    sceneHeight: Float,
-) {
-    if (sceneWidth <= 8f || sceneHeight <= 8f) return
-    val cx = sceneWidth * 0.5f
-    val topFlareCenter = Offset(cx, sceneHeight * 0.34f)
-    val bottomFlareCenter = Offset(cx, sceneHeight * 0.91f)
-
-    // Верхняя вспышка над центральной карточкой
-    drawCircle(
-        brush = Brush.radialGradient(
-            0.0f to Color.White,
-            0.25f to activeColor.copy(alpha = 0.90f),
-            0.65f to activeColor.copy(alpha = 0.28f),
-            1.0f to Color.Transparent,
-            center = topFlareCenter,
-            radius = 26.dp.toPx(),
-        ),
-        radius = 26.dp.toPx(),
-        center = topFlareCenter,
-    )
-    drawLine(
-        brush = Brush.horizontalGradient(
-            0.0f to Color.Transparent,
-            0.35f to activeColor.copy(alpha = 0.90f),
-            0.50f to Color.White,
-            0.65f to activeColor.copy(alpha = 0.90f),
-            1.0f to Color.Transparent,
-            startX = cx - 54.dp.toPx(),
-            endX = cx + 54.dp.toPx(),
-        ),
-        start = Offset(cx - 54.dp.toPx(), topFlareCenter.y),
-        end = Offset(cx + 54.dp.toPx(), topFlareCenter.y),
-        strokeWidth = 2.4.dp.toPx(),
-        cap = StrokeCap.Round,
-    )
-
-    // Нижняя вспышка на пересечении карточки и неоновой рельсы
-    drawCircle(
-        brush = Brush.radialGradient(
-            0.0f to Color.White,
-            0.22f to activeColor.copy(alpha = 0.95f),
-            0.60f to activeColor.copy(alpha = 0.34f),
-            1.0f to Color.Transparent,
-            center = bottomFlareCenter,
-            radius = 32.dp.toPx(),
-        ),
-        radius = 32.dp.toPx(),
-        center = bottomFlareCenter,
-    )
-    drawLine(
-        brush = Brush.horizontalGradient(
-            0.0f to Color.Transparent,
-            0.30f to activeColor.copy(alpha = 0.95f),
-            0.50f to Color.White,
-            0.70f to activeColor.copy(alpha = 0.95f),
-            1.0f to Color.Transparent,
-            startX = cx - 70.dp.toPx(),
-            endX = cx + 70.dp.toPx(),
-        ),
-        start = Offset(cx - 70.dp.toPx(), bottomFlareCenter.y),
-        end = Offset(cx + 70.dp.toPx(), bottomFlareCenter.y),
-        strokeWidth = 3.dp.toPx(),
-        cap = StrokeCap.Round,
-    )
-}
-
-/**
- * Современная высококонтрастная 3D-карточка жанра/настроения в цилиндрической 3D-сцене.
+ * Свободно парящая в 3D-пространстве карточка жанра/настроения с единой базовой формой,
+ * неперекрывающимся внешним неоновым ореолом (bloom) и заметным свободным пространством вокруг.
  */
 @Composable
 private fun Wave3dGenreCardNode(
@@ -923,14 +748,17 @@ private fun Wave3dGenreCardNode(
     isWavePlaying: Boolean,
     isBackHemisphere: Boolean,
     rotationYDeg: Float,
-    scaleX: Float,
-    scaleY: Float,
+    rotationXDeg: Float,
+    uniformScale: Float,
     alpha: Float,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val cardSizeDp = 92.dp
-    val cornerRadiusDp = 22.dp
+    // Базовый размер карточки 72.dp внутри 86.dp контейнера (7.dp запас под свободное внешнее свечение без обрезки)
+    val cardBodySizeDp = 72.dp
+    val glowPaddingDp = 7.dp
+    val outerNodeSizeDp = cardBodySizeDp + glowPaddingDp * 2
+    val cornerRadiusDp = 18.dp
     val currentOnClick by rememberUpdatedState(onClick)
 
     val blurPaint = remember {
@@ -941,228 +769,195 @@ private fun Wave3dGenreCardNode(
 
     Box(
         modifier = modifier
-            .size(cardSizeDp)
+            .size(outerNodeSizeDp)
             .graphicsLayer {
                 this.rotationY = rotationYDeg
-                this.rotationX = lighting.depthZ * 7f
-                this.scaleX = scaleX
-                this.scaleY = scaleY
+                this.rotationX = rotationXDeg
+                this.scaleX = uniformScale
+                this.scaleY = uniformScale
                 this.alpha = alpha
-                this.cameraDistance = 13.0f * density
+                this.cameraDistance = 14.0f * density
             }
-            .clip(RoundedCornerShape(cornerRadiusDp))
             .pointerInput(Unit) {
                 detectTapGestures(onTap = { currentOnClick() })
             },
         contentAlignment = Alignment.Center,
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
+            val pad = glowPaddingDp.toPx()
+            val left = pad
+            val top = pad
+            val right = size.width - pad
+            val bottom = size.height - pad
+            val w = right - left
+            val h = bottom - top
+            val cardTopLeft = Offset(left, top)
+            val cardSize = Size(w, h)
             val cr = CornerRadius(cornerRadiusDp.toPx(), cornerRadiusDp.toPx())
-
-            // 1. Плотная обсидиановая база (#05060E) для максимальной контрастности (карточки никогда не блеклые)
-            drawRoundRect(
-                color = Color(0xFF05060E).copy(alpha = 0.97f),
-                cornerRadius = cr,
-            )
-
-            // 2. Насыщенный современный неоновый градиент с плавным изменением по глубине без скачков на краях
             val depthNorm = ((lighting.depthZ + 1f) * 0.5f).coerceIn(0f, 1f)
-            val topGlowAlpha = if (isCenterFocused) {
-                0.88f
-            } else {
-                (0.50f + 0.28f * depthNorm).coerceIn(0.50f, 0.78f)
-            }
-            val coreGlowAlpha = if (isCenterFocused) {
-                0.74f
-            } else {
-                (0.38f + 0.28f * depthNorm).coerceIn(0.38f, 0.66f)
-            }
 
-            drawRoundRect(
-                brush = Brush.verticalGradient(
-                    0.0f to spec.neonColor.copy(alpha = topGlowAlpha),
-                    0.46f to spec.deepColor.copy(alpha = 0.95f),
-                    1.0f to Color(0xFF060711).copy(alpha = 0.98f),
-                ),
-                cornerRadius = cr,
-            )
-
-            // Яркое внутреннее радиальное ядро подсветки под 3D-иконкой
-            drawRoundRect(
-                brush = Brush.radialGradient(
-                    0.0f to spec.neonColor.copy(alpha = (coreGlowAlpha + lighting.specular * 0.20f).coerceAtMost(0.96f)),
-                    0.62f to spec.deepColor.copy(alpha = 0.58f),
-                    1.0f to Color.Transparent,
-                    center = Offset(w * 0.5f, h * 0.28f),
-                    radius = w * 0.78f,
-                ),
-                cornerRadius = cr,
-            )
-
-            // 3. Современный диагональный стеклянный блик (Cyber-Glass Specular Sheen)
-            drawRoundRect(
-                brush = Brush.linearGradient(
-                    0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.24f else 0.14f),
-                    0.36f to Color.White.copy(alpha = 0.04f),
-                    0.50f to Color.Transparent,
-                    1.0f to spec.neonColor.copy(alpha = 0.16f),
-                    start = Offset(0f, 0f),
-                    end = Offset(w, h),
-                ),
-                cornerRadius = cr,
-            )
-
-            // 4. Внешнее неоновое свечение рамки (Bloom)
+            // 1. Мягкое внешнее неоновое свечение (Bloom) вокруг парящей карточки в воздухе
             drawIntoCanvas { canvas ->
                 blurPaint.color = spec.neonColor
-                    .copy(alpha = if (isCenterFocused) 0.88f else if (isBackHemisphere) 0.45f else 0.62f)
+                    .copy(alpha = if (isCenterFocused) 0.85f else if (isBackHemisphere) 0.35f else 0.58f)
                     .toArgb()
-                blurPaint.strokeWidth = (if (isCenterFocused) 6.dp else 3.5.dp).toPx()
+                blurPaint.strokeWidth = (if (isCenterFocused) 5.5.dp else 3.2.dp).toPx()
                 blurPaint.maskFilter = BlurMaskFilter(
-                    (if (isCenterFocused) 11.dp else 6.dp).toPx(),
+                    (if (isCenterFocused) 9.dp else 5.5.dp).toPx(),
                     BlurMaskFilter.Blur.NORMAL,
                 )
-                val inset = 2.dp.toPx()
                 canvas.nativeCanvas.drawRoundRect(
-                    inset,
-                    inset,
-                    w - inset,
-                    h - inset,
+                    left,
+                    top,
+                    right,
+                    bottom,
                     cornerRadiusDp.toPx(),
                     cornerRadiusDp.toPx(),
                     blurPaint,
                 )
             }
 
-            // 5. Контрастная двойная неоновая рамка со стеклянным бликом
-            val borderStroke = if (isCenterFocused) 2.5.dp.toPx() else 1.8.dp.toPx()
+            // 2. Плотная обсидиановая база (#05060E) одинаковой формы и скругления для всех карточек
+            drawRoundRect(
+                color = Color(0xFF05060E).copy(alpha = 0.96f),
+                topLeft = cardTopLeft,
+                size = cardSize,
+                cornerRadius = cr,
+            )
+
+            // 3. Насыщенный объёмный неоновый градиент карточки
+            val topGlowAlpha = if (isCenterFocused) {
+                0.86f
+            } else {
+                (0.46f + 0.30f * depthNorm).coerceIn(0.46f, 0.76f)
+            }
+            val coreGlowAlpha = if (isCenterFocused) {
+                0.72f
+            } else {
+                (0.34f + 0.30f * depthNorm).coerceIn(0.34f, 0.64f)
+            }
+
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    0.0f to spec.neonColor.copy(alpha = topGlowAlpha),
+                    0.48f to spec.deepColor.copy(alpha = 0.94f),
+                    1.0f to Color(0xFF060711).copy(alpha = 0.98f),
+                    startY = top,
+                    endY = bottom,
+                ),
+                topLeft = cardTopLeft,
+                size = cardSize,
+                cornerRadius = cr,
+            )
+
+            // Радиальное световое ядро под иконкой жанра
+            drawRoundRect(
+                brush = Brush.radialGradient(
+                    0.0f to spec.neonColor.copy(alpha = (coreGlowAlpha + lighting.specular * 0.18f).coerceAtMost(0.95f)),
+                    0.64f to spec.deepColor.copy(alpha = 0.54f),
+                    1.0f to Color.Transparent,
+                    center = Offset(left + w * 0.5f, top + h * 0.30f),
+                    radius = w * 0.76f,
+                ),
+                topLeft = cardTopLeft,
+                size = cardSize,
+                cornerRadius = cr,
+            )
+
+            // 4. Диагональный стеклянный блик (Cyber-Glass Specular Sheen)
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.24f else 0.13f),
+                    0.36f to Color.White.copy(alpha = 0.04f),
+                    0.52f to Color.Transparent,
+                    1.0f to spec.neonColor.copy(alpha = 0.14f),
+                    start = Offset(left, top),
+                    end = Offset(right, bottom),
+                ),
+                topLeft = cardTopLeft,
+                size = cardSize,
+                cornerRadius = cr,
+            )
+
+            // 5. Контрастная неоновая рамка карточки
+            val borderStroke = if (isCenterFocused) 2.2.dp.toPx() else 1.5.dp.toPx()
             drawRoundRect(
                 brush = Brush.verticalGradient(
                     0.0f to if (isCenterFocused) Color.White else spec.neonColor,
-                    0.28f to spec.neonColor,
-                    0.75f to spec.neonColor.copy(alpha = if (isCenterFocused) 0.98f else 0.86f),
+                    0.30f to spec.neonColor,
+                    0.75f to spec.neonColor.copy(alpha = if (isCenterFocused) 0.98f else 0.84f),
                     1.0f to if (isCenterFocused) Color.White else spec.neonColor,
+                    startY = top,
+                    endY = bottom,
                 ),
-                topLeft = Offset(borderStroke * 0.5f, borderStroke * 0.5f),
+                topLeft = Offset(left + borderStroke * 0.5f, top + borderStroke * 0.5f),
                 size = Size(w - borderStroke, h - borderStroke),
                 cornerRadius = cr,
                 style = Stroke(width = borderStroke),
             )
 
-            // Внутренний тонкий глянцевый кант (Modern Inner Bevel)
-            val innerInset = borderStroke + 1.5.dp.toPx()
+            // Внутренний тонкий глянцевый кант
+            val innerInset = borderStroke + 1.2.dp.toPx()
             drawRoundRect(
-                color = Color.White.copy(alpha = if (isCenterFocused) 0.22f else 0.12f),
-                topLeft = Offset(innerInset, innerInset),
+                color = Color.White.copy(alpha = if (isCenterFocused) 0.22f else 0.11f),
+                topLeft = Offset(left + innerInset, top + innerInset),
                 size = Size(w - innerInset * 2f, h - innerInset * 2f),
                 cornerRadius = CornerRadius((cornerRadiusDp - 2.dp).toPx(), (cornerRadiusDp - 2.dp).toPx()),
-                style = Stroke(width = 0.8.dp.toPx()),
+                style = Stroke(width = 0.75.dp.toPx()),
             )
 
-            // 6. Контрастная 3D-иконка жанра в верхней части карточки
+            // 6. Объёмная 3D-иконка жанра в верхней части карточки
             drawWave3dCardIcon(
                 type = spec.iconType,
                 neonColor = spec.neonColor,
                 isCenterFocused = isCenterFocused,
-                center = Offset(w * 0.5f, h * 0.32f),
+                center = Offset(left + w * 0.5f, top + h * 0.31f),
                 iconRadius = w * 0.185f,
             )
 
-            // 7. Индикатор внизу карточки: яркая точка у центральной или активной играющей волны
+            // 7. Точечный световой индикатор активной волны внизу центральной карточки
             if (isCenterFocused || isWavePlaying) {
-                val dotCenter = Offset(w * 0.5f, h * 0.89f)
+                val dotCenter = Offset(left + w * 0.5f, top + h * 0.90f)
                 val dotColor = if (isWavePlaying) Color.White else Color.White.copy(alpha = 0.88f)
                 drawCircle(
                     color = spec.neonColor.copy(alpha = 0.65f),
-                    radius = 6.dp.toPx(),
+                    radius = 5.dp.toPx(),
                     center = dotCenter,
                 )
                 drawCircle(
                     color = dotColor,
-                    radius = 3.0.dp.toPx(),
+                    radius = 2.4.dp.toPx(),
                     center = dotCenter,
                 )
             }
         }
 
-        // Высококонтрастное название жанра/настроения с чёткой тёмной тенью
+        // Название жанра/настроения внутри тела карточки (72x72.dp)
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 5.dp)
-                .padding(top = 45.dp, bottom = if (isCenterFocused || isWavePlaying) 12.dp else 6.dp),
+                .size(cardBodySizeDp)
+                .padding(horizontal = 4.dp)
+                .padding(top = 34.dp, bottom = if (isCenterFocused || isWavePlaying) 8.dp else 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
             Text(
                 text = spec.title,
                 color = Color.White,
-                fontSize = if (isCenterFocused) 12.5.sp else 11.5.sp,
-                lineHeight = 13.2.sp,
+                fontSize = if (isCenterFocused) 10.5.sp else 9.8.sp,
+                lineHeight = 11.2.sp,
                 fontWeight = FontWeight.ExtraBold,
                 textAlign = TextAlign.Center,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 style = TextStyle(
                     shadow = Shadow(
-                        color = Color.Black.copy(alpha = 0.85f),
-                        offset = Offset(0f, 2f),
-                        blurRadius = 6f,
+                        color = Color.Black.copy(alpha = 0.90f),
+                        offset = Offset(0f, 1.5f),
+                        blurRadius = 5f,
                     )
                 ),
                 modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
-}
-
-/**
- * Зеркальное 3D-отражение карточки в глянцевом полу под неоновым кольцом.
- */
-@Composable
-private fun Wave3dCardFloorReflection(
-    spec: Wave3dCardSpec,
-    alpha: Float,
-    rotationYDeg: Float,
-    scaleX: Float,
-    scaleY: Float,
-    modifier: Modifier = Modifier,
-) {
-    val cardSizeDp = 92.dp
-    val cornerRadiusDp = 22.dp
-
-    Box(
-        modifier = modifier
-            .size(cardSizeDp)
-            .graphicsLayer {
-                this.rotationY = rotationYDeg
-                this.scaleX = scaleX
-                this.scaleY = -scaleY // Перевёрнутое по вертикали отражение
-                this.alpha = alpha.coerceIn(0f, 0.36f)
-                this.cameraDistance = 13.0f * density
-            }
-            .clip(RoundedCornerShape(cornerRadiusDp)),
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val cr = CornerRadius(cornerRadiusDp.toPx(), cornerRadiusDp.toPx())
-            drawRoundRect(
-                brush = Brush.verticalGradient(
-                    0.0f to Color.Transparent,
-                    0.40f to spec.deepColor.copy(alpha = 0.42f),
-                    1.0f to spec.neonColor.copy(alpha = 0.68f),
-                ),
-                cornerRadius = cr,
-            )
-            drawRoundRect(
-                brush = Brush.verticalGradient(
-                    0.0f to Color.Transparent,
-                    0.55f to spec.neonColor.copy(alpha = 0.32f),
-                    1.0f to spec.neonColor.copy(alpha = 0.78f),
-                ),
-                cornerRadius = cr,
-                style = Stroke(width = 1.5.dp.toPx()),
             )
         }
     }

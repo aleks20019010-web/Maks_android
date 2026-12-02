@@ -37,6 +37,7 @@ import { EQ_BAND_LABELS, EQ_PRESETS, LocalWebAudioEngine } from './core/localAud
 import { AvatarMode, PlasmaAvatar } from './components/PlasmaAvatar';
 import { MirrorSpectrum } from './components/MirrorSpectrum';
 import { Wave3dRingCarousel } from './components/Wave3dRingCarousel';
+import { CosmicLightningBackground } from './components/CosmicLightningBackground';
 
 type TabId = 'player' | 'library' | 'apk';
 type ConsoleModeId = 'player' | 'core';
@@ -896,9 +897,15 @@ export function App() {
         {activeTab === 'player' && (
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-stretch">
             {/* Левая консоль: переключение «Плеер ↔ Ядро Макса» */}
-            <section className="lg:col-span-6 flex flex-col justify-between rounded-[28px] border border-white/[0.08] bg-[#10121f]/90 p-6 sm:p-7 shadow-2xl shadow-black/50">
+            <section className="relative overflow-hidden lg:col-span-6 flex flex-col justify-between rounded-[28px] border border-white/[0.08] bg-[#04050c] p-6 sm:p-7 shadow-2xl shadow-black/50">
+              <CosmicLightningBackground
+                trackId={currentTrack?.id}
+                genre={currentTrack?.genre}
+                artist={currentTrack?.artist}
+                isPlaying={isPlaying || isSpeaking}
+              />
               {/* Шапка с переключателем Плеер ↔ Ядро Макса */}
-              <div className="flex items-center justify-between gap-3">
+              <div className="relative z-10 flex items-center justify-between gap-3">
                 <div className="inline-flex items-center rounded-xl border border-white/[0.08] bg-[#0b0d17] p-1">
                   <button
                     type="button"
@@ -955,7 +962,7 @@ export function App() {
               </div>
 
               {consoleMode === 'player' ? (
-                <>
+                <div className="relative z-10 flex flex-1 flex-col justify-between">
                   {/* Круговой прецизионный циферблат с плазменной сферой (компактнее и выше) */}
                   <div className="my-2 flex flex-col items-center">
                     <div className="relative h-48 w-48 flex items-center justify-center">
@@ -1107,7 +1114,7 @@ export function App() {
                     </button>
                   </div>
 
-                  {/* 3D-колесо карточек жанров и настроений «Моей волны» (вращение пальцем, неоновые кольца, зеркальное отражение) */}
+                  {/* 3D-колесо карточек жанров и настроений «Моей волны» */}
                   <Wave3dRingCarousel onSelectCommand={executeCommand} />
 
                   {/* Сдвоенная стеклянная панель «Моя волна | Избранное» */}
@@ -1132,10 +1139,10 @@ export function App() {
                       Избранное
                     </button>
                   </div>
-                </>
+                </div>
               ) : (
                 /* Выделенный экран «Ядро Макса» */
-                <div className="my-4 flex flex-1 flex-col items-center justify-between gap-5">
+                <div className="relative z-10 my-4 flex flex-1 flex-col items-center justify-between gap-5">
                   <div className="flex flex-col items-center text-center">
                     <div className="relative h-60 w-60 rounded-full border border-white/10 bg-[radial-gradient(circle,_#161a30_0%,_#090b15_100%)] flex items-center justify-center shadow-[0_0_54px_rgba(139,92,246,0.22)]">
                       <PlasmaAvatar mode={avatarMode} audioLevelRef={audioEnergyRef} onClick={handleBrowserVoice} />
