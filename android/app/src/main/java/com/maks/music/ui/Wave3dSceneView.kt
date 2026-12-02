@@ -61,6 +61,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -323,9 +324,9 @@ internal val ALL_WAVE_3D_CARDS: List<Wave3dCardSpec> = listOf(
  * диффузного света и зеркальных бликов (Phong Specular).
  */
 private class Wave3dSceneEnvironment(
-    val cameraPitchDeg: Float = 30.0f,
+    val cameraPitchDeg: Float = 32.0f,
     val cameraDistanceFactor: Float = 13.0f,
-    val visibleRingSlots: Int = 10,
+    val defaultVisibleRingSlots: Int = 14,
 ) {
     // Позиция главного источника света перед центральной карточкой
     private val keyLightDirX = 0f
@@ -438,34 +439,6 @@ internal fun Wave3dCarouselScene(
     val activeCardIndex = ((centerRoundedSlot % totalCards) + totalCards) % totalCards
     val activeCard = cards[activeCardIndex]
 
-    // Формируем 10 видимых слотов вокруг 360-градусного 3D-цилиндра (-5..+5)
-    val visibleSlots = remember(currentPos) {
-        val baseSlot = currentPos.roundToInt()
-        val list = ArrayList<Projected3dCardSlot>(11)
-        for (k in -5..5) {
-            val virtualSlot = baseSlot + k
-            val offsetFromCenter = virtualSlot - currentPos
-            if (abs(offsetFromCenter) <= 5.0f) {
-                val thetaRad = (offsetFromCenter / sceneEnv.visibleRingSlots.toFloat()) * (2f * PI.toFloat())
-                val idx = ((virtualSlot % totalCards) + totalCards) % totalCards
-                val spec = cards[idx]
-                list.add(
-                    Projected3dCardSlot(
-                        virtualSlot = virtualSlot,
-                        cardIndex = idx,
-                        spec = spec,
-                        slotOffset = offsetFromCenter,
-                        thetaRad = thetaRad,
-                        lighting = sceneEnv.computeLighting(thetaRad),
-                    )
-                )
-            }
-        }
-        // Сортируем по Z-буферу от самых дальних (задняя дуга) к самой ближней центральной карточке
-        list.sortBy { it.lighting.depthZ }
-        list
-    }
-
     // Единый обработчик клика/тапа по любой 3D-карточке:
     // МГНОВЕННО запускает соответствующую карточке волну и плавно доворачивает карточку в центр.
     val activateSlotClick: (Projected3dCardSlot) -> Unit = { clickedSlot ->
@@ -486,169 +459,216 @@ internal fun Wave3dCarouselScene(
         }
     }
     val latestActivateSlotClick by rememberUpdatedState(activateSlotClick)
-    val latestVisibleSlots by rememberUpdatedState(visibleSlots)
 
     BoxWithConstraints(
-        modifier = modifier
-            .pointerInput(totalCards) {
-                val velocityTracker = VelocityTracker()
-                detectHorizontalDragGestures(
-                    onDragStart = {
-                        velocityTracker.resetTracking()
-                        scope.launch { wheelPos.stop() }
-                    },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        velocityTracker.addPosition(change.uptimeMillis, change.position)
-                        // Пальцем влево -> колесо свободно крутится вправо
-                        val sensitivity = 68.dp.toPx().coerceAtLeast(1f)
-                        val nextVal = wheelPos.value - (dragAmount / sensitivity)
-                        val nextSlot = nextVal.roundToInt()
-                        if (nextSlot != lastTickSlot) {
-                            lastTickSlot = nextSlot
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        }
-                        scope.launch {
-                            wheelPos.snapTo(nextVal)
-                        }
-                    },
-                    onDragEnd = {
-                        val vx = velocityTracker.calculateVelocity().x
-                        val sensitivity = 68.dp.toPx().coerceAtLeast(1f)
-                        // Свободное вращение по инерции с низким трением (без запуска музыки при остановке!)
-                        val slotVelocity = (-vx / sensitivity).coerceIn(-38f, 38f)
-                        scope.launch {
-                            if (abs(slotVelocity) > 0.7f) {
-                                val decay = exponentialDecay<Float>(frictionMultiplier = 0.90f)
-                                wheelPos.animateDecay(slotVelocity, decay) {
-                                    val tick = value.roundToInt()
-                                    if (tick != lastTickSlot) {
-                                        lastTickSlot = tick
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    }
-                                }
-                            }
-                            val snappedSlot = wheelPos.value.roundToInt().toFloat()
-                            wheelPos.animateTo(
-                                targetValue = snappedSlot,
-                                animationSpec = spring(
-                                    dampingRatio = 0.82f,
-                                    stiffness = Spring.StiffnessLow,
-                                ),
-                            )
-                        }
-                    },
-                    onDragCancel = {
-                        scope.launch {
-                            val snappedSlot = wheelPos.value.roundToInt().toFloat()
-                            wheelPos.animateTo(
-                                targetValue = snappedSlot,
-                                animationSpec = spring(
-                                    dampingRatio = 0.82f,
-                                    stiffness = Spring.StiffnessLow,
-                                ),
-                            )
-                        }
-                    },
-                )
-            }
-            .pointerInput(totalCards) {
-                // Дополнительный 3D hit-test по экранным координатам сцены для точного выбора любой карточки в 3D-пространстве
-                detectTapGestures { tapOffset ->
-                    val sw = size.width.toFloat()
-                    val sh = size.height.toFloat()
-                    val rx = sw * 0.455f
-                    val cy0 = (-9).dp.toPx()
-                    val ry0 = 36.dp.toPx()
-                    val baseCardHalf = 36.dp.toPx()
-                    val camDist = 3.8f
-
-                    val hit = latestVisibleSlots.asReversed().firstOrNull { slot ->
-                        val sinT = sin(slot.thetaRad)
-                        val cosT = cos(slot.thetaRad)
-                        val perspScale = (camDist - 1f) / (camDist - cosT)
-                        val focusBoost = 1f + 0.08f * (1f - (abs(slot.slotOffset) / 0.85f).coerceIn(0f, 1f))
-                        val uniformScale = perspScale * focusBoost
-                        val projXFactor = 0.76f + 0.24f * perspScale
-                        val projYFactor = 0.84f + 0.16f * perspScale
-                        val cardCx = sw * 0.5f + sinT * rx * projXFactor
-                        val cardCy = sh * 0.5f + cy0 + cosT * ry0 * projYFactor
-                        val halfW = baseCardHalf * uniformScale
-                        val halfH = baseCardHalf * uniformScale
-                        abs(tapOffset.x - cardCx) <= halfW && abs(tapOffset.y - cardCy) <= halfH
-                    }
-                    if (hit != null) {
-                        latestActivateSlotClick(hit)
-                    }
-                }
-            },
+        modifier = modifier,
         contentAlignment = Alignment.Center,
     ) {
         val density = LocalDensity.current
-        val sceneWidthPx = with(density) { maxWidth.toPx() }
-        val sceneHeightPx = with(density) { maxHeight.toPx() }
-        val radiusX = sceneWidthPx * 0.455f
+        val availWidthDp = maxWidth
+        val availHeightDp = maxHeight
+        val sceneWidthPx = with(density) { availWidthDp.toPx() }
+        val sceneHeightPx = with(density) { availHeightDp.toPx() }
 
-        // Истинная 3D-траектория наклонённого колеса с перспективой:
-        // Передняя часть (cosT = +1) ближе к камере и ниже (+27.dp),
-        // задняя часть (cosT = -1) уходит в глубину и выше (-45.dp).
-        val orbitCenterY = with(density) { (-9).dp.toPx() }
-        val orbitRadiusY = with(density) { 36.dp.toPx() }
-        val cameraDist = 3.8f
+        // 3. Адаптивно увеличенный базовый размер карточек (+35..44% относительно прежних 72.dp -> 96..104.dp)
+        val cardBodySizeDp = minOf(
+            availWidthDp * 0.258f,
+            availHeightDp * 0.425f,
+        ).coerceIn(92.dp, 106.dp)
 
-        // 1. Мягкая космическая атмосфера и парящие световые частицы (без колец, дуг, линий, платформ и отражений)
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCosmicFloatingAtmosphere(
-                activeColor = activeCard.neonColor,
-                leftColor = cards[((activeCardIndex - 1 + totalCards) % totalCards)].neonColor,
-                rightColor = cards[((activeCardIndex + 1) % totalCards)].neonColor,
-                wheelAnglePhase = wheelPos.value,
-                sceneWidth = sceneWidthPx,
-                sceneHeight = sceneHeightPx,
-            )
+        // 4. Увеличенное число одновременно видимых карточек в передней и задней полусферах 3D-колеса (14 на смартфонах, 16 на широких экранах)
+        val ringSlotsCount = if (availWidthDp >= 520.dp) 16 else sceneEnv.defaultVisibleRingSlots
+        val halfRingSlots = ringSlotsCount / 2
+
+        val visibleSlots = remember(currentPos, ringSlotsCount) {
+            val baseSlot = currentPos.roundToInt()
+            val list = ArrayList<Projected3dCardSlot>(ringSlotsCount + 1)
+            for (k in -halfRingSlots..halfRingSlots) {
+                val virtualSlot = baseSlot + k
+                val offsetFromCenter = virtualSlot - currentPos
+                // Исключаем дублирование заднего полюса, оставляя ровно ringSlotsCount карточек по кругу 360°
+                if (offsetFromCenter > -halfRingSlots.toFloat() + 0.02f && offsetFromCenter <= halfRingSlots.toFloat()) {
+                    val thetaRad = (offsetFromCenter / ringSlotsCount.toFloat()) * (2f * PI.toFloat())
+                    val idx = ((virtualSlot % totalCards) + totalCards) % totalCards
+                    val spec = cards[idx]
+                    list.add(
+                        Projected3dCardSlot(
+                            virtualSlot = virtualSlot,
+                            cardIndex = idx,
+                            spec = spec,
+                            slotOffset = offsetFromCenter,
+                            thetaRad = thetaRad,
+                            lighting = sceneEnv.computeLighting(thetaRad),
+                        )
+                    )
+                }
+            }
+            // Сортируем по Z-буферу от самых дальних (задняя дуга) к самой ближней центральной карточке
+            list.sortBy { it.lighting.depthZ }
+            list
         }
+        val latestVisibleSlots by rememberUpdatedState(visibleSlots)
 
-        // 2. Единое 3D-колесо свободно парящих карточек, отсортированных по глубине Z (от дальних к передней центральной)
-        visibleSlots.forEach { slot ->
-            key(slot.virtualSlot) {
-                val sinT = sin(slot.thetaRad)
-                val cosT = cos(slot.thetaRad)
-                val depthNorm = ((cosT + 1f) * 0.5f).coerceIn(0f, 1f)
+        // Широкий радиус 3D-колеса без обрезки крайних карточек
+        val edgeGuardPx = with(density) { (cardBodySizeDp * 0.22f).toPx() }
+        val radiusX = (sceneWidthPx * 0.5f - edgeGuardPx).coerceAtLeast(sceneWidthPx * 0.435f)
 
-                // Перспективный масштаб камеры по глубине Z = cos(theta)
-                val perspScale = (cameraDist - 1f) / (cameraDist - cosT)
-                val centerFocusFactor = (1f - (abs(slot.slotOffset) / 0.85f).coerceIn(0f, 1f))
-                val focusBoost = 1f + 0.08f * centerFocusFactor
-                // Одинаковая базовая форма без искажения пропорций (scaleX == scaleY)
-                val uniformScale = perspScale * focusBoost
+        // Истинная 3D-траектория наклонённого колеса с увеличенной вертикальной глубиной:
+        // Передняя часть (cosT = +1) ближе к камере и ниже, задняя часть (cosT = -1) выше и насыщеннее.
+        val orbitCenterY = with(density) { (-8).dp.toPx() }
+        val orbitRadiusY = (sceneHeightPx * 0.215f).coerceIn(
+            with(density) { 42.dp.toPx() },
+            with(density) { 58.dp.toPx() },
+        )
+        // Перспективное уменьшение дальних карточек без уменьшения центральных карточек
+        val cameraDist = 2.65f
+        val baseCardHalfPx = with(density) { (cardBodySizeDp * 0.5f).toPx() }
 
-                // Перспективная 3D -> 2D проекция координат колеса (X_3D, Y_3D, Z_3D)
-                val projXFactor = 0.76f + 0.24f * perspScale
-                val projYFactor = 0.84f + 0.16f * perspScale
-                val xPx = sinT * radiusX * projXFactor
-                val yPx = orbitCenterY + cosT * orbitRadiusY * projYFactor
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(totalCards) {
+                    val velocityTracker = VelocityTracker()
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            velocityTracker.resetTracking()
+                            scope.launch { wheelPos.stop() }
+                        },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                            val sensitivity = 64.dp.toPx().coerceAtLeast(1f)
+                            val nextVal = wheelPos.value - (dragAmount / sensitivity)
+                            val nextSlot = nextVal.roundToInt()
+                            if (nextSlot != lastTickSlot) {
+                                lastTickSlot = nextSlot
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            scope.launch {
+                                wheelPos.snapTo(nextVal)
+                            }
+                        },
+                        onDragEnd = {
+                            val vx = velocityTracker.calculateVelocity().x
+                            val sensitivity = 64.dp.toPx().coerceAtLeast(1f)
+                            val slotVelocity = (-vx / sensitivity).coerceIn(-38f, 38f)
+                            scope.launch {
+                                if (abs(slotVelocity) > 0.7f) {
+                                    val decay = exponentialDecay<Float>(frictionMultiplier = 0.90f)
+                                    wheelPos.animateDecay(slotVelocity, decay) {
+                                        val tick = value.roundToInt()
+                                        if (tick != lastTickSlot) {
+                                            lastTickSlot = tick
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    }
+                                }
+                                val snappedSlot = wheelPos.value.roundToInt().toFloat()
+                                wheelPos.animateTo(
+                                    targetValue = snappedSlot,
+                                    animationSpec = spring(
+                                        dampingRatio = 0.82f,
+                                        stiffness = Spring.StiffnessLow,
+                                    ),
+                                )
+                            }
+                        },
+                        onDragCancel = {
+                            scope.launch {
+                                val snappedSlot = wheelPos.value.roundToInt().toFloat()
+                                wheelPos.animateTo(
+                                    targetValue = snappedSlot,
+                                    animationSpec = spring(
+                                        dampingRatio = 0.82f,
+                                        stiffness = Spring.StiffnessLow,
+                                    ),
+                                )
+                            }
+                        },
+                    )
+                }
+                .pointerInput(totalCards, ringSlotsCount) {
+                    // 3D hit-test по экранным координатам сцены для точного выбора любой карточки в передней и задней части колеса
+                    detectTapGestures { tapOffset ->
+                        val sw = size.width.toFloat()
+                        val sh = size.height.toFloat()
 
-                // Естественный касательный 3D-поворот карточек по окружности колеса
-                val rotY = -sinT * 50f
-                val rotX = cosT * 5.5f
-                val cardAlpha = (0.48f + 0.52f * depthNorm).coerceIn(0.48f, 1f)
-                val isCenter = abs(slot.slotOffset) < 0.36f
-                val isWavePlaying = slot.spec.settings == currentSettings
-
-                Wave3dGenreCardNode(
-                    spec = slot.spec,
-                    lighting = slot.lighting,
-                    isCenterFocused = isCenter,
-                    isWavePlaying = isWavePlaying,
-                    isBackHemisphere = cosT < 0f,
-                    rotationYDeg = rotY,
-                    rotationXDeg = rotX,
-                    uniformScale = uniformScale,
-                    alpha = cardAlpha,
-                    onClick = { activateSlotClick(slot) },
-                    modifier = Modifier
-                        .offset { IntOffset(xPx.roundToInt(), yPx.roundToInt()) },
+                        val hit = latestVisibleSlots.asReversed().firstOrNull { slot ->
+                            val sinT = sin(slot.thetaRad)
+                            val cosT = cos(slot.thetaRad)
+                            val perspScale = (cameraDist - 1f) / (cameraDist - cosT)
+                            val focusBoost = 1f + 0.08f * (1f - (abs(slot.slotOffset) / 0.85f).coerceIn(0f, 1f))
+                            val uniformScale = perspScale * focusBoost
+                            val projXFactor = 0.79f + 0.21f * perspScale
+                            val projYFactor = 0.85f + 0.15f * perspScale
+                            val cardCx = sw * 0.5f + sinT * radiusX * projXFactor
+                            val cardCy = sh * 0.5f + orbitCenterY + cosT * orbitRadiusY * projYFactor
+                            val halfW = baseCardHalfPx * uniformScale
+                            val halfH = baseCardHalfPx * uniformScale
+                            abs(tapOffset.x - cardCx) <= halfW && abs(tapOffset.y - cardCy) <= halfH
+                        }
+                        if (hit != null) {
+                            latestActivateSlotClick(hit)
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            // 1. Мягкая космическая атмосфера и парящие световые частицы
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawCosmicFloatingAtmosphere(
+                    activeColor = activeCard.neonColor,
+                    leftColor = cards[((activeCardIndex - 1 + totalCards) % totalCards)].neonColor,
+                    rightColor = cards[((activeCardIndex + 1) % totalCards)].neonColor,
+                    wheelAnglePhase = wheelPos.value,
+                    sceneWidth = sceneWidthPx,
+                    sceneHeight = sceneHeightPx,
                 )
+            }
+
+            // 2. Единое 3D-колесо свободно парящих крупных карточек (14-16 жанров одновременно), отсортированных по глубине Z
+            visibleSlots.forEach { slot ->
+                key(slot.virtualSlot) {
+                    val sinT = sin(slot.thetaRad)
+                    val cosT = cos(slot.thetaRad)
+                    val depthNorm = ((cosT + 1f) * 0.5f).coerceIn(0f, 1f)
+
+                    // Перспективный масштаб камеры по глубине Z = cos(theta):
+                    // Центральные карточки остаются крупными, дальние карточки задней дуги аккуратно уменьшаются в перспективе
+                    val perspScale = (cameraDist - 1f) / (cameraDist - cosT)
+                    val centerFocusFactor = (1f - (abs(slot.slotOffset) / 0.85f).coerceIn(0f, 1f))
+                    val focusBoost = 1f + 0.08f * centerFocusFactor
+                    val uniformScale = perspScale * focusBoost
+
+                    // Перспективная 3D -> 2D проекция координат колеса (X_3D, Y_3D, Z_3D)
+                    val projXFactor = 0.79f + 0.21f * perspScale
+                    val projYFactor = 0.85f + 0.15f * perspScale
+                    val xPx = sinT * radiusX * projXFactor
+                    val yPx = orbitCenterY + cosT * orbitRadiusY * projYFactor
+
+                    // Естественный касательный 3D-поворот карточек по окружности колеса
+                    val rotY = -sinT * 52f
+                    val rotX = cosT * 6.0f
+                    val cardAlpha = (0.50f + 0.50f * depthNorm).coerceIn(0.50f, 1f)
+                    val isCenter = abs(slot.slotOffset) < 0.36f
+                    val isWavePlaying = slot.spec.settings == currentSettings
+
+                    Wave3dGenreCardNode(
+                        spec = slot.spec,
+                        cardBodySizeDp = cardBodySizeDp,
+                        lighting = slot.lighting,
+                        isCenterFocused = isCenter,
+                        isWavePlaying = isWavePlaying,
+                        isBackHemisphere = cosT < 0f,
+                        rotationYDeg = rotY,
+                        rotationXDeg = rotX,
+                        uniformScale = uniformScale,
+                        alpha = cardAlpha,
+                        onClick = { activateSlotClick(slot) },
+                        modifier = Modifier
+                            .offset { IntOffset(xPx.roundToInt(), yPx.roundToInt()) },
+                    )
+                }
             }
         }
     }
@@ -743,6 +763,7 @@ private fun DrawScope.drawCosmicFloatingAtmosphere(
 @Composable
 private fun Wave3dGenreCardNode(
     spec: Wave3dCardSpec,
+    cardBodySizeDp: Dp,
     lighting: CardLightingResult,
     isCenterFocused: Boolean,
     isWavePlaying: Boolean,
@@ -754,11 +775,10 @@ private fun Wave3dGenreCardNode(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    // Базовый размер карточки 72.dp внутри 86.dp контейнера (7.dp запас под свободное внешнее свечение без обрезки)
-    val cardBodySizeDp = 72.dp
-    val glowPaddingDp = 7.dp
+    // Увеличенный адаптивный размер карточки (92..106.dp, +35..44% к прежним 72.dp) с запасом под неоновый ореол
+    val glowPaddingDp = 8.dp
     val outerNodeSizeDp = cardBodySizeDp + glowPaddingDp * 2
-    val cornerRadiusDp = 18.dp
+    val cornerRadiusDp = (cardBodySizeDp * 0.225f).coerceIn(20.dp, 24.dp)
     val currentOnClick by rememberUpdatedState(onClick)
 
     val blurPaint = remember {
@@ -799,11 +819,11 @@ private fun Wave3dGenreCardNode(
             // 1. Мягкое внешнее неоновое свечение (Bloom) вокруг парящей карточки в воздухе
             drawIntoCanvas { canvas ->
                 blurPaint.color = spec.neonColor
-                    .copy(alpha = if (isCenterFocused) 0.85f else if (isBackHemisphere) 0.35f else 0.58f)
+                    .copy(alpha = if (isCenterFocused) 0.88f else if (isBackHemisphere) 0.38f else 0.62f)
                     .toArgb()
-                blurPaint.strokeWidth = (if (isCenterFocused) 5.5.dp else 3.2.dp).toPx()
+                blurPaint.strokeWidth = (if (isCenterFocused) 6.5.dp else 3.8.dp).toPx()
                 blurPaint.maskFilter = BlurMaskFilter(
-                    (if (isCenterFocused) 9.dp else 5.5.dp).toPx(),
+                    (if (isCenterFocused) 11.dp else 6.5.dp).toPx(),
                     BlurMaskFilter.Blur.NORMAL,
                 )
                 canvas.nativeCanvas.drawRoundRect(
@@ -827,20 +847,20 @@ private fun Wave3dGenreCardNode(
 
             // 3. Насыщенный объёмный неоновый градиент карточки
             val topGlowAlpha = if (isCenterFocused) {
-                0.86f
+                0.88f
             } else {
-                (0.46f + 0.30f * depthNorm).coerceIn(0.46f, 0.76f)
+                (0.48f + 0.30f * depthNorm).coerceIn(0.48f, 0.78f)
             }
             val coreGlowAlpha = if (isCenterFocused) {
-                0.72f
+                0.76f
             } else {
-                (0.34f + 0.30f * depthNorm).coerceIn(0.34f, 0.64f)
+                (0.36f + 0.30f * depthNorm).coerceIn(0.36f, 0.66f)
             }
 
             drawRoundRect(
                 brush = Brush.verticalGradient(
                     0.0f to spec.neonColor.copy(alpha = topGlowAlpha),
-                    0.48f to spec.deepColor.copy(alpha = 0.94f),
+                    0.50f to spec.deepColor.copy(alpha = 0.94f),
                     1.0f to Color(0xFF060711).copy(alpha = 0.98f),
                     startY = top,
                     endY = bottom,
@@ -850,14 +870,14 @@ private fun Wave3dGenreCardNode(
                 cornerRadius = cr,
             )
 
-            // Радиальное световое ядро под иконкой жанра
+            // Радиальное световое ядро под крупной иконкой жанра
             drawRoundRect(
                 brush = Brush.radialGradient(
-                    0.0f to spec.neonColor.copy(alpha = (coreGlowAlpha + lighting.specular * 0.18f).coerceAtMost(0.95f)),
-                    0.64f to spec.deepColor.copy(alpha = 0.54f),
+                    0.0f to spec.neonColor.copy(alpha = (coreGlowAlpha + lighting.specular * 0.18f).coerceAtMost(0.96f)),
+                    0.66f to spec.deepColor.copy(alpha = 0.56f),
                     1.0f to Color.Transparent,
-                    center = Offset(left + w * 0.5f, top + h * 0.30f),
-                    radius = w * 0.76f,
+                    center = Offset(left + w * 0.5f, top + h * 0.32f),
+                    radius = w * 0.80f,
                 ),
                 topLeft = cardTopLeft,
                 size = cardSize,
@@ -867,10 +887,10 @@ private fun Wave3dGenreCardNode(
             // 4. Диагональный стеклянный блик (Cyber-Glass Specular Sheen)
             drawRoundRect(
                 brush = Brush.linearGradient(
-                    0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.24f else 0.13f),
+                    0.0f to Color.White.copy(alpha = if (isCenterFocused) 0.25f else 0.14f),
                     0.36f to Color.White.copy(alpha = 0.04f),
                     0.52f to Color.Transparent,
-                    1.0f to spec.neonColor.copy(alpha = 0.14f),
+                    1.0f to spec.neonColor.copy(alpha = 0.15f),
                     start = Offset(left, top),
                     end = Offset(right, bottom),
                 ),
@@ -880,12 +900,12 @@ private fun Wave3dGenreCardNode(
             )
 
             // 5. Контрастная неоновая рамка карточки
-            val borderStroke = if (isCenterFocused) 2.2.dp.toPx() else 1.5.dp.toPx()
+            val borderStroke = if (isCenterFocused) 2.5.dp.toPx() else 1.7.dp.toPx()
             drawRoundRect(
                 brush = Brush.verticalGradient(
                     0.0f to if (isCenterFocused) Color.White else spec.neonColor,
                     0.30f to spec.neonColor,
-                    0.75f to spec.neonColor.copy(alpha = if (isCenterFocused) 0.98f else 0.84f),
+                    0.75f to spec.neonColor.copy(alpha = if (isCenterFocused) 0.98f else 0.86f),
                     1.0f to if (isCenterFocused) Color.White else spec.neonColor,
                     startY = top,
                     endY = bottom,
@@ -897,64 +917,67 @@ private fun Wave3dGenreCardNode(
             )
 
             // Внутренний тонкий глянцевый кант
-            val innerInset = borderStroke + 1.2.dp.toPx()
+            val innerInset = borderStroke + 1.4.dp.toPx()
             drawRoundRect(
-                color = Color.White.copy(alpha = if (isCenterFocused) 0.22f else 0.11f),
+                color = Color.White.copy(alpha = if (isCenterFocused) 0.24f else 0.12f),
                 topLeft = Offset(left + innerInset, top + innerInset),
                 size = Size(w - innerInset * 2f, h - innerInset * 2f),
                 cornerRadius = CornerRadius((cornerRadiusDp - 2.dp).toPx(), (cornerRadiusDp - 2.dp).toPx()),
-                style = Stroke(width = 0.75.dp.toPx()),
+                style = Stroke(width = 0.85.dp.toPx()),
             )
 
-            // 6. Объёмная 3D-иконка жанра в верхней части карточки
+            // 6. Крупная выразительная 3D-иконка жанра в верхней части карточки (занимает заметную часть карточки)
             drawWave3dCardIcon(
                 type = spec.iconType,
                 neonColor = spec.neonColor,
                 isCenterFocused = isCenterFocused,
-                center = Offset(left + w * 0.5f, top + h * 0.31f),
-                iconRadius = w * 0.185f,
+                center = Offset(left + w * 0.5f, top + h * 0.32f),
+                iconRadius = w * 0.242f,
             )
 
             // 7. Точечный световой индикатор активной волны внизу центральной карточки
             if (isCenterFocused || isWavePlaying) {
-                val dotCenter = Offset(left + w * 0.5f, top + h * 0.90f)
-                val dotColor = if (isWavePlaying) Color.White else Color.White.copy(alpha = 0.88f)
+                val dotCenter = Offset(left + w * 0.5f, top + h * 0.91f)
+                val dotColor = if (isWavePlaying) Color.White else Color.White.copy(alpha = 0.90f)
                 drawCircle(
-                    color = spec.neonColor.copy(alpha = 0.65f),
-                    radius = 5.dp.toPx(),
+                    color = spec.neonColor.copy(alpha = 0.68f),
+                    radius = 5.8.dp.toPx(),
                     center = dotCenter,
                 )
                 drawCircle(
                     color = dotColor,
-                    radius = 2.4.dp.toPx(),
+                    radius = 2.8.dp.toPx(),
                     center = dotCenter,
                 )
             }
         }
 
-        // Название жанра/настроения внутри тела карточки (72x72.dp)
+        // Увеличенный текст названия жанра/настроения внутри тела карточки
         Column(
             modifier = Modifier
                 .size(cardBodySizeDp)
-                .padding(horizontal = 4.dp)
-                .padding(top = 34.dp, bottom = if (isCenterFocused || isWavePlaying) 8.dp else 4.dp),
+                .padding(horizontal = 5.dp)
+                .padding(
+                    top = cardBodySizeDp * 0.49f,
+                    bottom = if (isCenterFocused || isWavePlaying) 9.dp else 5.dp,
+                ),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
             Text(
                 text = spec.title,
                 color = Color.White,
-                fontSize = if (isCenterFocused) 10.5.sp else 9.8.sp,
-                lineHeight = 11.2.sp,
+                fontSize = if (isCenterFocused) 13.5.sp else 12.4.sp,
+                lineHeight = 14.0.sp,
                 fontWeight = FontWeight.ExtraBold,
                 textAlign = TextAlign.Center,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 style = TextStyle(
                     shadow = Shadow(
-                        color = Color.Black.copy(alpha = 0.90f),
-                        offset = Offset(0f, 1.5f),
-                        blurRadius = 5f,
+                        color = Color.Black.copy(alpha = 0.92f),
+                        offset = Offset(0f, 1.8f),
+                        blurRadius = 6f,
                     )
                 ),
                 modifier = Modifier.fillMaxWidth(),

@@ -23,20 +23,26 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -92,6 +98,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -183,348 +190,382 @@ internal fun NowPlayingTab(
     }
     val shownPosMs = if (isDragging) (dragFraction * durMs).toLong() else player.positionMs
 
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .padding(vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween,
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
     ) {
-        // 1. Верхняя панель
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            PlayerCoreModeSwitch(
-                isCoreActive = false,
-                onSelectPlayer = {},
-                onSelectCore = onSwitchToCore,
-            )
+        val availW = maxWidth
+        val availH = maxHeight
+        val isCompactHeight = availH < 660.dp
 
+        // 1. Увеличенная обложка (+38..48% относительно прежнего размера) с адаптацией под экран
+        val artworkSizeDp = minOf(
+            availW * 0.72f,
+            (availH * 0.315f).coerceIn(208.dp, 278.dp),
+        )
+
+        // 2. Адаптивно увеличенные кнопки управления, гармонирующие с крупной обложкой
+        val playOrbSize = (availH * 0.096f).coerceIn(76.dp, 84.dp)
+        val playIconSize = (playOrbSize * 0.475f).coerceIn(36.dp, 40.dp)
+        val skipBtnSize = (availH * 0.068f).coerceIn(52.dp, 58.dp)
+        val skipIconSize = (skipBtnSize * 0.50f).coerceIn(26.dp, 29.dp)
+        val sideBtnSize = (availH * 0.058f).coerceIn(46.dp, 50.dp)
+        val sideIconSize = (sideBtnSize * 0.46f).coerceIn(21.dp, 23.dp)
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(vertical = if (isCompactHeight) 4.dp else 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            // 1. Верхняя панель
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                IconButton(onClick = onOpenSettings, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.Settings,
-                        contentDescription = "Settings",
-                        tint = MaksColors.TextMuted,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                if (player.currentLyrics.isNotEmpty()) {
-                    IconButton(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            showLyrics = !showLyrics
-                        },
-                        modifier = Modifier.size(36.dp),
-                    ) {
+                PlayerCoreModeSwitch(
+                    isCoreActive = false,
+                    onSelectPlayer = {},
+                    onSelectCore = onSwitchToCore,
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(36.dp)) {
                         Icon(
-                            imageVector = Icons.Rounded.Notes,
-                            contentDescription = "Текст песни",
-                            tint = if (showLyrics) accent else MaksColors.TextSecondary,
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "Settings",
+                            tint = MaksColors.TextMuted,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    if (player.currentLyrics.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showLyrics = !showLyrics
+                            },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Notes,
+                                contentDescription = "Текст песни",
+                                tint = if (showLyrics) accent else MaksColors.TextSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    IconButton(onClick = onOpenEq, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = "EQ Studio",
+                            tint = if (player.eqEnabled && (player.eqPresetIndex != 0 || player.bassBoostEnabled)) {
+                                MaksColors.LavenderGlow
+                            } else {
+                                MaksColors.TextSecondary
+                            },
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    IconButton(onClick = onToggleAlwaysListening, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            imageVector = if (alwaysListening) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                            contentDescription = "Голосовой режим",
+                            tint = if (alwaysListening) MaksColors.CyanAccent else MaksColors.TextMuted,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    IconButton(onClick = onShutdownApp, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = "Выключить Макса",
+                            tint = MaksColors.LikeRose,
                             modifier = Modifier.size(20.dp),
                         )
                     }
                 }
-                IconButton(onClick = onOpenEq, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.GraphicEq,
-                        contentDescription = "EQ Studio",
-                        tint = if (player.eqEnabled && (player.eqPresetIndex != 0 || player.bassBoostEnabled)) {
-                            MaksColors.LavenderGlow
-                        } else {
-                            MaksColors.TextSecondary
-                        },
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                IconButton(onClick = onToggleAlwaysListening, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        imageVector = if (alwaysListening) Icons.Rounded.Mic else Icons.Rounded.MicOff,
-                        contentDescription = "Голосовой режим",
-                        tint = if (alwaysListening) MaksColors.CyanAccent else MaksColors.TextMuted,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                IconButton(onClick = onShutdownApp, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.PowerSettingsNew,
-                        contentDescription = "Выключить Макса",
-                        tint = MaksColors.LikeRose,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-        }
-
-        // 2. Верхний блок плеера: обложка + название трека + ползунок + кнопки управления (сдвинуты вверх, без визуализатора)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (showLyrics && player.currentLyrics.isNotEmpty()) {
-                SyncedLyricsPanel(
-                    lyrics = player.currentLyrics,
-                    positionMs = shownPosMs,
-                    accent = accent,
-                    onSeekTo = { ms ->
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSeekTo(ms)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(186.dp),
-                )
-            } else {
-                CircularArtworkDial(
-                    progress = sliderFraction,
-                    isPlaying = player.isPlaying,
-                    accent = accent,
-                    coverArt = player.coverArt,
-                    trackTitle = player.currentTrack?.title,
-                    avatarMode = avatarMode,
-                    avatarAudioLevel = avatarAudioLevel,
-                    onTapOrb = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onPushToTalk()
-                    },
-                    onDoubleTapLike = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onLikeOnly()
-                    },
-                    onSwipeNext = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onNext()
-                    },
-                    onSwipePrev = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onPrev()
-                    },
-                    modifier = Modifier
-                        .widthIn(max = 192.dp)
-                        .fillMaxWidth(0.54f)
-                        .aspectRatio(1f),
-                )
             }
 
-            // Название трека + Кликабельный Артист сразу под обложкой
+            Spacer(Modifier.height(if (isCompactHeight) 2.dp else 4.dp))
+
+            // 2. Верхний блок плеера: увеличенная обложка + название трека + ползунок + крупные кнопки управления
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 3.dp else 5.dp),
             ) {
-                Text(
-                    text = player.currentTrack?.title ?: "Включите Мою волну",
-                    color = MaksColors.TextPrimary,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.2).sp,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .fadingEdgeMarquee()
-                        .basicMarquee(
-                            iterations = Int.MAX_VALUE,
-                            initialDelayMillis = 2200,
-                            velocity = 34.dp,
-                        ),
-                )
-                Spacer(Modifier.height(2.dp))
-                val curTrack = player.currentTrack
-                if (curTrack != null && curTrack.artist.isNotBlank()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
+                if (showLyrics && player.currentLyrics.isNotEmpty()) {
+                    SyncedLyricsPanel(
+                        lyrics = player.currentLyrics,
+                        positionMs = shownPosMs,
+                        accent = accent,
+                        onSeekTo = { ms ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSeekTo(ms)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(artworkSizeDp),
+                    )
+                } else {
+                    CircularArtworkDial(
+                        progress = sliderFraction,
+                        isPlaying = player.isPlaying,
+                        accent = accent,
+                        coverArt = player.coverArt,
+                        trackKey = player.currentTrack?.id ?: player.currentTrack?.title,
+                        trackTitle = player.currentTrack?.title,
+                        avatarMode = avatarMode,
+                        avatarAudioLevel = avatarAudioLevel,
+                        onTapOrb = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onPushToTalk()
+                        },
+                        onDoubleTapLike = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onLikeOnly()
+                        },
+                        onSwipeNext = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onNext()
+                        },
+                        onSwipePrev = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onPrev()
+                        },
+                        modifier = Modifier
+                            .size(artworkSizeDp)
+                            .aspectRatio(1f),
+                    )
+                }
+
+                // Название трека + Кликабельный Артист сразу под обложкой (без перекрытия)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = player.currentTrack?.title ?: "Включите Мою волну",
+                        color = MaksColors.TextPrimary,
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.2).sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
                         modifier = Modifier
                             .fillMaxWidth()
                             .fadingEdgeMarquee()
                             .basicMarquee(
                                 iterations = Int.MAX_VALUE,
-                                initialDelayMillis = 2800,
-                                velocity = 30.dp,
+                                initialDelayMillis = 2200,
+                                velocity = 34.dp,
                             ),
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    val curTrack = player.currentTrack
+                    if (curTrack != null && curTrack.artist.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .fadingEdgeMarquee()
+                                .basicMarquee(
+                                    iterations = Int.MAX_VALUE,
+                                    initialDelayMillis = 2800,
+                                    velocity = 30.dp,
+                                ),
+                        ) {
+                            Text(
+                                text = curTrack.artist,
+                                color = MaksColors.LavenderGlow.copy(alpha = 0.94f),
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onPlayArtist(curTrack.artist)
+                                    }
+                                    .padding(horizontal = 4.dp),
+                            )
+                            if (curTrack.album.isNotBlank()) {
+                                Text(
+                                    text = "· ${curTrack.album}",
+                                    color = MaksColors.TextMuted,
+                                    fontSize = 13.5.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = if (curTrack != null) "Локальный файл" else "Нажмите Play или выберите волну ниже",
+                            color = MaksColors.TextMuted,
+                            fontSize = 13.5.sp,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (!hasAudioPermission || player.libraryCount == 0) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaksColors.SpaceSurface.copy(alpha = 0.85f))
+                            .border(1.dp, GlassSpecularBorder, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = curTrack.artist,
-                            color = MaksColors.LavenderGlow.copy(alpha = 0.92f),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
+                            text = if (!hasAudioPermission) "Нет доступа к музыке" else "Треки не найдены",
+                            color = MaksColors.TextSecondary,
+                            fontSize = 12.sp,
                             maxLines = 1,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onPlayArtist(curTrack.artist)
-                                }
-                                .padding(horizontal = 4.dp),
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
-                        if (curTrack.album.isNotBlank()) {
-                            Text(
-                                text = "· ${curTrack.album}",
-                                color = MaksColors.TextMuted,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                            )
+                        if (!hasAudioPermission) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaksColors.VioletAccent)
+                                    .clickable { onRequestAudioPermission() }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                Text("Разрешить", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
-                    }
-                } else {
-                    Text(
-                        text = if (curTrack != null) "Локальный файл" else "Нажмите Play или выберите волну ниже",
-                        color = MaksColors.TextMuted,
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            if (!hasAudioPermission || player.libraryCount == 0) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaksColors.SpaceSurface.copy(alpha = 0.85f))
-                        .border(1.dp, GlassSpecularBorder, RoundedCornerShape(14.dp))
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = if (!hasAudioPermission) "Нет доступа к музыке" else "Треки не найдены",
-                        color = MaksColors.TextSecondary,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (!hasAudioPermission) {
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(MaksColors.VioletAccent)
-                                .clickable { onRequestAudioPermission() }
+                                .background(MaksColors.SpaceSurfaceElevated)
+                                .border(1.dp, GlassSpecularBorder, RoundedCornerShape(10.dp))
+                                .clickable { onPickMusicFolder() }
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                         ) {
-                            Text("Разрешить", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Папка", color = MaksColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         }
                     }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MaksColors.SpaceSurfaceElevated)
-                            .border(1.dp, GlassSpecularBorder, RoundedCornerShape(10.dp))
-                            .clickable { onPickMusicFolder() }
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                }
+
+                // Компактный ползунок перемотки
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    SlimNeonSeekBar(
+                        fraction = sliderFraction,
+                        accent = accent,
+                        onDragFraction = { frac ->
+                            isDragging = true
+                            dragFraction = frac
+                        },
+                        onCommitFraction = { frac ->
+                            isDragging = false
+                            onSeekTo((frac * durMs).toLong())
+                        },
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text("Папка", color = MaksColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text(formatTime(shownPosMs), color = MaksColors.TextMuted, fontSize = 11.5.sp)
+                        Text(formatTime(player.durationMs), color = MaksColors.TextMuted, fontSize = 11.5.sp)
                     }
                 }
-            }
 
-            // Компактный ползунок перемотки (визуализатор убран)
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                SlimNeonSeekBar(
-                    fraction = sliderFraction,
-                    accent = accent,
-                    onDragFraction = { frac ->
-                        isDragging = true
-                        dragFraction = frac
-                    },
-                    onCommitFraction = { frac ->
-                        isDragging = false
-                        onSeekTo((frac * durMs).toLong())
-                    },
-                )
-
+                // Увеличенные кнопки управления воспроизведением
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(formatTime(shownPosMs), color = MaksColors.TextMuted, fontSize = 11.sp)
-                    Text(formatTime(player.durationMs), color = MaksColors.TextMuted, fontSize = 11.sp)
+                    HardwareCircleButton(
+                        icon = Icons.Rounded.ThumbDownOffAlt,
+                        contentDescription = "Не нравится",
+                        size = sideBtnSize,
+                        iconSize = sideIconSize,
+                        active = false,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onDislike()
+                        },
+                    )
+                    HardwareCircleButton(
+                        icon = Icons.Rounded.SkipPrevious,
+                        contentDescription = "Предыдущий",
+                        size = skipBtnSize,
+                        iconSize = skipIconSize,
+                        active = false,
+                        onClick = onPrev,
+                    )
+                    PlayPauseGlowOrb(
+                        isPlaying = player.isPlaying,
+                        accent = accent,
+                        size = playOrbSize,
+                        iconSize = playIconSize,
+                        onClick = onTogglePlayPause,
+                    )
+                    HardwareCircleButton(
+                        icon = Icons.Rounded.SkipNext,
+                        contentDescription = "Следующий",
+                        size = skipBtnSize,
+                        iconSize = skipIconSize,
+                        active = false,
+                        onClick = onNext,
+                    )
+                    AnimatedLikeButton(
+                        isLiked = player.isCurrentLiked,
+                        size = sideBtnSize,
+                        iconSize = sideIconSize,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleLike()
+                        },
+                    )
                 }
             }
 
-            // Кнопки управления воспроизведением сдвинуты вверх сразу под ползунок
-            Row(
+            // Минимальный контролируемый отступ, объединяющий блок управления и 3D-карусель в единую композицию без пустоты
+            Spacer(Modifier.height(if (isCompactHeight) 2.dp else 4.dp))
+
+            // 3. Расширенная область 3D-карусели жанров «Моей волны» (занимает свободное вертикальное пространство)
+            Wave3dCarouselScene(
+                currentSettings = player.waveSettings,
+                onSelectSettings = { newSettings ->
+                    onApplyWaveSettings(newSettings)
+                },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 2.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
+                    .weight(1f)
+                    .heightIn(min = 212.dp, max = 330.dp),
+            )
+
+            Spacer(Modifier.height(if (isCompactHeight) 2.dp else 4.dp))
+
+            // 4. Сохранённые нижние панели: плашка «Далее: …» + сдвоенная панель «Моя волна | Избранное»
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                HardwareCircleButton(
-                    icon = Icons.Rounded.ThumbDownOffAlt,
-                    contentDescription = "Не нравится",
-                    size = 44.dp,
-                    iconSize = 20.dp,
-                    active = false,
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onDislike()
-                    },
-                )
-                HardwareCircleButton(
-                    icon = Icons.Rounded.SkipPrevious,
-                    contentDescription = "Предыдущий",
-                    size = 48.dp,
-                    iconSize = 24.dp,
-                    active = false,
-                    onClick = onPrev,
-                )
-                PlayPauseGlowOrb(
-                    isPlaying = player.isPlaying,
-                    accent = accent,
-                    onClick = onTogglePlayPause,
-                )
-                HardwareCircleButton(
-                    icon = Icons.Rounded.SkipNext,
-                    contentDescription = "Следующий",
-                    size = 48.dp,
-                    iconSize = 24.dp,
-                    active = false,
-                    onClick = onNext,
-                )
-                AnimatedLikeButton(
-                    isLiked = player.isCurrentLiked,
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onToggleLike()
-                    },
-                )
-            }
-        }
-
-        // 3. 3D-колесо выбора «Моей волны» (SceneView 3D Ring Carousel с неоновой орбитой и отражением)
-        Wave3dCarouselScene(
-            currentSettings = player.waveSettings,
-            onSelectSettings = { newSettings ->
-                onApplyWaveSettings(newSettings)
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(192.dp),
-        )
-
-        // 4. Плашка «Далее: …» + нижняя сдвоенная панель «Моя волна | Избранное»
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
             val nextTrack = player.queue.getOrNull(player.currentIndex + 1)
             if (nextTrack != null) {
                 Row(
@@ -629,6 +670,7 @@ internal fun NowPlayingTab(
                     )
                 }
             }
+        }
         }
     }
 
@@ -877,6 +919,8 @@ private fun WaveChoiceChip(
 private fun AnimatedLikeButton(
     isLiked: Boolean,
     onClick: () -> Unit,
+    size: Dp = 48.dp,
+    iconSize: Dp = 22.dp,
 ) {
     val heartScale = remember { Animatable(1f) }
     val ringProgress = remember { Animatable(0f) }
@@ -897,13 +941,13 @@ private fun AnimatedLikeButton(
     }
 
     Box(
-        modifier = Modifier.size(44.dp),
+        modifier = Modifier.size(size),
         contentAlignment = Alignment.Center,
     ) {
         if (ringProgress.value > 0.01f) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val p = ringProgress.value
-                val radius = (size.minDimension * 0.22f) + (size.minDimension * 0.30f * p)
+                val radius = (this.size.minDimension * 0.22f) + (this.size.minDimension * 0.30f * p)
                 drawCircle(
                     color = MaksColors.LikeRose.copy(alpha = (1f - p) * 0.65f),
                     radius = radius,
@@ -914,7 +958,7 @@ private fun AnimatedLikeButton(
         IconButton(
             onClick = onClick,
             modifier = Modifier
-                .size(44.dp)
+                .size(size)
                 .clip(CircleShape)
                 .background(MaksColors.SpaceSurface)
                 .border(1.dp, if (isLiked) MaksColors.LikeRose.copy(alpha = 0.45f) else MaksColors.SpaceBorder, CircleShape),
@@ -924,7 +968,7 @@ private fun AnimatedLikeButton(
                 contentDescription = "Нравится",
                 tint = if (isLiked) MaksColors.LikeRose else MaksColors.TextSecondary,
                 modifier = Modifier
-                    .size(20.dp)
+                    .size(iconSize)
                     .scale(heartScale.value),
             )
         }
@@ -937,6 +981,7 @@ private fun CircularArtworkDial(
     isPlaying: Boolean,
     accent: Color,
     coverArt: Bitmap?,
+    trackKey: String?,
     trackTitle: String?,
     avatarMode: AvatarMode,
     avatarAudioLevel: Float,
@@ -962,13 +1007,36 @@ private fun CircularArtworkDial(
     }
 
     val artworkScale by animateFloatAsState(
-        targetValue = if (isPlaying) 1.0f else 0.88f,
+        targetValue = if (isPlaying) 1.0f else 0.92f,
         animationSpec = spring(
             dampingRatio = 0.65f,
             stiffness = Spring.StiffnessLow,
         ),
         label = "artwork_breathing_scale",
     )
+
+    // Плавное появление новой увеличенной обложки при смене трека
+    val trackAppearScale = remember { Animatable(1f) }
+    val trackAppearAlpha = remember { Animatable(1f) }
+    LaunchedEffect(trackKey, coverArt) {
+        launch {
+            trackAppearScale.snapTo(0.86f)
+            trackAppearScale.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.72f,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            )
+        }
+        launch {
+            trackAppearAlpha.snapTo(0.28f)
+            trackAppearAlpha.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 320),
+            )
+        }
+    }
 
     val glowAlpha by animateFloatAsState(
         targetValue = if (isPlaying) 1.0f else 0.35f,
@@ -1011,14 +1079,14 @@ private fun CircularArtworkDial(
             val cy = size.height * 0.5f
             val center = Offset(cx, cy)
 
-            val outerTickR = minDim * 0.485f
-            val innerTickR = minDim * 0.462f
-            val ringR = minDim * 0.422f
+            val outerTickR = minDim * 0.490f
+            val innerTickR = minDim * 0.468f
+            val ringR = minDim * 0.436f
 
             drawCircle(
                 brush = Brush.radialGradient(
-                    0.50f to accent.copy(alpha = 0.24f * glowAlpha),
-                    0.78f to MaksColors.VioletAccent.copy(alpha = 0.12f * glowAlpha),
+                    0.50f to accent.copy(alpha = 0.26f * glowAlpha),
+                    0.78f to MaksColors.VioletAccent.copy(alpha = 0.14f * glowAlpha),
                     1.0f to Color.Transparent,
                     center = center,
                     radius = minDim * 0.498f,
@@ -1100,15 +1168,16 @@ private fun CircularArtworkDial(
         Box(
             modifier = Modifier
                 .offset { IntOffset((animatedOffsetX * 0.45f).roundToInt(), 0) }
-                .scale(artworkScale)
-                .fillMaxSize(0.75f)
+                .scale(artworkScale * trackAppearScale.value)
+                .graphicsLayer { alpha = trackAppearAlpha.value }
+                .fillMaxSize(0.80f)
                 .clip(CircleShape)
                 .background(
                     Brush.radialGradient(
                         listOf(Color(0xFF14182B), Color(0xFF0A0C16))
                     )
                 )
-                .border(1.dp, GlassSpecularBorder, CircleShape)
+                .border(1.2.dp, GlassSpecularBorder, CircleShape)
                 .pointerInput(coverArt != null) {
                     detectTapGestures(
                         onDoubleTap = {

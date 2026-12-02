@@ -962,10 +962,10 @@ export function App() {
               </div>
 
               {consoleMode === 'player' ? (
-                <div className="relative z-10 flex flex-1 flex-col justify-between">
-                  {/* Круговой прецизионный циферблат с плазменной сферой (компактнее и выше) */}
-                  <div className="my-2 flex flex-col items-center">
-                    <div className="relative h-48 w-48 flex items-center justify-center">
+                <div className="relative z-10 flex flex-1 flex-col justify-between gap-2">
+                  {/* 1. Увеличенная центральная обложка (+40%) с круговой рамкой, индикатором прогресса и плавным появлением */}
+                  <div className="mt-1 flex flex-col items-center">
+                    <div className="relative h-60 w-60 sm:h-64 sm:w-64 flex items-center justify-center">
                       <svg viewBox="0 0 256 256" className="absolute inset-0 h-full w-full pointer-events-none">
                         <defs>
                           <linearGradient id="dialGrad" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -988,8 +988,8 @@ export function App() {
                               y1={128 + Math.sin(rad) * r1}
                               x2={128 + Math.cos(rad) * r2}
                               y2={128 + Math.sin(rad) * r2}
-                              stroke={isMajor ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.09)'}
-                              strokeWidth={isMajor ? 1.4 : 1}
+                              stroke={isMajor ? 'rgba(255,255,255,0.24)' : 'rgba(255,255,255,0.10)'}
+                              strokeWidth={isMajor ? 1.5 : 1}
                               strokeLinecap="round"
                             />
                           );
@@ -1010,7 +1010,7 @@ export function App() {
                           r={dialRadius}
                           fill="none"
                           stroke="url(#dialGrad)"
-                          strokeWidth="3.4"
+                          strokeWidth="3.6"
                           strokeLinecap="round"
                           strokeDasharray={dialCircumference}
                           strokeDashoffset={dialOffset}
@@ -1019,21 +1019,24 @@ export function App() {
                         {/* Светящаяся точка прогресса */}
                         {progressFraction > 0.005 && (
                           <>
-                            <circle cx={tipX} cy={tipY} r="9" fill="rgba(79,209,255,0.28)" />
-                            <circle cx={tipX} cy={tipY} r="3.8" fill="#ffffff" />
+                            <circle cx={tipX} cy={tipY} r="9" fill="rgba(79,209,255,0.32)" />
+                            <circle cx={tipX} cy={tipY} r="4" fill="#ffffff" />
                           </>
                         )}
                       </svg>
 
-                      <div className="relative h-36 w-36 rounded-full border border-white/10 bg-[radial-gradient(circle,_#14182b_0%,_#0a0c16_100%)] flex items-center justify-center shadow-inner">
+                      <div
+                        key={currentTrack?.id ?? 'default-orb'}
+                        className="relative h-48 w-48 sm:h-52 sm:w-52 rounded-full border border-white/15 bg-[radial-gradient(circle,_#14182b_0%,_#0a0c16_100%)] flex items-center justify-center shadow-inner transition-all duration-300 ease-out"
+                      >
                         <PlasmaAvatar mode={avatarMode} audioLevelRef={audioEnergyRef} onClick={handleBrowserVoice} />
                       </div>
                     </div>
                   </div>
 
-                  {/* Название трека сдвинуто вверх сразу под обложку */}
+                  {/* Название трека сразу под обложкой (без перекрытия) */}
                   <div className="text-center">
-                    <h1 className="text-xl font-bold tracking-tight text-[#f5f7ff] truncate">
+                    <h1 className="text-[21px] font-bold tracking-tight text-[#f5f7ff] truncate">
                       {currentTrack ? currentTrack.title : 'Включите Мою волну'}
                     </h1>
                     <p className="mt-0.5 text-sm text-[#a78bfa] truncate">
@@ -1048,8 +1051,8 @@ export function App() {
                     </p>
                   </div>
 
-                  {/* Тонкий неоновый ползунок (визуализатор убран) */}
-                  <div className="mt-2.5 space-y-1">
+                  {/* Тонкий неоновый ползунок */}
+                  <div className="mt-1 space-y-1">
                     <input
                       type="range"
                       min={0}
@@ -1060,51 +1063,51 @@ export function App() {
                       aria-label="Позиция трека"
                       className="w-full h-1.5 rounded-full accent-[#8b5cf6] cursor-pointer"
                     />
-                    <div className="flex items-center justify-between font-mono-tabular text-[11px] text-[#77809e]">
+                    <div className="flex items-center justify-between font-mono-tabular text-[11.5px] text-[#77809e]">
                       <span>{formatClock(positionSec)}</span>
                       <span>{formatClock(durationSec)}</span>
                     </div>
                   </div>
 
-                  {/* Кнопки управления плеером сдвинуты вверх: Дизлайк | Назад | Play/Pause | Вперёд | Лайк */}
-                  <div className="mt-2 flex items-center justify-evenly px-2">
+                  {/* 2. Увеличенные кнопки управления плеером: Дизлайк | Назад | Play/Pause | Вперёд | Лайк */}
+                  <div className="mt-1 flex items-center justify-evenly px-1">
                     <button
                       type="button"
                       onClick={handleDislikeCurrent}
                       aria-label="Не нравится"
-                      className="flex h-11 w-11 items-center justify-center rounded-full border border-white/[0.08] bg-[#141726] text-[#77809e] hover:text-amber-300 transition-colors cursor-pointer"
+                      className="flex h-12 w-12 items-center justify-center rounded-full border border-white/[0.08] bg-[#141726] text-[#77809e] hover:text-amber-300 active:scale-95 transition-all cursor-pointer"
                     >
-                      <ThumbsDown className="h-4 w-4" />
+                      <ThumbsDown className="h-5 w-5" />
                     </button>
                     <button
                       type="button"
                       onClick={handlePrev}
                       aria-label="Предыдущий трек"
-                      className="flex h-12 w-12 items-center justify-center rounded-full border border-white/[0.08] bg-[#141726] text-[#f5f7ff] hover:border-white/20 transition-colors cursor-pointer"
+                      className="flex h-14 w-14 items-center justify-center rounded-full border border-white/[0.08] bg-[#141726] text-[#f5f7ff] hover:border-white/20 active:scale-95 transition-all cursor-pointer"
                     >
-                      <SkipBack className="h-5 w-5" />
+                      <SkipBack className="h-6 w-6" />
                     </button>
                     <button
                       type="button"
                       onClick={handleTogglePlay}
                       aria-label={isPlaying ? 'Пауза' : 'Играть'}
-                      className="relative flex h-[68px] w-[68px] items-center justify-center rounded-full bg-[radial-gradient(circle,_#282747_0%,_#15172b_100%)] text-white ring-2 ring-[#8b5cf6] shadow-[0_0_28px_rgba(139,92,246,0.52)] hover:scale-[1.03] active:scale-[0.98] transition-transform cursor-pointer"
+                      className="relative flex h-20 w-20 items-center justify-center rounded-full bg-[radial-gradient(circle,_#282747_0%,_#15172b_100%)] text-white ring-2 ring-[#8b5cf6] shadow-[0_0_32px_rgba(139,92,246,0.58)] hover:scale-[1.03] active:scale-[0.95] transition-transform cursor-pointer"
                     >
-                      {isPlaying ? <Pause className="h-7 w-7 fill-white" /> : <Play className="h-7 w-7 fill-white ml-0.5" />}
+                      {isPlaying ? <Pause className="h-8 w-8 fill-white" /> : <Play className="h-8 w-8 fill-white ml-0.5" />}
                     </button>
                     <button
                       type="button"
                       onClick={() => handleNext(true)}
                       aria-label="Следующий трек"
-                      className="flex h-12 w-12 items-center justify-center rounded-full border border-white/[0.08] bg-[#141726] text-[#f5f7ff] hover:border-white/20 transition-colors cursor-pointer"
+                      className="flex h-14 w-14 items-center justify-center rounded-full border border-white/[0.08] bg-[#141726] text-[#f5f7ff] hover:border-white/20 active:scale-95 transition-all cursor-pointer"
                     >
-                      <SkipForward className="h-5 w-5" />
+                      <SkipForward className="h-6 w-6" />
                     </button>
                     <button
                       type="button"
                       onClick={() => currentTrack && handleToggleLikeTrack(currentTrack)}
                       aria-label="Нравится"
-                      className={`flex h-11 w-11 items-center justify-center rounded-full border transition-colors cursor-pointer ${
+                      className={`flex h-12 w-12 items-center justify-center rounded-full border active:scale-95 transition-all cursor-pointer ${
                         isCurrentLiked
                           ? 'border-rose-400/50 bg-[#141726] text-rose-400'
                           : 'border-white/[0.08] bg-[#141726] text-[#c5cce2] hover:text-rose-300'
@@ -1114,30 +1117,40 @@ export function App() {
                     </button>
                   </div>
 
-                  {/* 3D-колесо карточек жанров и настроений «Моей волны» */}
+                  {/* 3. Расширенное 3D-колесо крупных карточек жанров и настроений «Моей волны» */}
                   <Wave3dRingCarousel onSelectCommand={executeCommand} />
 
-                  {/* Сдвоенная стеклянная панель «Моя волна | Избранное» */}
-                  <div className="mt-3 grid grid-cols-2 divide-x divide-white/[0.08] overflow-hidden rounded-2xl border border-white/[0.08] bg-[#131624]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPanelTab('wave');
-                        startQueue(buildSmartWave(), 'Моя волна');
-                      }}
-                      className="flex items-center justify-center gap-2 py-3 text-xs font-medium text-[#f5f7ff] hover:bg-white/[0.04] transition-colors cursor-pointer"
-                    >
-                      <Sparkles className="h-4 w-4 text-[#a78bfa]" />
-                      {modeLabel}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => executeCommand('включи мои лайки')}
-                      className="flex items-center justify-center gap-2 py-3 text-xs font-medium text-[#f5f7ff] hover:bg-white/[0.04] transition-colors cursor-pointer"
-                    >
-                      <Heart className="h-4 w-4 text-rose-400 fill-rose-400" />
-                      Избранное
-                    </button>
+                  {/* 4. Сохранённые нижние панели: блок «Далее» + сдвоенная панель «Моя волна | Избранное» */}
+                  <div className="space-y-1.5">
+                    {queue.length > 1 && (
+                      <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#111320]/75 px-3 py-1.5 text-[11.5px]">
+                        <span className="font-medium text-[#77809e] shrink-0">Далее:</span>
+                        <span className="truncate text-[#c5cce2]">
+                          {queue[(queueIdx + 1) % queue.length].artist} — {queue[(queueIdx + 1) % queue.length].title}
+                        </span>
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 divide-x divide-white/[0.08] overflow-hidden rounded-2xl border border-white/[0.08] bg-[#131624]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPanelTab('wave');
+                          startQueue(buildSmartWave(), 'Моя волна');
+                        }}
+                        className="flex items-center justify-center gap-2 py-3 text-xs font-medium text-[#f5f7ff] hover:bg-white/[0.04] transition-colors cursor-pointer"
+                      >
+                        <Sparkles className="h-4 w-4 text-[#a78bfa]" />
+                        {modeLabel}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => executeCommand('включи мои лайки')}
+                        className="flex items-center justify-center gap-2 py-3 text-xs font-medium text-[#f5f7ff] hover:bg-white/[0.04] transition-colors cursor-pointer"
+                      >
+                        <Heart className="h-4 w-4 text-rose-400 fill-rose-400" />
+                        Избранное
+                      </button>
+                    </div>
                   </div>
                 </div>
               ) : (

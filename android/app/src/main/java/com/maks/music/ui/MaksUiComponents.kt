@@ -1,8 +1,12 @@
 package com.maks.music.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,9 +26,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -44,9 +51,18 @@ internal fun HardwareCircleButton(
     active: Boolean,
     onClick: () -> Unit,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.92f else 1f,
+        animationSpec = spring(stiffness = 600f),
+        label = "hardware_btn_press_scale",
+    )
+
     Box(
         modifier = Modifier
             .size(size)
+            .scale(pressScale)
             .clip(CircleShape)
             .background(
                 if (active) MaksColors.VioletAccent.copy(alpha = 0.22f)
@@ -57,7 +73,11 @@ internal fun HardwareCircleButton(
                 color = if (active) MaksColors.LavenderGlow.copy(alpha = 0.65f) else MaksColors.SpaceBorder,
                 shape = CircleShape,
             )
-            .clickable { onClick() },
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -74,12 +94,23 @@ internal fun PlayPauseGlowOrb(
     isPlaying: Boolean,
     accent: Color,
     onClick: () -> Unit,
+    size: Dp = 80.dp,
+    iconSize: Dp = 38.dp,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.93f else 1f,
+        animationSpec = spring(stiffness = 550f),
+        label = "play_orb_press_scale",
+    )
+
     Box(
         modifier = Modifier
-            .size(72.dp)
+            .size(size)
+            .scale(pressScale)
             .shadow(
-                elevation = 24.dp,
+                elevation = 26.dp,
                 shape = CircleShape,
                 ambientColor = MaksColors.VioletAccent,
                 spotColor = MaksColors.VioletAccent,
@@ -91,20 +122,24 @@ internal fun PlayPauseGlowOrb(
                 )
             )
             .border(
-                width = 2.2.dp,
+                width = 2.4.dp,
                 brush = Brush.linearGradient(
                     listOf(MaksColors.LavenderGlow, MaksColors.VioletAccent, accent)
                 ),
                 shape = CircleShape,
             )
-            .clickable { onClick() },
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
             contentDescription = if (isPlaying) "Пауза" else "Играть",
             tint = Color.White,
-            modifier = Modifier.size(34.dp),
+            modifier = Modifier.size(iconSize),
         )
     }
 }

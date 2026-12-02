@@ -6,7 +6,7 @@ export interface Wave3dWebPreset {
   command: string;
   neonColor: string;
   deepColor: string;
-  icon: 'star' | 'guitar' | 'note' | 'leaf' | 'wind' | 'bolt' | 'heart' | 'vinyl' | 'flame' | 'mic';
+  icon: 'star' | 'guitar' | 'note' | 'leaf' | 'wind' | 'bolt' | 'heart' | 'vinyl' | 'flame' | 'mic' | 'spark';
 }
 
 export const WAVE_3D_WEB_PRESETS: Wave3dWebPreset[] = [
@@ -14,32 +14,32 @@ export const WAVE_3D_WEB_PRESETS: Wave3dWebPreset[] = [
     id: 'pop_main',
     title: 'Это поп!',
     command: 'включи поп',
-    neonColor: '#ff2a95',
-    deepColor: '#4b0930',
+    neonColor: '#ff249b',
+    deepColor: '#700845',
     icon: 'star',
   },
   {
     id: 'ru_rock',
     title: 'Русский\nрок',
     command: 'включи русский рок',
-    neonColor: '#ff7a18',
-    deepColor: '#4a1e05',
+    neonColor: '#ff7a12',
+    deepColor: '#6e2903',
     icon: 'guitar',
   },
   {
     id: 'calm_easy',
     title: 'Лёгкая\nмузыка',
     command: 'включи спокойную музыку',
-    neonColor: '#14e0b0',
-    deepColor: '#063b32',
+    neonColor: '#00f5b8',
+    deepColor: '#045443',
     icon: 'leaf',
   },
   {
     id: 'ru_only',
     title: 'Только\nна русском',
     command: 'включи русскую волну',
-    neonColor: '#ff2e55',
-    deepColor: '#4d0818',
+    neonColor: '#ff2452',
+    deepColor: '#6e061e',
     icon: 'mic',
   },
   {
@@ -47,63 +47,127 @@ export const WAVE_3D_WEB_PRESETS: Wave3dWebPreset[] = [
     title: 'Давно\nне слушал',
     command: 'включи мою волну',
     neonColor: '#00e5ff',
-    deepColor: '#053947',
+    deepColor: '#044e63',
     icon: 'vinyl',
   },
   {
     id: 'favorites_all',
     title: 'Любимое',
     command: 'включи мои лайки',
-    neonColor: '#ff3366',
-    deepColor: '#4c081d',
+    neonColor: '#ff2e63',
+    deepColor: '#6b0726',
     icon: 'heart',
+  },
+  {
+    id: 'my_wave_default',
+    title: 'Моя волна',
+    command: 'включи мою волну',
+    neonColor: '#c84bff',
+    deepColor: '#470b6b',
+    icon: 'spark',
   },
   {
     id: 'heavy_metal',
     title: 'Тяжёлый\nзвук',
     command: 'включи метал',
-    neonColor: '#b324ff',
-    deepColor: '#2d0745',
+    neonColor: '#b92bff',
+    deepColor: '#3e0661',
     icon: 'bolt',
   },
   {
     id: 'electronic_all',
     title: 'Электроника',
     command: 'включи электронику',
-    neonColor: '#00d4ff',
-    deepColor: '#053347',
+    neonColor: '#00dcff',
+    deepColor: '#044663',
     icon: 'bolt',
   },
   {
     id: 'ru_rap',
     title: 'Русский\nрэп',
     command: 'включи русский рэп',
-    neonColor: '#d946ef',
-    deepColor: '#3e0a47',
+    neonColor: '#e03bff',
+    deepColor: '#560a66',
     icon: 'mic',
+  },
+  {
+    id: 'ru_pop_joy',
+    title: 'Русский\nпоп',
+    command: 'включи поп',
+    neonColor: '#ff3366',
+    deepColor: '#660a24',
+    icon: 'star',
   },
   {
     id: 'energetic_ru_rock',
     title: 'Бодрый\nрусский рок',
     command: 'включи русский рок',
     neonColor: '#ff6d00',
-    deepColor: '#471c03',
+    deepColor: '#632603',
     icon: 'flame',
+  },
+  {
+    id: 'new_discoveries',
+    title: 'Новые\nоткрытия',
+    command: 'включи мою волну',
+    neonColor: '#8c52ff',
+    deepColor: '#2b106b',
+    icon: 'spark',
+  },
+  {
+    id: 'indie_alt',
+    title: 'Инди и\nальтернатива',
+    command: 'включи инди',
+    neonColor: '#00e699',
+    deepColor: '#044f36',
+    icon: 'note',
+  },
+  {
+    id: 'jazz_blues',
+    title: 'Джаз и\nблюз',
+    command: 'включи джаз',
+    neonColor: '#ffae00',
+    deepColor: '#613803',
+    icon: 'note',
+  },
+  {
+    id: 'foreign_hits',
+    title: 'Зарубежные\nхиты',
+    command: 'включи зарубежную волну',
+    neonColor: '#6e72ff',
+    deepColor: '#1f2166',
+    icon: 'star',
+  },
+  {
+    id: 'dance_drive',
+    title: 'Танцевальный\nдрайв',
+    command: 'включи электронику',
+    neonColor: '#00e1ff',
+    deepColor: '#044657',
+    icon: 'flame',
+  },
+  {
+    id: 'fav_ru_rock',
+    title: 'Любимый\nрусский рок',
+    command: 'включи русский рок',
+    neonColor: '#ff7714',
+    deepColor: '#632803',
+    icon: 'heart',
   },
   {
     id: 'faster_wind',
     title: 'Быстрее\nветра',
     command: 'включи бодрую музыку',
-    neonColor: '#1ea7ff',
-    deepColor: '#072b4f',
+    neonColor: '#1cb0ff',
+    deepColor: '#063c6e',
     icon: 'wind',
   },
   {
     id: 'energetic_music',
     title: 'Энергичная\nмузыка',
     command: 'включи энергичную музыку',
-    neonColor: '#8b5cf6',
-    deepColor: '#23114b',
+    neonColor: '#9b5cff',
+    deepColor: '#31146b',
     icon: 'note',
   },
 ];
@@ -113,109 +177,121 @@ function render3dSvgIcon(icon: Wave3dWebPreset['icon'], color: string) {
     case 'star':
     case 'wind':
       return (
-        <svg viewBox="0 0 36 36" className="h-7 w-7 drop-shadow-[0_0_8px_rgba(255,255,255,0.65)]">
+        <svg viewBox="0 0 36 36" className="h-11 w-11 drop-shadow-[0_0_10px_rgba(255,255,255,0.72)]">
           <polygon
             points="18,3 22.4,12.6 33,14 25.1,21.4 27.1,32 18,26.8 8.9,32 10.9,21.4 3,14 13.6,12.6"
             fill={color}
-            stroke="rgba(255,255,255,0.9)"
-            strokeWidth="1.5"
+            stroke="rgba(255,255,255,0.92)"
+            strokeWidth="1.6"
             strokeLinejoin="round"
           />
         </svg>
       );
     case 'guitar':
       return (
-        <svg viewBox="0 0 36 36" className="h-7 w-7 drop-shadow-[0_0_8px_rgba(255,150,50,0.65)]">
+        <svg viewBox="0 0 36 36" className="h-11 w-11 drop-shadow-[0_0_10px_rgba(255,150,50,0.72)]">
           <g transform="rotate(-38 18 18)">
-            <line x1="18" y1="3" x2="18" y2="17" stroke="rgba(255,255,255,0.9)" strokeWidth="2.8" strokeLinecap="round" />
-            <circle cx="18" cy="3" r="2.2" fill="#fff" />
+            <line x1="18" y1="3" x2="18" y2="17" stroke="rgba(255,255,255,0.92)" strokeWidth="3" strokeLinecap="round" />
+            <circle cx="18" cy="3" r="2.4" fill="#fff" />
             <path
               d="M18 14 C23 14 22 19 20.5 20.5 C25 22 24.5 31 18 31 C11.5 31 11 22 15.5 20.5 C14 19 13 14 18 14 Z"
               fill={color}
-              stroke="rgba(255,255,255,0.9)"
-              strokeWidth="1.4"
+              stroke="rgba(255,255,255,0.92)"
+              strokeWidth="1.5"
             />
-            <circle cx="18" cy="23.5" r="2.3" fill="#1a0d04" />
+            <circle cx="18" cy="23.5" r="2.4" fill="#1a0d04" />
           </g>
         </svg>
       );
     case 'note':
       return (
-        <svg viewBox="0 0 36 36" className="h-7 w-7 drop-shadow-[0_0_8px_rgba(167,139,250,0.7)]">
+        <svg viewBox="0 0 36 36" className="h-11 w-11 drop-shadow-[0_0_10px_rgba(167,139,250,0.75)]">
           <path
             d="M12 25 V9 L26 6 V22"
             fill="none"
             stroke={color}
-            strokeWidth="3.2"
+            strokeWidth="3.4"
             strokeLinecap="round"
             strokeLinejoin="round"
           />
-          <circle cx="9.5" cy="25.5" r="4" fill={color} stroke="rgba(255,255,255,0.85)" strokeWidth="1" />
-          <circle cx="23.5" cy="22.5" r="4" fill={color} stroke="rgba(255,255,255,0.85)" strokeWidth="1" />
+          <circle cx="9.5" cy="25.5" r="4.2" fill={color} stroke="rgba(255,255,255,0.9)" strokeWidth="1.1" />
+          <circle cx="23.5" cy="22.5" r="4.2" fill={color} stroke="rgba(255,255,255,0.9)" strokeWidth="1.1" />
         </svg>
       );
     case 'leaf':
       return (
-        <svg viewBox="0 0 36 36" className="h-7 w-7 drop-shadow-[0_0_8px_rgba(20,224,176,0.7)]">
+        <svg viewBox="0 0 36 36" className="h-11 w-11 drop-shadow-[0_0_10px_rgba(20,224,176,0.75)]">
           <path
             d="M8 28 C7 14 16 6 29 6 C29 19 21 28 8 28 Z"
             fill={color}
-            stroke="rgba(255,255,255,0.9)"
-            strokeWidth="1.4"
+            stroke="rgba(255,255,255,0.92)"
+            strokeWidth="1.5"
           />
-          <line x1="9" y1="27" x2="24" y2="12" stroke="#062e26" strokeWidth="1.8" strokeLinecap="round" />
+          <line x1="9" y1="27" x2="24" y2="12" stroke="#062e26" strokeWidth="1.9" strokeLinecap="round" />
         </svg>
       );
     case 'heart':
       return (
-        <svg viewBox="0 0 36 36" className="h-7 w-7 drop-shadow-[0_0_8px_rgba(255,51,102,0.7)]">
+        <svg viewBox="0 0 36 36" className="h-11 w-11 drop-shadow-[0_0_10px_rgba(255,51,102,0.75)]">
           <path
             d="M18 30 C6 21 5 10 12 8 C15.5 7 18 10 18 12 C18 10 20.5 7 24 8 C31 10 30 21 18 30 Z"
             fill={color}
-            stroke="rgba(255,255,255,0.9)"
-            strokeWidth="1.4"
+            stroke="rgba(255,255,255,0.92)"
+            strokeWidth="1.5"
           />
         </svg>
       );
     case 'bolt':
       return (
-        <svg viewBox="0 0 36 36" className="h-7 w-7 drop-shadow-[0_0_8px_rgba(0,212,255,0.7)]">
+        <svg viewBox="0 0 36 36" className="h-11 w-11 drop-shadow-[0_0_10px_rgba(0,212,255,0.75)]">
           <polygon
             points="20,3 8,19 17,19 14,33 28,16 19,16"
             fill={color}
-            stroke="rgba(255,255,255,0.9)"
-            strokeWidth="1.4"
+            stroke="rgba(255,255,255,0.92)"
+            strokeWidth="1.5"
             strokeLinejoin="round"
           />
         </svg>
       );
     case 'vinyl':
       return (
-        <svg viewBox="0 0 36 36" className="h-7 w-7 drop-shadow-[0_0_8px_rgba(0,229,255,0.7)]">
-          <circle cx="18" cy="18" r="12" fill={color} stroke="rgba(255,255,255,0.9)" strokeWidth="1.5" />
-          <circle cx="18" cy="18" r="4.2" fill="#0b0e1a" />
-          <circle cx="18" cy="18" r="1.4" fill="#fff" />
+        <svg viewBox="0 0 36 36" className="h-11 w-11 drop-shadow-[0_0_10px_rgba(0,229,255,0.75)]">
+          <circle cx="18" cy="18" r="12.5" fill={color} stroke="rgba(255,255,255,0.92)" strokeWidth="1.6" />
+          <circle cx="18" cy="18" r="4.4" fill="#0b0e1a" />
+          <circle cx="18" cy="18" r="1.5" fill="#fff" />
         </svg>
       );
     case 'flame':
       return (
-        <svg viewBox="0 0 36 36" className="h-7 w-7 drop-shadow-[0_0_8px_rgba(255,109,0,0.7)]">
+        <svg viewBox="0 0 36 36" className="h-11 w-11 drop-shadow-[0_0_10px_rgba(255,109,0,0.75)]">
           <path
             d="M18 4 C26 12 28 24 18 31 C8 24 10 12 18 4 Z"
             fill={color}
-            stroke="rgba(255,255,255,0.9)"
-            strokeWidth="1.4"
+            stroke="rgba(255,255,255,0.92)"
+            strokeWidth="1.5"
           />
         </svg>
       );
     case 'mic':
       return (
-        <svg viewBox="0 0 36 36" className="h-7 w-7 drop-shadow-[0_0_8px_rgba(255,46,85,0.7)]">
+        <svg viewBox="0 0 36 36" className="h-11 w-11 drop-shadow-[0_0_10px_rgba(255,46,85,0.75)]">
           <path
             d="M11 30 V6 H20 C27 6 27 18 20 18 H15 V30 Z"
             fill={color}
-            stroke="rgba(255,255,255,0.9)"
-            strokeWidth="1.4"
+            stroke="rgba(255,255,255,0.92)"
+            strokeWidth="1.5"
+          />
+        </svg>
+      );
+    case 'spark':
+      return (
+        <svg viewBox="0 0 36 36" className="h-11 w-11 drop-shadow-[0_0_10px_rgba(200,75,255,0.75)]">
+          <path
+            d="M18 3 Q20.5 15.5 33 18 Q20.5 20.5 18 33 Q15.5 20.5 3 18 Q15.5 15.5 18 3 Z"
+            fill={color}
+            stroke="rgba(255,255,255,0.92)"
+            strokeWidth="1.5"
+            strokeLinejoin="round"
           />
         </svg>
       );
@@ -229,6 +305,9 @@ interface Props {
 export function Wave3dRingCarousel({ onSelectCommand }: Props) {
   const presets = WAVE_3D_WEB_PRESETS;
   const total = presets.length;
+  const ringSlotsCount = 14;
+  const halfRingSlots = ringSlotsCount / 2;
+
   const [wheelPos, setWheelPos] = useState<number>(0);
   const wheelPosRef = useRef<number>(0);
   const dragStartRef = useRef<{
@@ -345,7 +424,6 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
         rafRef.current = requestAnimationFrame(inertiaTick);
       } else {
         rafRef.current = null;
-        // Мягкая доводка к центру ближайшей карточки без запуска волны
         animateToSlot(Math.round(nextPos), false);
       }
     };
@@ -373,11 +451,11 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
     cosT: number;
   }> = [];
 
-  for (let k = -5; k <= 5; k++) {
+  for (let k = -halfRingSlots; k <= halfRingSlots; k++) {
     const virtualSlot = baseSlot + k;
     const slotOffset = virtualSlot - wheelPos;
-    if (Math.abs(slotOffset) <= 5) {
-      const thetaRad = (slotOffset / 10) * (2 * Math.PI);
+    if (slotOffset > -halfRingSlots + 0.02 && slotOffset <= halfRingSlots) {
+      const thetaRad = (slotOffset / ringSlotsCount) * (2 * Math.PI);
       const idx = ((virtualSlot % total) + total) % total;
       slots.push({
         key: virtualSlot,
@@ -393,14 +471,14 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
   slots.sort((a, b) => a.cosT - b.cosT);
 
   const cosmicSparks = [
-    { x: 14, y: 26, size: 2.5, color: leftPreset.neonColor, opacity: 0.45 },
-    { x: 28, y: 74, size: 2.0, color: activePreset.neonColor, opacity: 0.38 },
-    { x: 46, y: 18, size: 3.0, color: activePreset.neonColor, opacity: 0.5 },
-    { x: 64, y: 82, size: 2.2, color: rightPreset.neonColor, opacity: 0.42 },
-    { x: 84, y: 28, size: 2.6, color: rightPreset.neonColor, opacity: 0.48 },
-    { x: 20, y: 48, size: 1.8, color: '#ffffff', opacity: 0.35 },
-    { x: 78, y: 52, size: 2.0, color: '#ffffff', opacity: 0.35 },
-    { x: 52, y: 86, size: 2.4, color: activePreset.neonColor, opacity: 0.4 },
+    { x: 12, y: 22, size: 2.6, color: leftPreset.neonColor, opacity: 0.48 },
+    { x: 26, y: 76, size: 2.2, color: activePreset.neonColor, opacity: 0.42 },
+    { x: 48, y: 14, size: 3.2, color: activePreset.neonColor, opacity: 0.52 },
+    { x: 66, y: 84, size: 2.4, color: rightPreset.neonColor, opacity: 0.45 },
+    { x: 86, y: 24, size: 2.8, color: rightPreset.neonColor, opacity: 0.5 },
+    { x: 18, y: 48, size: 2.0, color: '#ffffff', opacity: 0.38 },
+    { x: 80, y: 52, size: 2.2, color: '#ffffff', opacity: 0.38 },
+    { x: 52, y: 88, size: 2.6, color: activePreset.neonColor, opacity: 0.44 },
   ];
 
   return (
@@ -409,14 +487,14 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
-      className="relative my-3 h-48 w-full select-none overflow-visible touch-pan-y cursor-grab active:cursor-grabbing"
-      style={{ perspective: '950px' }}
+      className="relative my-1.5 h-60 sm:h-64 w-full select-none overflow-visible touch-pan-y cursor-grab active:cursor-grabbing"
+      style={{ perspective: '1000px' }}
     >
-      {/* Мягкая космическая туманность в глубине сцены (без колец, дуг, линий и платформ) */}
+      {/* Мягкая космическая туманность в глубине сцены */}
       <div
-        className="pointer-events-none absolute left-1/2 top-1/2 h-36 w-72 -translate-x-1/2 -translate-y-1/2 rounded-full blur-3xl transition-colors duration-300"
+        className="pointer-events-none absolute left-1/2 top-1/2 h-44 w-80 -translate-x-1/2 -translate-y-1/2 rounded-full blur-3xl transition-colors duration-300"
         style={{
-          background: `radial-gradient(circle, ${activePreset.neonColor}44 0%, ${leftPreset.neonColor}1c 52%, transparent 80%)`,
+          background: `radial-gradient(circle, ${activePreset.neonColor}4a 0%, ${leftPreset.neonColor}22 52%, transparent 82%)`,
         }}
       />
 
@@ -432,31 +510,31 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
             height: `${spark.size}px`,
             backgroundColor: '#ffffff',
             opacity: spark.opacity,
-            boxShadow: `0 0 8px 2px ${spark.color}`,
+            boxShadow: `0 0 9px 2px ${spark.color}`,
           }}
         />
       ))}
 
-      {/* Единое объёмное 3D-колесо свободно парящих карточек с перспективой и свободным пространством между соседями */}
+      {/* Единое объёмное 3D-колесо из 14 одновременно видимых крупных карточек с перспективной глубиной */}
       {slots.map((slot) => {
         const isCenter = Math.abs(slot.slotOffset) < 0.36;
         const depthNorm = Math.max(0, Math.min(1, (slot.cosT + 1) * 0.5));
-        const cameraDist = 3.8;
+        const cameraDist = 2.65;
         const perspScale = (cameraDist - 1) / (cameraDist - slot.cosT);
         const centerFocusFactor = Math.max(0, Math.min(1, 1 - Math.abs(slot.slotOffset) / 0.85));
         const focusBoost = 1 + 0.08 * centerFocusFactor;
         const uniformScale = perspScale * focusBoost;
 
-        const radiusX = 164;
-        const orbitCenterY = -9;
-        const orbitRadiusY = 36;
-        const projXFactor = 0.76 + 0.24 * perspScale;
-        const projYFactor = 0.84 + 0.16 * perspScale;
+        const radiusX = 186;
+        const orbitCenterY = -8;
+        const orbitRadiusY = 48;
+        const projXFactor = 0.79 + 0.21 * perspScale;
+        const projYFactor = 0.85 + 0.15 * perspScale;
         const xPx = slot.sinT * radiusX * projXFactor;
         const yPx = orbitCenterY + slot.cosT * orbitRadiusY * projYFactor;
-        const rotY = -slot.sinT * 50;
-        const rotX = slot.cosT * 5.5;
-        const opacity = 0.48 + depthNorm * 0.52;
+        const rotY = -slot.sinT * 52;
+        const rotX = slot.cosT * 6;
+        const opacity = 0.50 + depthNorm * 0.50;
 
         return (
           <button
@@ -467,33 +545,33 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
                 animateToSlot(wheelPosRef.current + slot.slotOffset, true);
               }
             }}
-            className="absolute left-1/2 top-1/2 flex h-[74px] w-[72px] -ml-[36px] -mt-[37px] flex-col items-center justify-between overflow-hidden rounded-[18px] px-1.5 py-1.5 text-center transition-shadow"
+            className="absolute left-1/2 top-1/2 flex h-[102px] w-[98px] -ml-[49px] -mt-[51px] flex-col items-center justify-between overflow-hidden rounded-[22px] px-2 py-2 text-center transition-shadow cursor-pointer"
             style={{
               transform: `translate3d(${xPx}px, ${yPx}px, 0px) rotateY(${rotY}deg) rotateX(${rotX}deg) scale(${uniformScale})`,
               opacity,
               backgroundColor: '#05060e',
               backgroundImage: `
-                linear-gradient(135deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 38%, transparent 55%),
-                radial-gradient(circle at 50% 26%, ${slot.preset.neonColor}${isCenter ? 'ee' : 'b8'} 0%, ${slot.preset.deepColor}f2 60%, #05060e 100%)
+                linear-gradient(135deg, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.05) 38%, transparent 55%),
+                radial-gradient(circle at 50% 28%, ${slot.preset.neonColor}${isCenter ? 'f0' : 'be'} 0%, ${slot.preset.deepColor}f5 62%, #05060e 100%)
               `,
-              border: `${isCenter ? '2.2px' : '1.5px'} solid ${isCenter ? '#ffffff' : slot.preset.neonColor}`,
+              border: `${isCenter ? '2.5px' : '1.7px'} solid ${isCenter ? '#ffffff' : slot.preset.neonColor}`,
               boxShadow: isCenter
-                ? `0 0 24px ${slot.preset.neonColor}e6, inset 0 0 14px ${slot.preset.neonColor}80`
-                : `0 0 12px ${slot.preset.neonColor}75, inset 0 1px 1px rgba(255,255,255,0.3)`,
+                ? `0 0 28px ${slot.preset.neonColor}eb, inset 0 0 16px ${slot.preset.neonColor}88`
+                : `0 0 14px ${slot.preset.neonColor}7a, inset 0 1px 1px rgba(255,255,255,0.32)`,
               zIndex: Math.round((slot.cosT + 2) * 100),
             }}
           >
-            <div className="mt-0.5 flex scale-90 items-center justify-center">
+            <div className="mt-0.5 flex items-center justify-center">
               {render3dSvgIcon(slot.preset.icon, slot.preset.neonColor)}
             </div>
             <span
-              className="whitespace-pre-line text-[9.8px] font-extrabold leading-[1.1] text-white"
-              style={{ textShadow: '0 1.5px 5px rgba(0,0,0,0.95)' }}
+              className="whitespace-pre-line text-[12.5px] font-extrabold leading-[1.12] text-white"
+              style={{ textShadow: '0 1.8px 6px rgba(0,0,0,0.95)' }}
             >
               {slot.preset.title}
             </span>
             {isCenter ? (
-              <span className="h-1.5 w-1.5 rounded-full bg-white shadow-[0_0_6px_#fff]" />
+              <span className="h-2 w-2 rounded-full bg-white shadow-[0_0_8px_#fff]" />
             ) : (
               <span className="h-1 w-1" />
             )}
