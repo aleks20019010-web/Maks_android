@@ -38,7 +38,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -65,7 +64,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -83,12 +81,8 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -110,7 +104,6 @@ import com.maks.music.voice.VoiceEngineState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -121,174 +114,6 @@ private val GlassSpecularBorder = Brush.verticalGradient(
         Color.White.copy(alpha = 0.08f),
         Color.White.copy(alpha = 0.03f),
     )
-)
-
-private enum class WaveGlyphType {
-    RUSSIAN_P,
-    JOY_FLAME,
-    WIND_RUNNER,
-    POP_STAR,
-    ROCK_LIGHTNING,
-    HEART_GEM,
-    VINYL_TIME,
-    SPARK_WAVE,
-}
-
-private data class YandexWavePreset(
-    val title: String,
-    val settings: WaveSettings,
-    val domeTopColor: Color,
-    val domeCoreColor: Color,
-    val glyphLightColor: Color,
-    val glyphDeepColor: Color,
-    val glyphType: WaveGlyphType,
-)
-
-private val YANDEX_WAVE_PRESETS = listOf(
-    YandexWavePreset(
-        title = "Только на русском",
-        settings = WaveSettings(languageFilter = "russian"),
-        domeTopColor = Color(0xFFFF2A6D),
-        domeCoreColor = Color(0xFF8A0832),
-        glyphLightColor = Color(0xFFFF6E9C),
-        glyphDeepColor = Color(0xFFD81159),
-        glyphType = WaveGlyphType.RUSSIAN_P,
-    ),
-    YandexWavePreset(
-        title = "Радостно на душе",
-        settings = WaveSettings(mood = WaveMood.ENERGETIC),
-        domeTopColor = Color(0xFFFF7B29),
-        domeCoreColor = Color(0xFF9C2D06),
-        glyphLightColor = Color(0xFFFFB56B),
-        glyphDeepColor = Color(0xFFF25C05),
-        glyphType = WaveGlyphType.JOY_FLAME,
-    ),
-    YandexWavePreset(
-        title = "Бежать быстрее ветра",
-        settings = WaveSettings(character = WaveCharacter.ALL, mood = WaveMood.ENERGETIC),
-        domeTopColor = Color(0xFF5378B5),
-        domeCoreColor = Color(0xFF1F3054),
-        glyphLightColor = Color(0xFF9EC1FF),
-        glyphDeepColor = Color(0xFF476BA8),
-        glyphType = WaveGlyphType.WIND_RUNNER,
-    ),
-    YandexWavePreset(
-        title = "Энергичная музыка\nна русском",
-        settings = WaveSettings(mood = WaveMood.ENERGETIC, languageFilter = "russian"),
-        domeTopColor = Color(0xFF4A6FA5),
-        domeCoreColor = Color(0xFF1C2D4A),
-        glyphLightColor = Color(0xFF8BB3F4),
-        glyphDeepColor = Color(0xFF3B5D94),
-        glyphType = WaveGlyphType.RUSSIAN_P,
-    ),
-    YandexWavePreset(
-        title = "Это поп!",
-        settings = WaveSettings(genreFilter = "pop"),
-        domeTopColor = Color(0xFFE01E84),
-        domeCoreColor = Color(0xFF6B093B),
-        glyphLightColor = Color(0xFFFF66B5),
-        glyphDeepColor = Color(0xFFC81070),
-        glyphType = WaveGlyphType.POP_STAR,
-    ),
-    YandexWavePreset(
-        title = "Радостная русская\nпоп-музыка",
-        settings = WaveSettings(mood = WaveMood.ENERGETIC, languageFilter = "russian", genreFilter = "pop"),
-        domeTopColor = Color(0xFFF07818),
-        domeCoreColor = Color(0xFF873905),
-        glyphLightColor = Color(0xFFFFB266),
-        glyphDeepColor = Color(0xFFE0630A),
-        glyphType = WaveGlyphType.JOY_FLAME,
-    ),
-    YandexWavePreset(
-        title = "Русский рок",
-        settings = WaveSettings(languageFilter = "russian", genreFilter = "rock"),
-        domeTopColor = Color(0xFFE53935),
-        domeCoreColor = Color(0xFF6E0E10),
-        glyphLightColor = Color(0xFFFF8A80),
-        glyphDeepColor = Color(0xFFC62828),
-        glyphType = WaveGlyphType.ROCK_LIGHTNING,
-    ),
-    YandexWavePreset(
-        title = "Давно не слушал",
-        settings = WaveSettings(character = WaveCharacter.FORGOTTEN),
-        domeTopColor = Color(0xFF00ACC1),
-        domeCoreColor = Color(0xFF064652),
-        glyphLightColor = Color(0xFF84FFFF),
-        glyphDeepColor = Color(0xFF00838F),
-        glyphType = WaveGlyphType.VINYL_TIME,
-    ),
-    YandexWavePreset(
-        title = "Русский рок:\nдавно не слушал",
-        settings = WaveSettings(character = WaveCharacter.FORGOTTEN, languageFilter = "russian", genreFilter = "rock"),
-        domeTopColor = Color(0xFFD85A1A),
-        domeCoreColor = Color(0xFF632104),
-        glyphLightColor = Color(0xFFFFAB73),
-        glyphDeepColor = Color(0xFFBF430B),
-        glyphType = WaveGlyphType.ROCK_LIGHTNING,
-    ),
-    YandexWavePreset(
-        title = "Любимое",
-        settings = WaveSettings(character = WaveCharacter.FAVORITES),
-        domeTopColor = Color(0xFFFF3366),
-        domeCoreColor = Color(0xFF7A0B2B),
-        glyphLightColor = Color(0xFFFF85A2),
-        glyphDeepColor = Color(0xFFD81B60),
-        glyphType = WaveGlyphType.HEART_GEM,
-    ),
-    YandexWavePreset(
-        title = "Спокойно на душе",
-        settings = WaveSettings(mood = WaveMood.CALM),
-        domeTopColor = Color(0xFF26A69A),
-        domeCoreColor = Color(0xFF0B423D),
-        glyphLightColor = Color(0xFF80CBC4),
-        glyphDeepColor = Color(0xFF00796B),
-        glyphType = WaveGlyphType.SPARK_WAVE,
-    ),
-    YandexWavePreset(
-        title = "Тяжёлый звук",
-        settings = WaveSettings(mood = WaveMood.HEAVY, genreFilter = "metal"),
-        domeTopColor = Color(0xFF8E24AA),
-        domeCoreColor = Color(0xFF380947),
-        glyphLightColor = Color(0xFFEA80FC),
-        glyphDeepColor = Color(0xFF6A1B9A),
-        glyphType = WaveGlyphType.ROCK_LIGHTNING,
-    ),
-    YandexWavePreset(
-        title = "Электронный драйв",
-        settings = WaveSettings(mood = WaveMood.ENERGETIC, genreFilter = "electronic"),
-        domeTopColor = Color(0xFF00B0FF),
-        domeCoreColor = Color(0xFF053B66),
-        glyphLightColor = Color(0xFF80D8FF),
-        glyphDeepColor = Color(0xFF0077C2),
-        glyphType = WaveGlyphType.WIND_RUNNER,
-    ),
-    YandexWavePreset(
-        title = "Русский рэп",
-        settings = WaveSettings(languageFilter = "russian", genreFilter = "hip-hop"),
-        domeTopColor = Color(0xFFAB47BC),
-        domeCoreColor = Color(0xFF42124B),
-        glyphLightColor = Color(0xFFE1BEE7),
-        glyphDeepColor = Color(0xFF7B1FA2),
-        glyphType = WaveGlyphType.RUSSIAN_P,
-    ),
-    YandexWavePreset(
-        title = "Новые открытия",
-        settings = WaveSettings(character = WaveCharacter.NEW),
-        domeTopColor = Color(0xFF7C4DFF),
-        domeCoreColor = Color(0xFF2B1270),
-        glyphLightColor = Color(0xFFB388FF),
-        glyphDeepColor = Color(0xFF5E35B1),
-        glyphType = WaveGlyphType.POP_STAR,
-    ),
-    YandexWavePreset(
-        title = "Моя волна",
-        settings = WaveSettings(),
-        domeTopColor = Color(0xFF9C27B0),
-        domeCoreColor = Color(0xFF3D0C4E),
-        glyphLightColor = Color(0xFFEA80FC),
-        glyphDeepColor = Color(0xFF7B1FA2),
-        glyphType = WaveGlyphType.SPARK_WAVE,
-    ),
 )
 
 private fun Modifier.fadingEdgeMarquee(): Modifier = this
@@ -682,16 +507,15 @@ internal fun NowPlayingTab(
             }
         }
 
-        // 3. Бесконечная карусель выбора «Моей волны» в стиле Яндекс Музыки (между кнопками управления и нижней панелью)
-        InfiniteYandexWaveCarousel(
+        // 3. 3D-колесо выбора «Моей волны» (SceneView 3D Ring Carousel с неоновой орбитой и отражением)
+        Wave3dCarouselScene(
             currentSettings = player.waveSettings,
-            onSelectPreset = { preset ->
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onApplyWaveSettings(preset.settings)
+            onSelectSettings = { newSettings ->
+                onApplyWaveSettings(newSettings)
             },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(148.dp),
+                .height(176.dp),
         )
 
         // 4. Плашка «Далее: …» + нижняя сдвоенная панель «Моя волна | Избранное»
@@ -819,337 +643,6 @@ internal fun NowPlayingTab(
             },
         )
     }
-}
-
-@Composable
-private fun InfiniteYandexWaveCarousel(
-    currentSettings: WaveSettings,
-    onSelectPreset: (YandexWavePreset) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val presets = YANDEX_WAVE_PRESETS
-    val count = presets.size
-    val startIndex = remember {
-        val mid = Int.MAX_VALUE / 2
-        mid - (mid % count)
-    }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = startIndex)
-
-    LazyRow(
-        state = listState,
-        modifier = modifier,
-        contentPadding = PaddingValues(horizontal = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy((-6).dp),
-        verticalAlignment = Alignment.Bottom,
-    ) {
-        items(
-            count = Int.MAX_VALUE,
-            key = { it },
-        ) { globalIndex ->
-            val preset = presets[globalIndex % count]
-            val isSelected = currentSettings == preset.settings
-
-            // Вычисляем положение элемента относительно центра экрана для дуги как в Яндекс Музыке
-            val normDistance by remember(globalIndex) {
-                derivedStateOf {
-                    val layoutInfo = listState.layoutInfo
-                    val itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.index == globalIndex }
-                    if (itemInfo == null || layoutInfo.viewportEndOffset <= 0) {
-                        0.6f
-                    } else {
-                        val viewportCenter = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) * 0.5f
-                        val itemCenter = itemInfo.offset + itemInfo.size * 0.5f
-                        val halfSpan = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset).coerceAtLeast(1) * 0.52f
-                        (abs(itemCenter - viewportCenter) / halfSpan).coerceIn(0f, 1.25f)
-                    }
-                }
-            }
-
-            val arcDropDp = (normDistance * normDistance * 16f).coerceIn(0f, 22f)
-            val cardScale = (1.05f - normDistance * 0.13f).coerceIn(0.86f, 1.05f)
-            val cardAlpha = (1.0f - normDistance * 0.25f).coerceIn(0.68f, 1.0f)
-
-            YandexWaveOrbCard(
-                preset = preset,
-                isSelected = isSelected,
-                modifier = Modifier
-                    .width(126.dp)
-                    .height(144.dp)
-                    .graphicsLayer {
-                        translationY = arcDropDp.dp.toPx()
-                        scaleX = cardScale
-                        scaleY = cardScale
-                        alpha = cardAlpha
-                    }
-                    .clickable { onSelectPreset(preset) },
-            )
-        }
-    }
-}
-
-@Composable
-private fun YandexWaveOrbCard(
-    preset: YandexWavePreset,
-    isSelected: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier,
-        contentAlignment = Alignment.TopCenter,
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-            if (w <= 4f || h <= 4f) return@Canvas
-
-            val sphereRadius = w * 0.52f
-            val sphereCenter = Offset(w * 0.5f, h * 0.67f)
-
-            // Внешнее мягкое свечение сферы
-            drawCircle(
-                brush = Brush.radialGradient(
-                    0.0f to preset.domeTopColor.copy(alpha = if (isSelected) 0.50f else 0.30f),
-                    0.68f to preset.domeCoreColor.copy(alpha = 0.16f),
-                    1.0f to Color.Transparent,
-                    center = Offset(w * 0.5f, h * 0.54f),
-                    radius = sphereRadius * 1.18f,
-                ),
-                radius = sphereRadius * 1.18f,
-                center = Offset(w * 0.5f, h * 0.54f),
-            )
-
-            // Тело 3D-купола волны (яркая верхушка, переходящая в глубокую тень снизу)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    0.0f to preset.domeTopColor.copy(alpha = 0.96f),
-                    0.48f to preset.domeCoreColor.copy(alpha = 0.94f),
-                    0.85f to Color(0xFF07080F).copy(alpha = 0.96f),
-                    1.0f to Color.Transparent,
-                    center = Offset(w * 0.48f, h * 0.43f),
-                    radius = sphereRadius * 1.08f,
-                ),
-                radius = sphereRadius,
-                center = sphereCenter,
-            )
-
-            // Внутренний блик на макушке сферы
-            drawCircle(
-                brush = Brush.verticalGradient(
-                    0.0f to Color.White.copy(alpha = if (isSelected) 0.48f else 0.24f),
-                    0.32f to preset.domeTopColor.copy(alpha = 0.22f),
-                    0.75f to Color.Transparent,
-                    startY = sphereCenter.y - sphereRadius,
-                    endY = sphereCenter.y + sphereRadius * 0.5f,
-                ),
-                radius = sphereRadius * 0.98f,
-                center = sphereCenter,
-                style = Stroke(width = if (isSelected) 2.2.dp.toPx() else 1.1.dp.toPx()),
-            )
-
-            //Затемнение самого низа сферы, чтобы она плавно растворялась в фоне как в Яндекс Музыке
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0.0f to Color.Transparent,
-                    0.62f to Color.Transparent,
-                    0.88f to Color.Black.copy(alpha = 0.72f),
-                    1.0f to Color.Black,
-                ),
-                topLeft = Offset(0f, 0f),
-                size = Size(w, h),
-            )
-
-            // Объёмная 3D-эмблема на вершине сферы
-            drawWavePresetGlyph(
-                type = preset.glyphType,
-                lightColor = preset.glyphLightColor,
-                deepColor = preset.glyphDeepColor,
-                center = Offset(w * 0.5f, h * 0.22f),
-                glyphRadius = w * 0.19f,
-            )
-        }
-
-        // Текст пресета внутри верхней половины светящейся сферы
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 56.dp, start = 8.dp, end = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text(
-                text = preset.title,
-                color = Color.White,
-                fontSize = 12.sp,
-                lineHeight = 14.sp,
-                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (isSelected) {
-                Spacer(Modifier.height(4.dp))
-                Box(
-                    modifier = Modifier
-                        .size(5.dp)
-                        .clip(CircleShape)
-                        .background(Color.White)
-                )
-            }
-        }
-    }
-}
-
-private fun DrawScope.drawWavePresetGlyph(
-    type: WaveGlyphType,
-    lightColor: Color,
-    deepColor: Color,
-    center: Offset,
-    glyphRadius: Float,
-) {
-    val r = glyphRadius
-    val cx = center.x
-    val cy = center.y
-
-    val fillBrush = Brush.linearGradient(
-        colors = listOf(lightColor, deepColor),
-        start = Offset(cx - r, cy - r),
-        end = Offset(cx + r, cy + r),
-    )
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(Color.White.copy(alpha = 0.72f), lightColor.copy(alpha = 0.25f)),
-        start = Offset(cx - r, cy - r),
-        end = Offset(cx + r, cy + r),
-    )
-
-    // Мягкий ореол позади 3D-фигурки
-    drawCircle(
-        brush = Brush.radialGradient(
-            0.0f to lightColor.copy(alpha = 0.45f),
-            1.0f to Color.Transparent,
-            center = center,
-            radius = r * 1.45f,
-        ),
-        radius = r * 1.45f,
-        center = center,
-    )
-
-    val path = Path()
-    when (type) {
-        WaveGlyphType.RUSSIAN_P -> {
-            // Стилизованная объёмная буква «Р» как в Яндекс Музыке
-            path.moveTo(cx - r * 0.65f, cy + r * 0.90f)
-            path.lineTo(cx - r * 0.50f, cy - r * 0.85f)
-            path.lineTo(cx + r * 0.25f, cy - r * 0.85f)
-            path.cubicTo(
-                cx + r * 0.95f, cy - r * 0.85f,
-                cx + r * 0.95f, cy + r * 0.18f,
-                cx + r * 0.20f, cy + r * 0.20f,
-            )
-            path.lineTo(cx - r * 0.12f, cy + r * 0.20f)
-            path.lineTo(cx - r * 0.08f, cy + r * 0.90f)
-            path.close()
-        }
-
-        WaveGlyphType.JOY_FLAME -> {
-            // Солнечный всплеск / пламя («Радостно на душе»)
-            path.moveTo(cx - r * 0.75f, cy + r * 0.75f)
-            path.lineTo(cx - r * 0.35f, cy + r * 0.15f)
-            path.lineTo(cx - r * 0.70f, cy - r * 0.25f)
-            path.lineTo(cx - r * 0.15f, cy - r * 0.15f)
-            path.lineTo(cx - r * 0.05f, cy - r * 0.95f)
-            path.lineTo(cx + r * 0.32f, cy - r * 0.25f)
-            path.lineTo(cx + r * 0.82f, cy - r * 0.80f)
-            path.cubicTo(
-                cx + r * 0.95f, cy + r * 0.10f,
-                cx + r * 0.72f, cy + r * 0.75f,
-                cx + r * 0.45f, cy + r * 0.78f,
-            )
-            path.close()
-        }
-
-        WaveGlyphType.WIND_RUNNER -> {
-            // Силуэт стремительного движения («Бежать быстрее ветра»)
-            path.moveTo(cx - r * 0.85f, cy - r * 0.45f)
-            path.lineTo(cx + r * 0.15f, cy - r * 0.22f)
-            path.lineTo(cx + r * 0.75f, cy - r * 0.72f)
-            path.lineTo(cx + r * 0.38f, cy + r * 0.05f)
-            path.lineTo(cx + r * 0.85f, cy + r * 0.78f)
-            path.lineTo(cx + r * 0.10f, cy + r * 0.42f)
-            path.lineTo(cx - r * 0.48f, cy + r * 0.88f)
-            path.lineTo(cx - r * 0.18f, cy + r * 0.10f)
-            path.close()
-        }
-
-        WaveGlyphType.POP_STAR -> {
-            // 4-лучевая асимметричная поп-звезда («Это поп!»)
-            path.moveTo(cx, cy - r * 0.95f)
-            path.quadraticTo(cx + r * 0.22f, cy - r * 0.22f, cx + r * 0.92f, cy - r * 0.35f)
-            path.quadraticTo(cx + r * 0.32f, cy + r * 0.15f, cx + r * 0.75f, cy + r * 0.85f)
-            path.quadraticTo(cx + r * 0.05f, cy + r * 0.38f, cx - r * 0.68f, cy + r * 0.82f)
-            path.quadraticTo(cx - r * 0.28f, cy + r * 0.10f, cx - r * 0.88f, cy - r * 0.42f)
-            path.quadraticTo(cx - r * 0.20f, cy - r * 0.25f, cx, cy - r * 0.95f)
-            path.close()
-        }
-
-        WaveGlyphType.ROCK_LIGHTNING -> {
-            // Острая рок-молния («Русский рок», «Тяжёлый звук»)
-            path.moveTo(cx + r * 0.22f, cy - r * 0.98f)
-            path.lineTo(cx - r * 0.68f, cy + r * 0.08f)
-            path.lineTo(cx - r * 0.06f, cy + r * 0.08f)
-            path.lineTo(cx - r * 0.32f, cy + r * 0.96f)
-            path.lineTo(cx + r * 0.72f, cy - r * 0.14f)
-            path.lineTo(cx + r * 0.08f, cy - r * 0.14f)
-            path.close()
-        }
-
-        WaveGlyphType.HEART_GEM -> {
-            // Объёмное сердце («Любимое»)
-            path.moveTo(cx, cy + r * 0.86f)
-            path.cubicTo(
-                cx - r * 1.05f, cy + r * 0.18f,
-                cx - r * 0.92f, cy - r * 0.85f,
-                cx, cy - r * 0.28f,
-            )
-            path.cubicTo(
-                cx + r * 0.92f, cy - r * 0.85f,
-                cx + r * 1.05f, cy + r * 0.18f,
-                cx, cy + r * 0.86f,
-            )
-            path.close()
-        }
-
-        WaveGlyphType.VINYL_TIME -> {
-            // Динамичная спираль времени («Давно не слушал»)
-            path.moveTo(cx - r * 0.78f, cy + r * 0.55f)
-            path.cubicTo(
-                cx - r * 0.95f, cy - r * 0.55f,
-                cx + r * 0.15f, cy - r * 1.05f,
-                cx + r * 0.78f, cy - r * 0.35f,
-            )
-            path.cubicTo(
-                cx + r * 1.02f, cy + r * 0.42f,
-                cx + r * 0.18f, cy + r * 0.98f,
-                cx - r * 0.45f, cy + r * 0.72f,
-            )
-            path.close()
-        }
-
-        WaveGlyphType.SPARK_WAVE -> {
-            // Сияющая искра «Моей волны»
-            path.moveTo(cx, cy - r * 0.98f)
-            path.quadraticTo(cx + r * 0.16f, cy - r * 0.16f, cx + r * 0.96f, cy)
-            path.quadraticTo(cx + r * 0.16f, cy + r * 0.16f, cx, cy + r * 0.98f)
-            path.quadraticTo(cx - r * 0.16f, cy + r * 0.16f, cx - r * 0.96f, cy)
-            path.quadraticTo(cx - r * 0.16f, cy - r * 0.16f, cx, cy - r * 0.98f)
-            path.close()
-        }
-    }
-
-    drawPath(path = path, brush = fillBrush, style = Fill)
-    drawPath(
-        path = path,
-        brush = rimBrush,
-        style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-    )
 }
 
 @Composable

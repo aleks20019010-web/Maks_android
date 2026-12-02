@@ -129,6 +129,9 @@ dependencies {
     // Offline Russian neural TTS (Sherpa-ONNX + Piper Ruslan)
     implementation(files("libs/sherpa-onnx-2.0.3.aar"))
 
+    // 3D SceneView (Filament 3D rendering engine for Compose)
+    implementation("io.github.sceneview:sceneview:2.2.1")
+
     // Unit tests (core NLU, PersonalityCore, Appraisal, Phonetics run directly on JVM)
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")

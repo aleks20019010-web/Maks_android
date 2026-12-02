@@ -36,6 +36,7 @@ import {
 import { EQ_BAND_LABELS, EQ_PRESETS, LocalWebAudioEngine } from './core/localAudioEngine';
 import { AvatarMode, PlasmaAvatar } from './components/PlasmaAvatar';
 import { MirrorSpectrum } from './components/MirrorSpectrum';
+import { Wave3dRingCarousel } from './components/Wave3dRingCarousel';
 
 type TabId = 'player' | 'library' | 'apk';
 type ConsoleModeId = 'player' | 'core';
@@ -1106,104 +1107,8 @@ export function App() {
                     </button>
                   </div>
 
-                  {/* Бесконечная карусель «Моей волны» в стиле Яндекс Музыки между кнопками управления и нижней панелью */}
-                  <div className="mt-4 -mx-3 overflow-x-auto no-scrollbar">
-                    <div className="flex items-end gap-1 px-3 pb-1 min-w-max">
-                      {[
-                        {
-                          title: 'Только на русском',
-                          cmd: 'включи русскую волну',
-                          top: '#ff2a6d',
-                          core: '#8a0832',
-                          badge: 'Р',
-                        },
-                        {
-                          title: 'Радостно на душе',
-                          cmd: 'включи бодрую музыку',
-                          top: '#ff7b29',
-                          core: '#9c2d06',
-                          badge: '☀',
-                        },
-                        {
-                          title: 'Бежать быстрее ветра',
-                          cmd: 'включи энергичную музыку',
-                          top: '#5378b5',
-                          core: '#1f3054',
-                          badge: '⚡',
-                        },
-                        {
-                          title: 'Это поп!',
-                          cmd: 'включи поп',
-                          top: '#e01e84',
-                          core: '#6b093b',
-                          badge: '✦',
-                        },
-                        {
-                          title: 'Русский рок',
-                          cmd: 'включи русский рок',
-                          top: '#e53935',
-                          core: '#6e0e10',
-                          badge: '🎸',
-                        },
-                        {
-                          title: 'Любимое',
-                          cmd: 'включи мои лайки',
-                          top: '#ff3366',
-                          core: '#7a0b2b',
-                          badge: '♥',
-                        },
-                        {
-                          title: 'Спокойно на душе',
-                          cmd: 'включи спокойную музыку',
-                          top: '#26a69a',
-                          core: '#0b423d',
-                          badge: '〰',
-                        },
-                        {
-                          title: 'Тяжёлый звук',
-                          cmd: 'включи метал',
-                          top: '#8e24aa',
-                          core: '#380947',
-                          badge: '⚡',
-                        },
-                      ].map((orb, idx) => {
-                        const isCenter = idx === 1 || idx === 2;
-                        return (
-                          <button
-                            key={orb.title}
-                            type="button"
-                            onClick={() => executeCommand(orb.cmd)}
-                            className={`group relative flex w-28 h-32 shrink-0 flex-col items-center justify-start pt-2 transition-transform hover:scale-105 cursor-pointer ${
-                              isCenter ? '-translate-y-1.5' : 'translate-y-1 opacity-90'
-                            }`}
-                          >
-                            {/* 3D-эмблема на вершине сферы */}
-                            <span
-                              style={{
-                                background: `linear-gradient(135deg, ${orb.top}, ${orb.core})`,
-                                boxShadow: `0 0 18px ${orb.top}80`,
-                              }}
-                              className="z-10 flex h-9 w-9 items-center justify-center rounded-2xl border border-white/40 text-sm font-black text-white shadow-lg"
-                            >
-                              {orb.badge}
-                            </span>
-                            {/* Светящийся 3D-купол волны */}
-                            <div
-                              style={{
-                                background: `radial-gradient(circle at 50% 22%, ${orb.top}f2 0%, ${orb.core}eb 54%, rgba(7,8,15,0.96) 92%)`,
-                                boxShadow: `0 -6px 24px ${orb.top}45`,
-                              }}
-                              className="-mt-3 flex h-24 w-28 flex-col items-center justify-start rounded-t-full border-t border-white/30 px-2 pt-5 text-center"
-                            >
-                              <span className="text-[11px] font-semibold leading-tight text-white line-clamp-2">
-                                {orb.title}
-                              </span>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
+                  {/* 3D-колесо карточек жанров и настроений «Моей волны» (вращение пальцем, неоновые кольца, зеркальное отражение) */}
+                  <Wave3dRingCarousel onSelectCommand={executeCommand} />
 
                   {/* Сдвоенная стеклянная панель «Моя волна | Избранное» */}
                   <div className="mt-3 grid grid-cols-2 divide-x divide-white/[0.08] overflow-hidden rounded-2xl border border-white/[0.08] bg-[#131624]">
