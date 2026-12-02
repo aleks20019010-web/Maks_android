@@ -671,19 +671,86 @@ class YandexMusicClient(context: Context) {
         }
     }
 
+    data class RotorWaveBatch(
+        val batchId: String,
+        val tracks: List<YandexTrackMeta>,
+    )
+
     suspend fun fetchWaveTracks(stationId: String = "user:onyourwave"): List<YandexTrackMeta> =
+        fetchWaveTracksBatch(stationId).tracks
+
+    suspend fun fetchWaveTracksBatch(stationId: String = "user:onyourwave"): RotorWaveBatch =
         withContext(Dispatchers.IO) {
-            if (!isConfigured() || isTemporarilyDown() || !isNetworkAllowed()) return@withContext emptyList()
-            val body = httpGet("$BASE_URL/rotor/station/$stationId/tracks") ?: return@withContext emptyList()
+            if (!isConfigured() || isTemporarilyDown() || !isNetworkAllowed()) {
+                return@withContext RotorWaveBatch("", emptyList())
+            }
+            val body = httpGet("$BASE_URL/rotor/station/$stationId/tracks?settings2=true")
+                ?: return@withContext RotorWaveBatch("", emptyList())
             runCatching {
                 val root = json.parseToJsonElement(body).jsonObject
-                val seq = root["result"]?.jsonObject?.get("sequence")?.jsonArray ?: return@runCatching emptyList()
-                seq.mapNotNull { item ->
+                val resultObj = root["result"]?.jsonObject ?: return@runCatching RotorWaveBatch("", emptyList())
+                val batchId = resultObj["batchId"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val seq = resultObj["sequence"]?.jsonArray ?: return@runCatching RotorWaveBatch(batchId, emptyList())
+                val list = seq.mapNotNull { item ->
                     item.jsonObject["track"]?.jsonObject?.let { parseTrack(it) }
                 }
+                RotorWaveBatch(batchId = batchId, tracks = list)
             }.onFailure { Log.w(TAG, "fetchWaveTracks parse error: ${it.message}") }
-                .getOrDefault(emptyList())
+                .getOrDefault(RotorWaveBatch("", emptyList()))
         }
+
+    /**
+     * Отправляет обратную связь в Яндекс Ротор (trackStarted / trackFinished / skip / like / dislike),
+     * чтобы серверная волна Яндекса тоже мгновенно перестраивалась под действия пользователя.
+     */
+    suspend fun sendRotorFeedback(
+        stationId: String,
+        type: String,
+        trackId: String,
+        batchId: String = "",
+        totalPlayedSeconds: Float = 0f,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isConfigured() || isTemporarilyDown() || !isNetworkAllowed() || trackId.isBlank()) {
+            return@withContext false
+        }
+        val urlStr = buildString {
+            append("$BASE_URL/rotor/station/$stationId/feedback")
+            if (batchId.isNotBlank()) {
+                append("?batch-id=")
+                append(URLEncoder.encode(batchId, "UTF-8"))
+            }
+        }
+        val nowIso = java.time.Instant.now().toString()
+        val payload = org.json.JSONObject().apply {
+            put("type", type)
+            put("timestamp", nowIso)
+            put("trackId", trackId)
+            if (totalPlayedSeconds > 0f) {
+                put("totalPlayedSeconds", totalPlayedSeconds.toDouble())
+            }
+        }.toString()
+
+        runCatching {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("X-Yandex-Music-Client", CLIENT_HEADER)
+                setRequestProperty("Authorization", "OAuth ${getToken()}")
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+            try {
+                conn.outputStream.use { out ->
+                    out.write(payload.toByteArray(Charsets.UTF_8))
+                }
+                conn.responseCode in 200..299
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(false)
+    }
 
     suspend fun searchTracks(query: String, limit: Int = 5): List<YandexTrackMeta> =
         withContext(Dispatchers.IO) {

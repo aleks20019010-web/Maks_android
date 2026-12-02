@@ -36,30 +36,21 @@ object GenreSimilarity {
             yandexForeignSlugs = listOf("pop"),
         ),
         GenreBucket(
-            canonical = "dance",
-            aliases = listOf(
-                "dance", "disco", "eurodance", "club", "club-house", "dance hall",
-                "танцевальная", "диско",
-            ),
-            neighbors = listOf("electronic"),
-            yandexSlugs = listOf("dance"),
-            yandexRussianSlugs = listOf("dance"),
-            yandexForeignSlugs = listOf("dance"),
-        ),
-        GenreBucket(
             canonical = "electronic",
             aliases = listOf(
-                "electronic", "electronics", "electro", "edm", "edmgenre",
+                "electronic", "electronics", "electro", "electronica", "edm", "edmgenre",
                 "dnb", "drum and bass", "drum & bass", "jungle", "breakbeat",
-                "house", "deep house", "tech house", "euro-house", "techno", "trance",
-                "psytrance", "dubstep", "idm", "rave", "big beat", "downtempo", "trip-hop",
-                "электроника", "электро", "хаус", "техно", "транс", "дабстеп",
-                "драм-н-бейс", "днб", "драм",
+                "house", "deep house", "tech house", "euro-house", "progressive house", "electro house",
+                "techno", "minimal", "trance", "psytrance", "dubstep", "future bass", "idm", "rave",
+                "big beat", "downtempo", "trip-hop", "synthwave", "retrowave", "darkwave",
+                "hardstyle", "phonk", "drift phonk", "dance", "disco", "eurodance", "club", "club-house",
+                "электроника", "электро", "электронная", "хаус", "техно", "транс", "дабстеп",
+                "драм-н-бейс", "днб", "драм", "синтвейв", "ретровейв", "фонк", "танцевальная", "диско",
             ),
-            neighbors = listOf("dance"),
-            yandexSlugs = listOf("electronics", "electronic"),
-            yandexRussianSlugs = listOf("electronics", "electronic"),
-            yandexForeignSlugs = listOf("electronics", "electronic"),
+            neighbors = emptyList(),
+            yandexSlugs = listOf("electronics", "electronic", "dance"),
+            yandexRussianSlugs = listOf("electronics", "electronic", "dance"),
+            yandexForeignSlugs = listOf("electronics", "electronic", "dance"),
         ),
         GenreBucket(
             canonical = "rap",
@@ -138,13 +129,15 @@ object GenreSimilarity {
             canonical = "ambient",
             aliases = listOf(
                 "classical", "ambient", "neoclassical", "newage", "new age",
-                "soundtrack", "chill", "chillout", "lounge", "instrumental", "easy listening",
-                "классика", "эмбиент", "нью-эйдж",
+                "soundtrack", "ost", "score", "film score", "chill", "chillout", "lounge",
+                "instrumental", "easy listening", "piano", "orchestra", "orchestral",
+                "symphony", "opera", "baroque", "chamber",
+                "классика", "классическая", "эмбиент", "нью-эйдж", "саундтрек", "инструментальная", "пианино",
             ),
             neighbors = emptyList(),
-            yandexSlugs = listOf("ambient", "classical", "lofi"),
-            yandexRussianSlugs = listOf("ambient", "classical"),
-            yandexForeignSlugs = listOf("ambient", "classical", "lofi"),
+            yandexSlugs = listOf("classical", "ambient", "lofi"),
+            yandexRussianSlugs = listOf("classical", "ambient"),
+            yandexForeignSlugs = listOf("classical", "ambient", "lofi"),
         ),
         GenreBucket(
             canonical = "shanson",
@@ -306,9 +299,24 @@ object GenreSimilarity {
         return exact?.canonical.orEmpty()
     }
 
-    fun yandexStationChain(targetGenreRaw: String?, languageFilter: String? = null): List<String> {
+    fun yandexStationChain(
+        targetGenreRaw: String?,
+        languageFilter: String? = null,
+        mood: WaveMood = WaveMood.ANY,
+    ): List<String> {
         val clean = normalizeToken(targetGenreRaw.orEmpty())
-        if (clean.isBlank()) return listOf("user:onyourwave")
+        if (clean.isBlank()) {
+            return when (mood) {
+                WaveMood.ENERGETIC -> listOf("mood:energetic", "user:onyourwave")
+                WaveMood.CALM -> listOf("mood:calm", "user:onyourwave")
+                WaveMood.HEAVY -> if (languageFilter == "russian") {
+                    listOf("genre:rusrock", "genre:metal", "user:onyourwave")
+                } else {
+                    listOf("genre:metal", "genre:rock", "user:onyourwave")
+                }
+                WaveMood.ANY -> listOf("user:onyourwave")
+            }
+        }
         val bucket = resolveBucket(clean)
         val slugs = when {
             bucket == null -> listOf(clean)

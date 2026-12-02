@@ -219,15 +219,27 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         val now = System.currentTimeMillis()
         synchronized(writeLock) {
             insertEventLocked(now, "play_finish", trackId, artist, title, durationSec, "")
-            updateArtistLocked(artist, deltaWeight = +0.45, finishInc = 1, ts = now)
+            updateArtistLocked(artist, deltaWeight = +0.55, finishInc = 1, ts = now)
         }
     }
 
-    fun recordSkip(trackId: String, artist: String, title: String, secPlayed: Int) {
+    fun recordSkip(trackId: String, artist: String, title: String, secPlayed: Int, durationSec: Int = 0) {
         val now = System.currentTimeMillis()
+        val ratio = if (durationSec > 0) (secPlayed.toFloat() / durationSec.toFloat()).coerceIn(0f, 1f) else 0f
+        // Градация скипа как в Яндекс Музыке / Spotify:
+        // < 10 сек (или < 12%) — жёсткий реджект (-0.85)
+        // < 30 сек (или < 35%) — обычный скип (-0.50)
+        // > 55% трека прослушано — мягкий переход, почти нейтрально (-0.12)
+        val delta = when {
+            secPlayed < 10 || (durationSec > 0 && ratio < 0.12f) -> -0.85
+            secPlayed < 30 || (durationSec > 0 && ratio < 0.35f) -> -0.50
+            durationSec > 0 && ratio >= 0.55f -> -0.12
+            else -> -0.32
+        }
+        val extraRatio = if (durationSec > 0) "%.2f".format(java.util.Locale.US, ratio) else ""
         synchronized(writeLock) {
-            insertEventLocked(now, "skip", trackId, artist, title, secPlayed, "")
-            updateArtistLocked(artist, deltaWeight = -0.60, skipInc = 1, ts = now)
+            insertEventLocked(now, "skip", trackId, artist, title, secPlayed, extraRatio)
+            updateArtistLocked(artist, deltaWeight = delta, skipInc = 1, ts = now)
         }
     }
 
@@ -516,15 +528,41 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         runCatching {
             readableDatabase.rawQuery(
                 """
-                SELECT track_id, COUNT(*), MAX(ts)
+                SELECT track_id, artist, title,
+                       SUM(CASE WHEN event_type = 'play_start' THEN 1 ELSE 0 END),
+                       COUNT(*),
+                       MAX(ts)
                 FROM events
-                WHERE event_type IN ('play_start', 'play_finish') AND track_id != ''
-                GROUP BY track_id
+                WHERE event_type IN ('play_start', 'play_finish')
+                GROUP BY track_id, artist, title
                 """.trimIndent(),
                 null,
             ).use { c ->
                 while (c.moveToNext()) {
-                    map[c.getString(0)] = c.getInt(1) to c.getLong(2)
+                    val tid = c.getString(0).orEmpty()
+                    val artist = c.getString(1).orEmpty()
+                    val title = c.getString(2).orEmpty()
+                    val starts = c.getInt(3)
+                    val totalEvents = c.getInt(4)
+                    val plays = if (starts > 0) starts else totalEvents
+                    val maxTs = c.getLong(5)
+                    if (tid.isNotEmpty()) {
+                        val prev = map[tid]
+                        map[tid] = if (prev == null) {
+                            plays to maxTs
+                        } else {
+                            (prev.first + plays) to maxOf(prev.second, maxTs)
+                        }
+                    }
+                    val tKey = trackKey(artist, title)
+                    if (tKey.isNotEmpty()) {
+                        val prevKey = map[tKey]
+                        map[tKey] = if (prevKey == null) {
+                            plays to maxTs
+                        } else {
+                            maxOf(prevKey.first, plays) to maxOf(prevKey.second, maxTs)
+                        }
+                    }
                 }
             }
         }
@@ -555,6 +593,90 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
             }
         }
         return list
+    }
+
+    data class HistoryEvent(
+        val type: String,
+        val trackId: String,
+        val artist: String,
+        val title: String,
+        val timestampMs: Long,
+        val timeBucket: String,
+        val durationSec: Int,
+        val extra: String,
+    )
+
+    data class ArtistStatRecord(
+        val artistKey: String,
+        val artistDisplay: String,
+        val weight: Double,
+        val plays: Int,
+        val finishes: Int,
+        val skips: Int,
+        val likes: Int,
+        val dislikes: Int,
+        val lastTs: Long,
+    )
+
+    fun getEventsSince(sinceMs: Long, limit: Int = 1_500): List<HistoryEvent> {
+        val result = ArrayList<HistoryEvent>()
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT event_type, track_id, artist, title, ts, time_bucket, duration_sec, extra
+                FROM events
+                WHERE ts >= ?
+                ORDER BY ts ASC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(sinceMs.toString(), limit.toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    result += HistoryEvent(
+                        type = c.getString(0).orEmpty(),
+                        trackId = c.getString(1).orEmpty(),
+                        artist = c.getString(2).orEmpty(),
+                        title = c.getString(3).orEmpty(),
+                        timestampMs = c.getLong(4),
+                        timeBucket = c.getString(5).orEmpty(),
+                        durationSec = c.getInt(6),
+                        extra = c.getString(7).orEmpty(),
+                    )
+                }
+            }
+        }
+        return result
+    }
+
+    fun getArtistStatsMap(): Map<String, ArtistStatRecord> {
+        val map = HashMap<String, ArtistStatRecord>()
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT artist_key, artist_display, weight, plays, finishes, skips, likes, dislikes, last_ts
+                FROM artist_stats
+                """.trimIndent(),
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0).orEmpty()
+                    if (key.isNotEmpty()) {
+                        map[key] = ArtistStatRecord(
+                            artistKey = key,
+                            artistDisplay = c.getString(1).orEmpty(),
+                            weight = c.getDouble(2),
+                            plays = c.getInt(3),
+                            finishes = c.getInt(4),
+                            skips = c.getInt(5),
+                            likes = c.getInt(6),
+                            dislikes = c.getInt(7),
+                            lastTs = c.getLong(8),
+                        )
+                    }
+                }
+            }
+        }
+        return map
     }
 
     fun exportPreferencesJson(): String {

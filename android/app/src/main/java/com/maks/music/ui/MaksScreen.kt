@@ -21,8 +21,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -62,6 +65,7 @@ import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -364,6 +368,8 @@ fun MaksScreen(
     var activeTab by remember { mutableStateOf(MainTab.PLAYER) }
     var playerViewMode by remember { mutableStateOf(PlayerViewMode.PLAYER) }
     var showSettingsScreen by remember { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
 
     Box(
         modifier = Modifier
@@ -381,7 +387,8 @@ fun MaksScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .imePadding(),
         ) {
             Box(
                 modifier = Modifier
@@ -542,7 +549,8 @@ fun MaksScreen(
                 )
             }
 
-            val showMiniPlayer = (activeTab != MainTab.PLAYER || playerViewMode == PlayerViewMode.MAKS_CORE) &&
+            val showMiniPlayer = !isImeVisible &&
+                (activeTab != MainTab.PLAYER || playerViewMode == PlayerViewMode.MAKS_CORE) &&
                 player.currentTrack != null
             if (showMiniPlayer) {
                 MiniPlayerBar(
@@ -557,15 +565,17 @@ fun MaksScreen(
                 )
             }
 
-            BottomNavBar(
-                activeTab = activeTab,
-                onSelect = { tab ->
-                    if (tab == MainTab.PLAYER && activeTab == MainTab.PLAYER && playerViewMode == PlayerViewMode.MAKS_CORE) {
-                        playerViewMode = PlayerViewMode.PLAYER
-                    }
-                    activeTab = tab
-                },
-            )
+            if (!isImeVisible) {
+                BottomNavBar(
+                    activeTab = activeTab,
+                    onSelect = { tab ->
+                        if (tab == MainTab.PLAYER && activeTab == MainTab.PLAYER && playerViewMode == PlayerViewMode.MAKS_CORE) {
+                            playerViewMode = PlayerViewMode.PLAYER
+                        }
+                        activeTab = tab
+                    },
+                )
+            }
         }
     }
 }

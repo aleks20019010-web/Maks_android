@@ -133,6 +133,18 @@ class WaveCoordinator(
         return ok
     }
 
+    private fun resolveTrackStat(
+        track: LocalTrack,
+        trackStats: Map<String, Pair<Int, Long>>,
+    ): Pair<Int, Long>? {
+        trackStats[track.id]?.let { return it }
+        val key = MusicMemoryDb.trackKey(track.artist, track.title)
+        if (key.isNotEmpty()) {
+            trackStats[key]?.let { return it }
+        }
+        return null
+    }
+
     private fun isTrackEligible(
         track: LocalTrack,
         settings: WaveSettings,
@@ -152,17 +164,36 @@ class WaveCoordinator(
             "not-russian" -> if (track.isRussian) return false
         }
 
-        val targetGenre = settings.genreFilter?.trim()
-        if (!targetGenre.isNullOrBlank() && track.genre.isNotBlank()) {
-            if (!GenreSimilarity.isExactGenreMatch(track.genre, targetGenre)) {
+        val targetGenre = settings.genreFilter?.trim()?.lowercase()?.removePrefix("genre:")
+        if (!targetGenre.isNullOrBlank()) {
+            if (GenreSimilarity.matchWeight(track, targetGenre) < 1.0) {
                 return false
             }
         }
 
-        if (enforceCooldown && settings.character != WaveCharacter.FAVORITES) {
-            val lastPlayed = trackStats[track.id]?.second ?: 0L
-            if (lastPlayed > 0L && (nowMs - lastPlayed) < RECENT_COOLDOWN_MS) {
-                return false
+        val stat = resolveTrackStat(track, trackStats)
+        val playCount = stat?.first ?: 0
+        val lastPlayed = stat?.second ?: 0L
+
+        when (settings.character) {
+            WaveCharacter.FORGOTTEN -> {
+                // В режиме «Давно не слушал» строго отсекаем всё, что звучало за последние 48 часов (или 12 часов в мягком фоллбэке)
+                val minSilenceMs = if (enforceCooldown) FORGOTTEN_MIN_SILENCE_MS else RECENT_COOLDOWN_MS * 4L
+                if (lastPlayed > 0L && (nowMs - lastPlayed) < minSilenceMs) {
+                    return false
+                }
+            }
+            WaveCharacter.NEW -> {
+                if (enforceCooldown && playCount > 0) {
+                    return false
+                }
+            }
+            WaveCharacter.FAVORITES, WaveCharacter.ALL -> {
+                if (enforceCooldown && settings.character != WaveCharacter.FAVORITES) {
+                    if (lastPlayed > 0L && (nowMs - lastPlayed) < RECENT_COOLDOWN_MS) {
+                        return false
+                    }
+                }
             }
         }
 
@@ -190,6 +221,7 @@ class WaveCoordinator(
 
     companion object {
         private const val RECENT_COOLDOWN_MS = 3L * 3600L * 1000L
+        private const val FORGOTTEN_MIN_SILENCE_MS = 48L * 3600L * 1000L
         private const val RECENT_SESSION_LIMIT = 60
 
         fun canonicalKey(track: LocalTrack): String {

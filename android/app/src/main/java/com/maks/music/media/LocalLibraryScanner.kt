@@ -126,12 +126,66 @@ class LocalLibraryScanner(
         scanMediaStore(result, seenKeys, seenTrackIds, indexGenres)
         scanCustomFoldersFast(result, seenKeys, seenTrackIds, indexGenres)
 
+        propagateKnownArtistAndAlbumGenres(result)
         result.sortWith(compareBy<LocalTrack>({ it.artist.lowercase() }, { it.title.lowercase() }, { it.id }))
         rebuildIndexes(result)
         if (exportIndex) {
             writeIndexFile(result)
         }
         result
+    }
+
+    /**
+     * Если у части треков одного альбома или одного артиста тег жанра заполнен,
+     * а у других файлов этого же альбома/артиста тег пустой, наследуем достоверный жанр артиста/альбома.
+     */
+    private fun propagateKnownArtistAndAlbumGenres(list: MutableList<LocalTrack>): Int {
+        if (list.isEmpty()) return 0
+        val genericArtists = setOf(
+            "", "неизвестный артист", "unknown", "unknown artist", "various artists", "локальный файл", "va",
+        )
+        val albumGenreCounts = HashMap<String, MutableMap<String, Int>>()
+        val artistGenreCounts = HashMap<String, MutableMap<String, Int>>()
+
+        for (t in list) {
+            val cleanGenre = t.genre.trim()
+            if (cleanGenre.isEmpty()) continue
+            val canonical = GenreSimilarity.resolveBucket(cleanGenre)?.canonical ?: cleanGenre.lowercase()
+            val artistKey = normalizeYo(t.artist.trim().lowercase())
+            val albumKey = normalizeYo(t.album.trim().lowercase())
+
+            if (artistKey !in genericArtists) {
+                val map = artistGenreCounts.getOrPut(artistKey) { HashMap() }
+                map[canonical] = (map[canonical] ?: 0) + 1
+                if (albumKey.length >= 2) {
+                    val albMap = albumGenreCounts.getOrPut("$artistKey|$albumKey") { HashMap() }
+                    albMap[canonical] = (albMap[canonical] ?: 0) + 1
+                }
+            }
+        }
+
+        if (artistGenreCounts.isEmpty() && albumGenreCounts.isEmpty()) return 0
+
+        var updatedCount = 0
+        for (i in list.indices) {
+            val t = list[i]
+            if (t.genre.isNotBlank()) continue
+            val artistKey = normalizeYo(t.artist.trim().lowercase())
+            if (artistKey in genericArtists) continue
+            val albumKey = normalizeYo(t.album.trim().lowercase())
+
+            val byAlbum = if (albumKey.length >= 2) {
+                albumGenreCounts["$artistKey|$albumKey"]?.maxByOrNull { it.value }?.key
+            } else {
+                null
+            }
+            val inferred = byAlbum ?: artistGenreCounts[artistKey]?.maxByOrNull { it.value }?.key
+            if (!inferred.isNullOrBlank()) {
+                list[i] = t.copy(genre = inferred)
+                updatedCount++
+            }
+        }
+        return updatedCount
     }
 
     private fun loadIndexGenreMap(): Map<String, String> {
@@ -294,8 +348,8 @@ class LocalLibraryScanner(
             }
         }
         editor.apply()
-
-        if (changedCount > 0) {
+        val propagated = propagateKnownArtistAndAlbumGenres(updated)
+        if (changedCount > 0 || propagated > 0) {
             val finalCopy = updated.toList()
             synchronized(scanLock) {
                 if (tracks.size == finalCopy.size) {

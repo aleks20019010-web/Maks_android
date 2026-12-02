@@ -9,10 +9,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -43,6 +45,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -71,6 +75,9 @@ internal fun MaksCoreTab(
 ) {
     var commandText by remember { mutableStateOf("") }
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val density = LocalDensity.current
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
     val yandexPrefsClient = remember(context) { YandexMusicClient(context) }
     val isYandexConnected = remember(yandexPrefsClient) { yandexPrefsClient.isConfigured() }
 
@@ -129,14 +136,14 @@ internal fun MaksCoreTab(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f, fill = false),
+                .weight(1f, fill = true),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
             Box(
                 modifier = Modifier
-                    .widthIn(max = 264.dp)
-                    .fillMaxWidth(0.76f)
+                    .widthIn(max = if (isImeVisible) 130.dp else 264.dp)
+                    .weight(1f, fill = false)
                     .aspectRatio(1f)
                     .clip(RoundedCornerShape(24.dp))
                     .clickable { onPushToTalk() },
@@ -149,7 +156,7 @@ internal fun MaksCoreTab(
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(if (isImeVisible) 6.dp else 10.dp))
 
             val stateTitle = when {
                 ttsSpeaking -> "Макс отвечает…"
@@ -252,6 +259,7 @@ internal fun MaksCoreTab(
                         if (commandText.isNotBlank()) {
                             onSubmitCommand(commandText)
                             commandText = ""
+                            focusManager.clearFocus()
                         }
                     }),
                     modifier = Modifier.weight(1f),
@@ -261,6 +269,7 @@ internal fun MaksCoreTab(
                         if (commandText.isNotBlank()) {
                             onSubmitCommand(commandText)
                             commandText = ""
+                            focusManager.clearFocus()
                         } else {
                             onPushToTalk()
                         }
@@ -278,26 +287,28 @@ internal fun MaksCoreTab(
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaksColors.SpaceSurface)
-                    .border(1.dp, MaksColors.SpaceBorder, RoundedCornerShape(14.dp))
-                    .clickable { onToggleAlwaysListening() }
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "Фоновая активация по слову «Макс»",
-                    color = MaksColors.TextSecondary,
-                    fontSize = 13.sp,
-                )
-                NeonPillSwitch(
-                    checked = alwaysListening,
-                    onCheckedChange = { onToggleAlwaysListening() },
-                )
+            if (!isImeVisible) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaksColors.SpaceSurface)
+                        .border(1.dp, MaksColors.SpaceBorder, RoundedCornerShape(14.dp))
+                        .clickable { onToggleAlwaysListening() }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Фоновая активация по слову «Макс»",
+                        color = MaksColors.TextSecondary,
+                        fontSize = 13.sp,
+                    )
+                    NeonPillSwitch(
+                        checked = alwaysListening,
+                        onCheckedChange = { onToggleAlwaysListening() },
+                    )
+                }
             }
         }
     }
