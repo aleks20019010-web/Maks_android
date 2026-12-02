@@ -82,7 +82,6 @@ class SmartWaveEngine(
         lastAnchorArtistKey = ""
         lastAnchorGenreBucket = ""
         consecutiveSkipsInSession = 0
-        tasteMapEngine.invalidate()
     }
 
     fun recordSessionSkip(track: LocalTrack, completionRatio: Float) {
@@ -113,7 +112,6 @@ class SmartWaveEngine(
                 lastAnchorGenreBucket = ""
             }
         }
-        tasteMapEngine.invalidate()
     }
 
     fun recordSessionPositive(track: LocalTrack, isExplicitLike: Boolean = false) {
@@ -138,7 +136,9 @@ class SmartWaveEngine(
             val gStep = if (isExplicitLike) 1.30 else 1.14
             sessionGenreBoost[bucketKey] = (curGBoost * gStep).coerceAtMost(1.75)
         }
-        tasteMapEngine.invalidate()
+        if (isExplicitLike) {
+            tasteMapEngine.invalidate()
+        }
     }
 
     fun markPlayed(trackId: String) {
@@ -147,6 +147,29 @@ class SmartWaveEngine(
 
     fun markPlayed(track: LocalTrack) {
         coordinator.markPlayed(track)
+    }
+
+    /**
+     * Сверхбыстрая проверка (без SQLite и без блокировки UI): есть ли в локальном пуле хотя бы один трек под фильтр языка/жанра.
+     */
+    fun hasAnyLocalMatchFast(
+        allTracks: List<LocalTrack>,
+        settings: WaveSettings,
+        cachedBlacklistedTracks: Set<String> = emptySet(),
+        cachedBlacklistedArtists: Set<String> = emptySet(),
+    ): Boolean {
+        if (allTracks.isEmpty()) return false
+        val targetGenre = settings.genreFilter?.trim()?.lowercase()?.removePrefix("genre:")
+        for (t in allTracks) {
+            if (t.id in cachedBlacklistedTracks) continue
+            if (settings.languageFilter == "russian" && !t.isRussian) continue
+            if (settings.languageFilter == "not-russian" && t.isRussian) continue
+            if (!targetGenre.isNullOrBlank() && GenreSimilarity.matchWeight(t, targetGenre) < 1.0) continue
+            val artistKey = t.artist.trim().lowercase()
+            if (artistKey.isNotEmpty() && artistKey in cachedBlacklistedArtists) continue
+            return true
+        }
+        return false
     }
 
     fun buildQuickStartQueue(
@@ -162,6 +185,7 @@ class SmartWaveEngine(
         excludeTrackIds = emptySet(),
         cachedBlacklistedTracks = cachedBlacklistedTracks,
         cachedBlacklistedArtists = cachedBlacklistedArtists,
+        quickStart = true,
     )
 
     fun buildWaveQueue(
@@ -230,13 +254,14 @@ class SmartWaveEngine(
         excludeTrackIds: Set<String> = emptySet(),
         cachedBlacklistedTracks: Set<String>? = null,
         cachedBlacklistedArtists: Set<String>? = null,
+        quickStart: Boolean = false,
     ): List<LocalTrack> {
         if (allTracks.isEmpty()) return emptyList()
 
         val filtered = filterCandidatePool(
             allTracks = allTracks,
             settings = settings,
-            includeTasteMap = true,
+            includeTasteMap = !quickStart,
             cachedBlacklistedTracks = cachedBlacklistedTracks,
             cachedBlacklistedArtists = cachedBlacklistedArtists,
         )
@@ -244,8 +269,16 @@ class SmartWaveEngine(
 
         val baseFresh = filtered.fresh.filterNot { it.id in excludeTrackIds }
         val basePool = filtered.pool.filterNot { it.id in excludeTrackIds }
-        val rawCandidates = baseFresh.ifEmpty { basePool }
-        if (rawCandidates.isEmpty()) return emptyList()
+        val fullCandidates = baseFresh.ifEmpty { basePool }
+        if (fullCandidates.isEmpty()) return emptyList()
+
+        // Для быстрого старта первых 3 треков берём случайную выборку до 96 подходящих кандидатов,
+        // чтобы мгновенно начать воспроизведение за ~2 мс, пока полный хвост из 30 треков строится следом.
+        val rawCandidates = if (quickStart && fullCandidates.size > 96) {
+            fullCandidates.shuffled(random).take(96)
+        } else {
+            fullCandidates
+        }
 
         val anchorNeighbors = lastAnchorArtistKey
             .takeIf { it.isNotEmpty() }
@@ -708,7 +741,7 @@ class SmartWaveEngine(
         val tasteMap = if (includeTasteMap) {
             runCatching { tasteMapEngine.getOrBuild(allTracks) }.getOrNull()
         } else {
-            null
+            tasteMapEngine.peekCached()
         }
         val now = System.currentTimeMillis()
 

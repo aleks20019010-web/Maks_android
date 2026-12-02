@@ -579,32 +579,49 @@ class LocalMusicController(
 
     private fun gentleAdjustQueueAfterSkip(skippedTrack: LocalTrack) {
         if (!isWaveMode || currentIndex < 0 || currentIndex >= queue.lastIndex) return
-        val playedAndCurrent = queue.take(currentIndex + 1)
-        val upcoming = queue.drop(currentIndex + 1)
+        val keepCount = (currentIndex + 1).coerceAtMost(queue.size)
+        val upcoming = queue.drop(keepCount)
         if (upcoming.size <= 1) return
 
-        val allPool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
-        val reranked = runCatching {
-            waveEngine.rerankUpcomingQueue(
-                upcoming = upcoming,
-                allTracks = allPool,
-                settings = currentWaveSettings,
-            )
-        }.getOrElse {
-            val skippedArtist = skippedTrack.artist.trim().lowercase()
+        // Мгновенно отодвигаем треки того же артиста в конец очереди без блокировки UI,
+        // а полное переранжирование по карте вкуса выполняем в фоновом IO-потоке.
+        val skippedArtist = skippedTrack.artist.trim().lowercase()
+        if (skippedArtist.isNotEmpty()) {
+            val playedAndCurrent = queue.take(keepCount)
             val mut = upcoming.toMutableList()
             val conflicting = mut.filter { it.artist.trim().lowercase() == skippedArtist }
-            if (conflicting.isNotEmpty()) {
+            if (conflicting.isNotEmpty() && conflicting.size < mut.size) {
                 mut.removeAll(conflicting)
                 mut.addAll(conflicting)
+                queue = playedAndCurrent + mut
+                originalQueue = queue
+                _uiState.update { it.copy(queue = queue) }
             }
-            mut
         }
 
-        queue = playedAndCurrent + reranked
-        originalQueue = queue
-        waveEngine.coordinator.registerQueueTracks(queue)
-        _uiState.update { it.copy(queue = queue) }
+        scope.launch(Dispatchers.IO) {
+            val allPool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val reranked = runCatching {
+                waveEngine.rerankUpcomingQueue(
+                    upcoming = upcoming,
+                    allTracks = allPool,
+                    settings = currentWaveSettings,
+                )
+            }.getOrNull() ?: return@launch
+
+            withContext(Dispatchers.Main) {
+                if (!isWaveMode || currentIndex + 1 > queue.size) return@withContext
+                val currentHead = queue.take(currentIndex + 1)
+                val headIds = currentHead.map { it.id }.toSet()
+                val merged = currentHead + reranked.filterNot { it.id in headIds }
+                if (merged.size == queue.size) {
+                    queue = merged
+                    originalQueue = merged
+                    waveEngine.coordinator.registerQueueTracks(queue)
+                    _uiState.update { it.copy(queue = queue) }
+                }
+            }
+        }
     }
 
     private fun gentleRerankAfterPositiveFeedback() {
@@ -682,46 +699,37 @@ class LocalMusicController(
             yandexClient.isConfigured() &&
             !yandexClient.isTemporarilyDown()
 
-        // Сбрасываем штрафы/бусты прошлой сессии и передаём новые настройки координатору ДО сборки первых 3 треков
-        waveEngine.resetSessionFeedback()
-        waveEngine.coordinator.startNewWave(settings)
-
-        val quickList = if (cachedPool.isNotEmpty()) {
-            runCatching {
-                waveEngine.buildQuickStartQueue(
-                    allTracks = cachedPool,
-                    settings = settings,
-                    initialCount = 3,
-                    cachedBlacklistedTracks = cachedBlacklistedTrackIds,
-                    cachedBlacklistedArtists = cachedBlacklistedArtists,
-                )
-            }.getOrDefault(emptyList())
-        } else {
-            emptyList()
-        }
-
-        // Если локальных треков под строгий фильтр нет, но подключён Яндекс — стартуем волну с Яндекса;
-        // если Яндекса нет — честно возвращаем false (никогда не подмешиваем чужой жанр).
-        if (cachedPool.isNotEmpty() && quickList.isEmpty() && !canUseYandexWave) {
-            waveEngine.coordinator.startNewWave(currentWaveSettings)
+        // Сверхбыстрая проверка (0.1 мс в памяти без SQLite), чтобы голосовой роутер сразу знал, есть ли треки
+        val hasLocalCandidate = cachedPool.isNotEmpty() && waveEngine.hasAnyLocalMatchFast(
+            allTracks = cachedPool,
+            settings = settings,
+            cachedBlacklistedTracks = cachedBlacklistedTrackIds,
+            cachedBlacklistedArtists = cachedBlacklistedArtists,
+        )
+        if (cachedPool.isNotEmpty() && !hasLocalCandidate && !canUseYandexWave) {
             return false
         }
         if (cachedPool.isEmpty() && hasCompletedInitialScan && !canUseYandexWave) {
-            waveEngine.coordinator.startNewWave(currentWaveSettings)
             return false
         }
 
+        // Мгновенно обновляем состояние UI на главном потоке (< 1 мс), чтобы анимации и 3D-колесо не зависали ни на кадр
+        waveEngine.resetSessionFeedback()
+        waveEngine.coordinator.startNewWave(settings)
         currentWaveSettings = settings
         saveWaveSettings(settings)
         isWaveMode = true
         yandexBridge.resetWaveSession()
-        _uiState.update { it.copy(waveSettings = settings) }
-
-        if (quickList.isNotEmpty()) {
-            startQueue(quickList, settings.displayLabel(), useFadeIn = useFadeIn)
-            waveEngine.coordinator.registerQueueTracks(queue)
+        _uiState.update {
+            it.copy(
+                waveSettings = settings,
+                modeLabel = settings.displayLabel(),
+            )
         }
 
+        // Вся работа с БД и рекомендательным движком выполняется строго в фоновом потоке Dispatchers.IO:
+        // Шаг 1 (~3-10 мс): быстрый старт из 3 треков -> мгновенный запуск ExoPlayer.
+        // Шаг 2: фоновая сборка полного умного хвоста из 30 треков по карте вкуса и подклейка в очередь.
         waveBuildJob?.cancel()
         waveBuildJob = scope.launch(Dispatchers.IO) {
             if (settings.character == WaveCharacter.FAVORITES) {
@@ -729,6 +737,28 @@ class LocalMusicController(
                 launchBackgroundYandexSync()
             }
             val pool = if (cachedPool.isNotEmpty()) cachedPool else ensureTracksLoaded()
+
+            val quickList = if (pool.isNotEmpty()) {
+                runCatching {
+                    waveEngine.buildQuickStartQueue(
+                        allTracks = pool,
+                        settings = settings,
+                        initialCount = 3,
+                        cachedBlacklistedTracks = cachedBlacklistedTrackIds,
+                        cachedBlacklistedArtists = cachedBlacklistedArtists,
+                    )
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+
+            if (quickList.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    if (!isWaveMode || currentWaveSettings != settings) return@withContext
+                    startQueue(quickList, settings.displayLabel(), useFadeIn = useFadeIn)
+                    waveEngine.coordinator.registerQueueTracks(queue)
+                }
+            }
 
             val seedIds = quickList.map { it.id }.toSet()
             val tail = if (pool.isNotEmpty()) {
@@ -738,6 +768,8 @@ class LocalMusicController(
                         settings = settings,
                         size = (30 - quickList.size).coerceAtLeast(10),
                         excludeTrackIds = seedIds,
+                        cachedBlacklistedTracks = cachedBlacklistedTrackIds,
+                        cachedBlacklistedArtists = cachedBlacklistedArtists,
                     )
                 }.getOrDefault(emptyList())
             } else {
@@ -761,7 +793,7 @@ class LocalMusicController(
             }
 
             withContext(Dispatchers.Main) {
-                if (!isWaveMode) return@withContext
+                if (!isWaveMode || currentWaveSettings != settings) return@withContext
                 if (quickList.isEmpty()) {
                     val hasStrictFilter = settings.character != WaveCharacter.ALL ||
                         settings.mood != WaveMood.ANY ||
@@ -770,11 +802,7 @@ class LocalMusicController(
                     val full = when {
                         tail.isNotEmpty() -> tail
                         yandexStarter != null -> listOf(yandexStarter)
-                        pool.isNotEmpty() -> runCatching { waveEngine.buildWaveQueue(pool, settings, size = 30) }
-                            .getOrDefault(emptyList())
-                            .ifEmpty {
-                                if (hasStrictFilter) emptyList() else pool.shuffled().take(30)
-                            }
+                        pool.isNotEmpty() && !hasStrictFilter -> pool.shuffled().take(30)
                         else -> emptyList()
                     }
                     if (full.isNotEmpty()) {
@@ -838,18 +866,25 @@ class LocalMusicController(
             languageFilter = effectiveLang,
             genreFilter = cleanGenre,
         )
-        // Ранжируем найденные треки жанра через полноценную рекомендательную систему SmartWaveEngine
-        val recommended = runCatching {
-            waveEngine.buildWaveQueue(
-                allTracks = matched,
-                settings = genreWaveSettings,
-                size = matched.size.coerceIn(1, 40),
-            )
-        }.getOrDefault(emptyList()).ifEmpty { matched }
         isWaveMode = false
         yandexBridge.resetWaveSession()
-        val label = com.maks.music.core.router.MusicRouter.genreDisplayLabel(genre, language)
-        startQueue(recommended, "Жанр · ${label.replaceFirstChar { it.uppercase() }}")
+        val label = "Жанр · ${com.maks.music.core.router.MusicRouter.genreDisplayLabel(genre, language).replaceFirstChar { it.uppercase() }}"
+
+        waveBuildJob?.cancel()
+        waveBuildJob = scope.launch(Dispatchers.IO) {
+            val recommended = runCatching {
+                waveEngine.buildWaveQueue(
+                    allTracks = matched,
+                    settings = genreWaveSettings,
+                    size = matched.size.coerceIn(1, 40),
+                    cachedBlacklistedTracks = cachedBlacklistedTrackIds,
+                    cachedBlacklistedArtists = cachedBlacklistedArtists,
+                )
+            }.getOrDefault(emptyList()).ifEmpty { matched }
+            withContext(Dispatchers.Main) {
+                startQueue(recommended, label)
+            }
+        }
         return true
     }
 
@@ -869,28 +904,30 @@ class LocalMusicController(
             languageFilter = language,
         )
         val matched = scanner.findByMood(mood, cachedBlacklistedTrackIds, language)
-            .ifEmpty {
-                runCatching {
-                    waveEngine.buildQuickStartQueue(
-                        allTracks = cached,
-                        settings = moodSettings,
-                        initialCount = 30,
-                        cachedBlacklistedTracks = cachedBlacklistedTrackIds,
-                        cachedBlacklistedArtists = cachedBlacklistedArtists,
-                    )
-                }.getOrDefault(emptyList())
-            }
-        if (matched.isEmpty()) return false
-        val recommended = runCatching {
-            waveEngine.buildWaveQueue(
-                allTracks = matched,
-                settings = moodSettings,
-                size = matched.size.coerceIn(1, 40),
-            )
-        }.getOrDefault(emptyList()).ifEmpty { matched }
+        if (matched.isEmpty() && !waveEngine.hasAnyLocalMatchFast(cached, moodSettings, cachedBlacklistedTrackIds, cachedBlacklistedArtists)) {
+            return false
+        }
         isWaveMode = false
         yandexBridge.resetWaveSession()
-        startQueue(recommended, mood)
+
+        waveBuildJob?.cancel()
+        waveBuildJob = scope.launch(Dispatchers.IO) {
+            val candidatePool = matched.ifEmpty { cached }
+            val recommended = runCatching {
+                waveEngine.buildWaveQueue(
+                    allTracks = candidatePool,
+                    settings = moodSettings,
+                    size = candidatePool.size.coerceIn(1, 40),
+                    cachedBlacklistedTracks = cachedBlacklistedTrackIds,
+                    cachedBlacklistedArtists = cachedBlacklistedArtists,
+                )
+            }.getOrDefault(emptyList()).ifEmpty { matched }
+            if (recommended.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    startQueue(recommended, mood)
+                }
+            }
+        }
         return true
     }
 

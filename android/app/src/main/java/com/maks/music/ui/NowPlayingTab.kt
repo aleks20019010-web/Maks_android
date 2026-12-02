@@ -515,7 +515,7 @@ internal fun NowPlayingTab(
             },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(176.dp),
+                .height(192.dp),
         )
 
         // 4. Плашка «Далее: …» + нижняя сдвоенная панель «Моя волна | Избранное»

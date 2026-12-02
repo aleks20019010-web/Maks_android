@@ -224,16 +224,7 @@ class WaveCoordinator(
         private const val FORGOTTEN_MIN_SILENCE_MS = 48L * 3600L * 1000L
         private const val RECENT_SESSION_LIMIT = 60
 
-        fun canonicalKey(track: LocalTrack): String {
-            val a = normalizePart(track.artist)
-            val t = normalizePart(track.title)
-            return if (t.isBlank()) "" else "$a::$t"
-        }
-
-        private fun normalizePart(raw: String): String =
-            raw.lowercase()
-                .replace(Regex("""[^a-z\u0430-\u044f\u04510-9 ]"""), " ")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
+        fun canonicalKey(track: LocalTrack): String =
+            MusicMemoryDb.trackKey(track.artist, track.title)
     }
 }

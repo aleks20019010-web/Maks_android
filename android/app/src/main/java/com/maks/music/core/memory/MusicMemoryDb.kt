@@ -1054,26 +1054,38 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
             "The Prodigy" to "Smack My Bitch Up",
         )
 
-        private fun normalizeKeyString(raw: String): String {
-            return raw.lowercase()
-                .replace('ё', 'е')
-                .replace(Regex("""[^a-z\u0430-\u044f0-9: ]"""), " ")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
+        private fun fastNormalizeKeyPart(raw: String, allowColon: Boolean = false): String {
+            if (raw.isEmpty()) return ""
+            val sb = StringBuilder(raw.length)
+            var lastWasSpace = true
+            for (i in 0 until raw.length) {
+                val ch = raw[i].lowercaseChar().let { if (it == 'ё') 'е' else it }
+                val isValid = (ch in 'a'..'z') ||
+                    (ch in 'а'..'я') ||
+                    (ch in '0'..'9') ||
+                    (allowColon && ch == ':')
+                if (isValid) {
+                    sb.append(ch)
+                    lastWasSpace = false
+                } else if (!lastWasSpace) {
+                    sb.append(' ')
+                    lastWasSpace = true
+                }
+            }
+            if (sb.isNotEmpty() && sb[sb.length - 1] == ' ') {
+                sb.setLength(sb.length - 1)
+            }
+            return sb.toString()
         }
 
+        private fun normalizeKeyString(raw: String): String =
+            fastNormalizeKeyPart(raw, allowColon = true)
+
         fun trackKey(artist: String, title: String): String {
-            val a = artist.lowercase()
-                .replace('ё', 'е')
-                .replace(Regex("""[^a-z\u0430-\u044f0-9 ]"""), " ")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
-            val t = title.lowercase()
-                .replace('ё', 'е')
-                .replace(Regex("""[^a-z\u0430-\u044f0-9 ]"""), " ")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
-            return if (t.isBlank()) "" else "$a::$t"
+            val t = fastNormalizeKeyPart(title, allowColon = false)
+            if (t.isEmpty()) return ""
+            val a = fastNormalizeKeyPart(artist, allowColon = false)
+            return "$a::$t"
         }
 
         private fun externalDirOrNull(): File? = runCatching {

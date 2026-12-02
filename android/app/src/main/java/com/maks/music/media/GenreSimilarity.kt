@@ -151,6 +151,10 @@ object GenreSimilarity {
         ),
     )
 
+    private val MULTI_SPACE_REGEX = Regex("""\s+""")
+    private val resolvedBucketsCache = java.util.concurrent.ConcurrentHashMap<String, List<GenreBucket>>()
+    private val singleBucketCache = java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<GenreBucket>>()
+
     private val aliasToBucket: Map<String, GenreBucket> = buildMap {
         for (b in buckets) {
             put(normalizeToken(b.canonical), b)
@@ -165,7 +169,7 @@ object GenreSimilarity {
             .lowercase()
             .replace('ё', 'е')
             .removePrefix("genre:")
-            .replace(Regex("""\s+"""), " ")
+            .replace(MULTI_SPACE_REGEX, " ")
 
     private fun splitGenreTokens(rawGenre: String): List<String> {
         val normalized = EmbeddedCoverParser.normalizeGenreTag(rawGenre)
@@ -179,7 +183,7 @@ object GenreSimilarity {
         if (token.isBlank()) return null
         // 1. Точное совпадение токена или его варианта с пробелами вместо дефиса
         aliasToBucket[token]?.let { return it }
-        val spaced = token.replace('-', ' ').replace('_', ' ').replace(Regex("""\s+"""), " ").trim()
+        val spaced = token.replace('-', ' ').replace('_', ' ').replace(MULTI_SPACE_REGEX, " ").trim()
         aliasToBucket[spaced]?.let { return it }
 
         // 2. Совпадение по границам целых слов для составных тегов (например "russian pop music", "deep house 2024")
@@ -201,21 +205,31 @@ object GenreSimilarity {
     }
 
     fun resolveBucket(rawGenre: String): GenreBucket? {
+        if (rawGenre.isBlank()) return null
+        singleBucketCache[rawGenre]?.let { return it.orElse(null) }
         val clean = normalizeToken(rawGenre)
-        if (clean.isBlank()) return null
-        matchSingleTokenToBucket(clean)?.let { return it }
-        for (token in splitGenreTokens(rawGenre)) {
-            matchSingleTokenToBucket(token)?.let { return it }
+        if (clean.isBlank()) {
+            singleBucketCache[rawGenre] = java.util.Optional.empty()
+            return null
         }
-        return null
+        val resolved = matchSingleTokenToBucket(clean)
+            ?: splitGenreTokens(rawGenre).firstNotNullOfOrNull { matchSingleTokenToBucket(it) }
+        if (singleBucketCache.size > 2048) singleBucketCache.clear()
+        singleBucketCache[rawGenre] = java.util.Optional.ofNullable(resolved)
+        return resolved
     }
 
     /**
      * Возвращает упорядоченный список всех жанровых корзин трека (первая — основной жанр).
      */
     fun resolveAllBuckets(rawGenre: String): List<GenreBucket> {
+        if (rawGenre.isBlank()) return emptyList()
+        resolvedBucketsCache[rawGenre]?.let { return it }
         val tokens = splitGenreTokens(rawGenre)
-        if (tokens.isEmpty()) return emptyList()
+        if (tokens.isEmpty()) {
+            resolvedBucketsCache[rawGenre] = emptyList()
+            return emptyList()
+        }
         val seen = LinkedHashSet<String>()
         val result = mutableListOf<GenreBucket>()
         for (token in tokens) {
@@ -224,6 +238,8 @@ object GenreSimilarity {
                 result += b
             }
         }
+        if (resolvedBucketsCache.size > 2048) resolvedBucketsCache.clear()
+        resolvedBucketsCache[rawGenre] = result
         return result
     }
 
@@ -233,11 +249,11 @@ object GenreSimilarity {
     fun isExactGenreMatch(rawGenre: String, targetGenreRaw: String): Boolean {
         val targetClean = normalizeToken(targetGenreRaw)
         if (targetClean.isBlank()) return true
-        val trackTokens = splitGenreTokens(rawGenre)
-        if (trackTokens.isEmpty()) return false
+        if (rawGenre.isBlank()) return false
 
         val targetBucket = resolveBucket(targetClean)
         if (targetBucket == null) {
+            val trackTokens = splitGenreTokens(rawGenre)
             return trackTokens.any { it == targetClean }
         }
 
@@ -295,7 +311,7 @@ object GenreSimilarity {
         val clean = normalizeToken(folderName)
         if (clean.isBlank()) return ""
         val exact = aliasToBucket[clean]
-            ?: aliasToBucket[clean.replace('-', ' ').replace('_', ' ').replace(Regex("""\s+"""), " ").trim()]
+            ?: aliasToBucket[clean.replace('-', ' ').replace('_', ' ').replace(MULTI_SPACE_REGEX, " ").trim()]
         return exact?.canonical.orEmpty()
     }
 

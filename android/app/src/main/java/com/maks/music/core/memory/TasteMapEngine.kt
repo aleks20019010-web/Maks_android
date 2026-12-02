@@ -54,13 +54,15 @@ class TasteMapEngine(
         cachedAtMs = 0L
     }
 
+    fun peekCached(): TasteMap? = cachedMap
+
     fun getOrBuild(tracks: List<LocalTrack>): TasteMap {
         if (tracks.isEmpty()) return TasteMap()
         val now = System.currentTimeMillis()
         val bucket = TimeBucket.current()
         val key = buildCacheKey(tracks, bucket)
         val existing = cachedMap
-        if (cachedKey == key && existing != null && (now - cachedAtMs) < 90_000L) {
+        if (cachedKey == key && existing != null && (now - cachedAtMs) < 120_000L) {
             return existing
         }
         val built = buildInternal(tracks, bucket, now)
@@ -71,14 +73,9 @@ class TasteMapEngine(
     }
 
     private fun buildCacheKey(tracks: List<LocalTrack>, bucket: String): String {
-        var h = 17
-        for (t in tracks) {
-            h = 31 * h + t.id.hashCode()
-            h = 31 * h + t.genre.hashCode()
-        }
-        val likedCount = runCatching { memoryDb.getLikedTrackKeys().size }.getOrDefault(0)
-        val bannedCount = runCatching { memoryDb.getBlacklistedTrackIds().size }.getOrDefault(0)
-        return "${tracks.size}:$h:$bucket:$likedCount:$bannedCount"
+        val firstId = tracks.firstOrNull()?.id.orEmpty()
+        val lastId = tracks.lastOrNull()?.id.orEmpty()
+        return "${tracks.size}:$firstId:$lastId:$bucket"
     }
 
     private fun bucketForTs(ts: Long): String {
