@@ -134,190 +134,6 @@ private val FallbackCosmicPalette = AmbientPalette(
     contrastMode = -0.35f,
 )
 
-/**
- * AGSL GPU-шейдер динамической космической туманности (Android 13+):
- * - C∞-гладкие перетекающие облака без решёточных углов, ломаных линий и "червей";
- * - чёткое заметное плавное перемещение цветовых потоков по экрану;
- * - мягкое смешивание оттенков в местах соприкосновения облаков без превращения в грязно-бурый фон;
- * - истинный контраст: глубокие тёмные разломы для светлых обложек и яркие светящиеся переливы для тёмных.
- */
-private const val COSMIC_LIGHTNING_NETWORK_AGSL = """
-    uniform float2 iResolution;
-    uniform float iTime;
-    uniform float iIntensity;
-    uniform float iBass;
-    uniform float iMid;
-    uniform float iHigh;
-    uniform float iAccent;
-    uniform float2 iFlow;
-    uniform float iContrastMode;
-    uniform float3 c1;
-    uniform float3 c2;
-    uniform float3 c3;
-    uniform float3 cCore;
-
-    float2 curvedFlowWarp(float2 p, float t, float warpAmt) {
-        float wx = sin(p.y * 1.65 + t * 0.72 + 0.75 * cos(p.x * 1.25 - t * 0.44));
-        float wy = cos(p.x * 1.55 - t * 0.64 + 0.75 * sin(p.y * 1.32 + t * 0.51));
-        float2 r = float2(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80);
-        float wx2 = cos(r.y * 2.35 - t * 0.88) * 0.42;
-        float wy2 = sin(r.x * 2.25 + t * 0.82) * 0.42;
-        return p + (float2(wx, wy) + float2(wx2, wy2)) * (warpAmt * 0.24);
-    }
-
-    float orbPlume(float2 q, float2 center, float invRadiusSq) {
-        float2 d = q - center;
-        return exp(-dot(d, d) * invRadiusSq);
-    }
-
-    // Смешивание двух оттенков без провала в пыльный серый/бурый тон на границе
-    float3 mixVivid(float3 a, float3 b, float t) {
-        float minA = min(min(a.r, a.g), a.b);
-        float maxA = max(max(a.r, a.g), a.b);
-        float minB = min(min(b.r, b.g), b.b);
-        float maxB = max(max(b.r, b.g), b.b);
-
-        float3 m = mix(a, b, t);
-        float minM = min(min(m.r, m.g), m.b);
-        float maxM = max(max(m.r, m.g), m.b);
-        float curChroma = maxM - minM;
-
-        float targetChroma = max(mix(maxA - minA, maxB - minB, t), 0.001);
-        float oppFactor = 1.0 - clamp(curChroma / targetChroma, 0.0, 1.0);
-        float tCrisp = mix(t, smoothstep(0.36, 0.64, t), oppFactor * 0.85);
-
-        float3 m2 = mix(a, b, tCrisp);
-        float targetMin = mix(minA, minB, tCrisp);
-        float targetMax = mix(maxA, maxB, tCrisp);
-        float min2 = min(min(m2.r, m2.g), m2.b);
-
-        float3 clean = max(m2 - float3(max(min2 - targetMin, 0.0) * 0.86), float3(0.0));
-        float cleanMax = max(max(clean.r, clean.g), clean.b);
-        if (cleanMax > 0.001) {
-            clean *= clamp(targetMax / cleanMax, 0.92, 2.40);
-        }
-        return clean;
-    }
-
-    half4 main(float2 fragCoord) {
-        float2 res = max(iResolution, float2(1.0));
-        float2 uv = fragCoord / res;
-        float aspect = res.x / res.y;
-
-        float2 coverOrigin = float2(0.50, 0.225);
-        float2 p = float2((uv.x - coverOrigin.x) * aspect, uv.y - coverOrigin.y);
-        float dist = length(p);
-
-        float t = iTime * 0.62;
-        float warpAmt = 0.82 + iMid * 0.34;
-        float breath = 1.0 - iBass * 0.08;
-        float2 q = curvedFlowWarp(p * breath + iFlow * 0.28, t, warpAmt);
-
-        // 1. Первичный цветовой поток c1 (крупные плавно движущиеся облака)
-        float2 c1A = float2(0.36 * cos(t * 0.54 + 0.4), 0.22 * sin(t * 0.41 - 0.3));
-        float2 c1B = float2(-0.34 * sin(t * 0.46 + 1.5), 0.28 * cos(t * 0.50 + 1.1));
-        float wave1 = 0.5 + 0.5 * sin(q.x * 2.15 - q.y * 1.45 + t * 0.76 + iFlow.x * 1.2);
-        float m1 = clamp(
-            orbPlume(q, c1A, 2.75) * 0.95 +
-            orbPlume(q, c1B, 3.05) * 0.84 +
-            smoothstep(0.46, 0.96, wave1) * 0.40,
-            0.0,
-            1.0
-        );
-
-        // 2. Вторичный цветовой поток c2 (независимая орбита и противофаза)
-        float2 c2A = float2(0.40 * sin(t * 0.48 + 2.2), -0.18 * cos(t * 0.39 + 0.9));
-        float2 c2B = float2(-0.30 * cos(t * 0.57 + 0.6), 0.32 * sin(t * 0.44 - 1.7));
-        float wave2 = 0.5 + 0.5 * cos(q.x * 1.85 + q.y * 2.10 - t * 0.68 - iFlow.y * 1.1);
-        float m2 = clamp(
-            orbPlume(q, c2A, 2.85) * 0.95 +
-            orbPlume(q, c2B, 3.15) * 0.84 +
-            smoothstep(0.48, 0.96, wave2) * 0.38,
-            0.0,
-            1.0
-        );
-
-        // 3. Контрастный поток c3 (тёмный глубинный на светлых обложках / яркий неоновый на тёмных)
-        float2 c3A = float2(0.38 * cos(t * 0.51 + 3.8), -0.20 * sin(t * 0.45 + 2.4));
-        float2 c3B = float2(-0.36 * sin(t * 0.42 - 1.1), 0.24 * cos(t * 0.56 + 2.9));
-        float wave3 = 0.5 + 0.5 * sin(q.x * 2.40 + q.y * 1.75 + t * 0.84 - iFlow.x * 0.9);
-        float m3 = clamp(
-            orbPlume(q, c3A, 2.70) * 0.92 +
-            orbPlume(q, c3B, 3.05) * 0.80 +
-            smoothstep(0.48, 0.97, wave3) * 0.42,
-            0.0,
-            1.0
-        );
-
-        // Чистое смешивание c1 и c2 без серой дымки на границе облаков
-        float w1 = pow(m1, 1.42);
-        float w2 = pow(m2, 1.42);
-        float ratio12 = w2 / max(w1 + w2, 0.001);
-        float3 cloudHue = mixVivid(c1, c2, smoothstep(0.16, 0.84, ratio12));
-        float cloudEnergy = clamp(max(w1, w2) + min(w1, w2) * 0.22, 0.0, 1.0);
-        cloudEnergy = pow(cloudEnergy, 1.14);
-
-        float lightCoverAmt = clamp(iContrastMode, 0.0, 1.0);
-        float darkCoverAmt = clamp(-iContrastMode, 0.0, 1.0);
-
-        // Для светлых обложек: m3 вырезает глубокие чистые тёмные русла между яркими облаками
-        float shadowChannel = pow(m3, 1.28) * (0.24 + 0.62 * lightCoverAmt);
-        float sculptedCloud = cloudEnergy * (1.0 - shadowChannel * 0.82);
-
-        // Глубокий чистый космический фон без мутного подъёма чёрного
-        float3 spaceVoid = float3(0.004, 0.003, 0.012);
-        float3 deepChannel = c3 * (pow(m3, 1.35) * (0.28 + 0.22 * lightCoverAmt));
-        float3 nebula = spaceVoid + deepChannel * (1.0 - smoothstep(0.15, 0.72, sculptedCloud));
-
-        // Насыщенные сочные облака c1/c2 поверх чистого тёмного космоса без бурых переходов
-        float cloudMask = smoothstep(0.10, 0.86, sculptedCloud);
-        nebula = mixVivid(nebula, cloudHue * (0.94 + 0.18 * sculptedCloud), cloudMask);
-
-        // Для тёмных и средних обложек: яркий неоновый контрастный слой c3 без белёсой пыли
-        float darkRibbonFactor = max(darkCoverAmt, (1.0 - lightCoverAmt) * 0.35);
-        if (darkRibbonFactor > 0.02) {
-            float brightPlume = pow(m3, 1.24) * darkRibbonFactor;
-            float ribbon = smoothstep(0.58, 0.98, 0.5 + 0.5 * sin(q.x * 2.8 - q.y * 2.2 + t * 0.95));
-            float3 brightTint = mixVivid(c3, cCore, ribbon * 0.16);
-            float neonAdd = clamp(brightPlume * 0.72 + ribbon * darkCoverAmt * 0.20, 0.0, 0.88);
-            nebula = max(nebula, brightTint * neonAdd) + brightTint * (neonAdd * 0.26 * (1.0 - nebula));
-        }
-
-        // Чистое гало вокруг обложки трека
-        float coverAura = exp(-dist * (2.30 - iBass * 0.32));
-        float3 auraTint = mixVivid(c1, mixVivid(c2, c3, darkCoverAmt * 0.42), 0.5 + 0.5 * sin(t * 0.75 + p.x * 2.0));
-        nebula += auraTint * (coverAura * (0.32 + iBass * 0.16 + iAccent * 0.22) * (1.0 - lightCoverAmt * 0.22));
-
-        // Повышение чистоты цвета и удаление остаточной серой дымки ("пыльности")
-        float luma = dot(nebula, float3(0.299, 0.587, 0.114));
-        nebula = max(mix(float3(luma), nebula, 1.44), float3(0.0));
-        float minChan = min(min(nebula.r, nebula.g), nebula.b);
-        float maxChan = max(max(nebula.r, nebula.g), nebula.b);
-        nebula = max(nebula - float3(minChan * 0.28 * (1.0 - maxChan * 0.50)), float3(0.0));
-
-        float peak = max(max(nebula.r, nebula.g), nebula.b);
-        if (peak > 0.94) {
-            float softPeak = 0.94 + (peak - 0.94) / (1.0 + (peak - 0.94) * 2.4);
-            nebula *= softPeak / peak;
-        }
-
-        // Лёгкая защита читаемости статус-бара и названия трека без замутнения всего экрана
-        float guardFloor = mix(0.90, 0.78, lightCoverAmt);
-        float statusGuard = guardFloor + (1.0 - guardFloor) * smoothstep(0.015, 0.095, uv.y);
-        float titleBandDist = abs(uv.y - 0.41);
-        float titleGuard = (guardFloor + 0.04) + (0.96 - guardFloor) * smoothstep(0.015, 0.095, titleBandDist);
-
-        // Плавный уход нижней части экрана в чёрный фон карусели и навигации
-        float bottomFade = smoothstep(0.95, 0.57, uv.y);
-        float accentPulse = 1.0 + iAccent * 0.18 + iHigh * 0.08;
-
-        float3 finalRgb = nebula * (statusGuard * titleGuard * bottomFade * iIntensity * accentPulse);
-        finalRgb = max(finalRgb, float3(0.004, 0.003, 0.012) * bottomFade);
-
-        return half4(clamp(finalRgb, 0.0, 1.0), 1.0);
-    }
-"""
-
 private fun hsvToComposeColor(hueDeg: Float, sat: Float, value: Float): Color {
     val h = ((hueDeg % 360f) + 360f) % 360f
     val s = sat.coerceIn(0f, 1f)
@@ -825,6 +641,7 @@ private fun LiveMeshGradientBackground(
     var flowX by remember { mutableFloatStateOf(0f) }
     var flowY by remember { mutableFloatStateOf(0f) }
     var highPerformanceTier by remember { mutableStateOf(true) }
+    var liteMode by remember { mutableStateOf(false) }
 
     val latestIsPlaying by rememberUpdatedState(isPlaying)
     val latestBands by rememberUpdatedState(if (isPlaying) audioBands else AudioBandEnergy.ZERO)
@@ -841,6 +658,7 @@ private fun LiveMeshGradientBackground(
                     val frameMs = rawDt * 1000f
                     smoothedFrameMs = smoothedFrameMs * 0.92f + frameMs.coerceIn(8f, 60f) * 0.08f
                     highPerformanceTier = smoothedFrameMs < 24.5f
+                    if (smoothedFrameMs > 26f) liteMode = true
 
                     val dt = rawDt.coerceIn(0f, 0.05f)
                     val targetB = latestBands
@@ -885,7 +703,7 @@ private fun LiveMeshGradientBackground(
     }
 
     val agslShader = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        remember { runCatching { RuntimeShader(COSMIC_LIGHTNING_NETWORK_AGSL) }.getOrNull() }
+        remember { runCatching { RuntimeShader(COSMIC_LIGHTNING_AGSL_V2) }.getOrNull() }
     } else {
         null
     }
@@ -908,6 +726,7 @@ private fun LiveMeshGradientBackground(
             agslShader.setFloatUniform("iAccent", smoothAccent)
             agslShader.setFloatUniform("iFlow", flowX, flowY)
             agslShader.setFloatUniform("iContrastMode", contrastMode)
+            agslShader.setFloatUniform("iLite", if (liteMode) 1f else 0f)
             agslShader.setFloatUniform("c1", c1.red, c1.green, c1.blue)
             agslShader.setFloatUniform("c2", c2.red, c2.green, c2.blue)
             agslShader.setFloatUniform("c3", c3.red, c3.green, c3.blue)
