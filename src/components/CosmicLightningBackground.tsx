@@ -174,17 +174,17 @@ function circularHueDistanceDeg(h1: number, h2: number): number {
  */
 function purifyNebulaColor(
   rgb: [number, number, number],
-  minSat = 0.86,
+  minSat = 0.93,
   targetLightness = 0.50,
-  maxLightness = 0.56
+  maxLightness = 0.54
 ): [number, number, number] {
   const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
   let cleanHue = (h + 360) % 360;
-  if (cleanHue >= 38 && cleanHue <= 74 && s < 0.76) {
-    cleanHue = cleanHue < 54 ? 30 : 138;
+  if (cleanHue >= 36 && cleanHue <= 76 && s < 0.80) {
+    cleanHue = cleanHue < 54 ? 30 : 142;
   }
-  const cleanSat = Math.max(minSat, Math.min(1.0, s * 1.24));
-  const cleanLight = Math.max(0.40, Math.min(maxLightness, l * 0.28 + targetLightness * 0.72));
+  const cleanSat = Math.max(minSat, Math.min(1.0, s * 1.38));
+  const cleanLight = Math.max(0.45, Math.min(maxLightness, l * 0.22 + targetLightness * 0.78));
   return hslToRgb(cleanHue, cleanSat, cleanLight);
 }
 
@@ -196,8 +196,8 @@ function pickContrastCompanionHue(dominantHue: number): number {
 }
 
 /**
- * Extracts 2-3 pure distinct colors from a cover image using 24 fine 15° hue sectors
- * with light/dark contrast balancing (mixing dark tones for light covers and bright accents for dark covers).
+ * Extracts 2-3 pure distinct neon colors from a cover image using 24 fine 15° hue sectors
+ * with light/dark contrast balancing (mixing dark tones for light covers and bright neon accents for dark covers).
  */
 function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPalette): CoverEnergyPalette {
   try {
@@ -282,11 +282,11 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
       const accentHue = pickContrastCompanionHue(baseHue);
       return {
         id: 'dark-cover',
-        primary: hslToRgb(baseHue, 0.88, 0.48),
-        secondary: hslToRgb(accentHue, 0.78, 0.60),
-        tertiary: hslToRgb((accentHue + 34) % 360, 0.62, 0.66),
-        coreHighlight: hslToRgb(accentHue, 0.28, 0.88),
-        brightnessScale: 1.02,
+        primary: hslToRgb(baseHue, 0.96, 0.48),
+        secondary: hslToRgb(accentHue, 0.94, 0.54),
+        tertiary: hslToRgb((accentHue + 34) % 360, 0.90, 0.56),
+        coreHighlight: hslToRgb(accentHue, 0.76, 0.72),
+        brightnessScale: 1.06,
         contrastMode: -0.95,
       };
     }
@@ -300,8 +300,8 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
     const bucketToRgb = (b: number): [number, number, number] => {
       const w = Math.max(1e-4, weightSum[b]);
       const hDeg = (((Math.atan2(sinSum[b], cosSum[b]) * 180) / Math.PI) + 360) % 360;
-      const s = Math.max(0.76, Math.min(0.98, satSum[b] / w));
-      const l = Math.max(0.42, Math.min(0.60, lightSum[b] / w));
+      const s = Math.max(0.88, Math.min(1.0, satSum[b] / w));
+      const l = Math.max(0.46, Math.min(0.56, lightSum[b] / w));
       return hslToRgb(hDeg, s, l);
     };
 
@@ -309,7 +309,7 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
 
     const dom = ranked[0];
     const h1 = bucketHue(dom);
-    const c1 = purifyNebulaColor(bucketToRgb(dom), 0.86, 0.53, 0.57);
+    const c1 = purifyNebulaColor(bucketToRgb(dom), 0.93, 0.51, 0.54);
 
     const second = ranked.slice(1).find((b) => {
       const d = circularHueDistanceDeg(h1, bucketHue(b));
@@ -319,8 +319,8 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
 
     const h2 = second !== undefined ? bucketHue(second) : (h1 + (isDarkCover ? 44 : 34)) % 360;
     const c2 = second !== undefined
-      ? purifyNebulaColor(bucketToRgb(second), isDarkCover ? 0.68 : 0.84, isDarkCover ? 0.58 : 0.52, isDarkCover ? 0.64 : 0.56)
-      : hslToRgb(h2, isDarkCover ? 0.78 : 0.90, isDarkCover ? 0.58 : 0.52);
+      ? purifyNebulaColor(bucketToRgb(second), 0.92, isDarkCover ? 0.54 : 0.51, isDarkCover ? 0.56 : 0.54)
+      : hslToRgb(h2, 0.95, isDarkCover ? 0.54 : 0.51);
 
     const third = ranked.slice(1).find((b) => {
       if (b === second) return false;
@@ -333,14 +333,14 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
     if (isLightCover) {
       const thirdHue = third !== undefined ? bucketHue(third) : pickContrastCompanionHue(h1);
       const contrastHue = circularHueDistanceDeg(h1, thirdHue) >= 70 ? thirdHue : pickContrastCompanionHue(h1);
-      c3 = hslToRgb(contrastHue, 0.88, 0.16);
+      c3 = hslToRgb(contrastHue, 0.96, 0.18);
     } else if (isDarkCover) {
       const brightHue = third !== undefined ? bucketHue(third) : pickContrastCompanionHue(h1);
-      c3 = hslToRgb(brightHue, 0.64, 0.66);
+      c3 = hslToRgb(brightHue, 0.90, 0.56);
     } else if (third !== undefined) {
-      c3 = purifyNebulaColor(bucketToRgb(third), 0.84, 0.42, 0.50);
+      c3 = purifyNebulaColor(bucketToRgb(third), 0.92, 0.48, 0.52);
     } else {
-      c3 = hslToRgb(pickContrastCompanionHue(h1), 0.86, 0.44);
+      c3 = hslToRgb(pickContrastCompanionHue(h1), 0.94, 0.48);
     }
 
     const contrastMode = isLightCover ? 0.92 : isDarkCover ? -0.92 : 0.0;
@@ -350,8 +350,8 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
       primary: c1,
       secondary: c2,
       tertiary: c3,
-      coreHighlight: lerpRgb(isDarkCover ? c3 : c1, [255, 255, 255], 0.68),
-      brightnessScale: isLightCover ? 0.92 : isDarkCover ? 1.02 : 0.96,
+      coreHighlight: lerpRgb(isDarkCover ? c3 : c1, [255, 255, 255], 0.34),
+      brightnessScale: isLightCover ? 0.98 : isDarkCover ? 1.06 : 1.02,
       contrastMode,
     };
   } catch {
@@ -401,6 +401,34 @@ const FRAGMENT_SHADER_SRC = `
     return exp(-dot(d, d) * invRadiusSq);
   }
 
+  vec3 mixVivid(vec3 a, vec3 b, float t) {
+    float minA = min(min(a.r, a.g), a.b);
+    float maxA = max(max(a.r, a.g), a.b);
+    float minB = min(min(b.r, b.g), b.b);
+    float maxB = max(max(b.r, b.g), b.b);
+
+    vec3 m = mix(a, b, t);
+    float minM = min(min(m.r, m.g), m.b);
+    float maxM = max(max(m.r, m.g), m.b);
+    float curChroma = maxM - minM;
+
+    float targetChroma = max(mix(maxA - minA, maxB - minB, t), 0.001);
+    float oppFactor = 1.0 - clamp(curChroma / targetChroma, 0.0, 1.0);
+    float tCrisp = mix(t, smoothstep(0.36, 0.64, t), oppFactor * 0.85);
+
+    vec3 m2 = mix(a, b, tCrisp);
+    float targetMin = mix(minA, minB, tCrisp);
+    float targetMax = mix(maxA, maxB, tCrisp);
+    float min2 = min(min(m2.r, m2.g), m2.b);
+
+    vec3 clean = max(m2 - vec3(max(min2 - targetMin, 0.0) * 0.86), vec3(0.0));
+    float cleanMax = max(max(clean.r, clean.g), clean.b);
+    if (cleanMax > 0.001) {
+      clean *= clamp(targetMax / cleanMax, 0.92, 2.40);
+    }
+    return clean;
+  }
+
   void main() {
     vec2 res = max(u_resolution, vec2(1.0));
     vec2 uvRaw = gl_FragCoord.xy / res;
@@ -421,9 +449,9 @@ const FRAGMENT_SHADER_SRC = `
     vec2 c1B = vec2(-0.34 * sin(t * 0.46 + 1.5), 0.28 * cos(t * 0.50 + 1.1));
     float wave1 = 0.5 + 0.5 * sin(q.x * 2.15 - q.y * 1.45 + t * 0.76 + u_flow.x * 1.2);
     float m1 = clamp(
-      orbPlume(q, c1A, 2.35) * 0.92 +
-      orbPlume(q, c1B, 2.65) * 0.80 +
-      smoothstep(0.36, 0.96, wave1) * 0.42,
+      orbPlume(q, c1A, 2.75) * 0.95 +
+      orbPlume(q, c1B, 3.05) * 0.84 +
+      smoothstep(0.46, 0.96, wave1) * 0.40,
       0.0,
       1.0
     );
@@ -433,71 +461,79 @@ const FRAGMENT_SHADER_SRC = `
     vec2 c2B = vec2(-0.30 * cos(t * 0.57 + 0.6), 0.32 * sin(t * 0.44 - 1.7));
     float wave2 = 0.5 + 0.5 * cos(q.x * 1.85 + q.y * 2.10 - t * 0.68 - u_flow.y * 1.1);
     float m2 = clamp(
-      orbPlume(q, c2A, 2.45) * 0.92 +
-      orbPlume(q, c2B, 2.75) * 0.80 +
-      smoothstep(0.38, 0.96, wave2) * 0.40,
+      orbPlume(q, c2A, 2.85) * 0.95 +
+      orbPlume(q, c2B, 3.15) * 0.84 +
+      smoothstep(0.48, 0.96, wave2) * 0.38,
       0.0,
       1.0
     );
 
-    // Contrasting stream (deep cosmic channels on bright covers / bright luminous highlights on dark covers)
+    // Contrasting stream (deep cosmic channels on bright covers / bright neon highlights on dark covers)
     vec2 c3A = vec2(0.38 * cos(t * 0.51 + 3.8), -0.20 * sin(t * 0.45 + 2.4));
     vec2 c3B = vec2(-0.36 * sin(t * 0.42 - 1.1), 0.24 * cos(t * 0.56 + 2.9));
     float wave3 = 0.5 + 0.5 * sin(q.x * 2.40 + q.y * 1.75 + t * 0.84 - u_flow.x * 0.9);
     float m3 = clamp(
-      orbPlume(q, c3A, 2.40) * 0.90 +
-      orbPlume(q, c3B, 2.70) * 0.78 +
-      smoothstep(0.40, 0.97, wave3) * 0.44,
+      orbPlume(q, c3A, 2.70) * 0.92 +
+      orbPlume(q, c3B, 3.05) * 0.80 +
+      smoothstep(0.48, 0.97, wave3) * 0.42,
       0.0,
       1.0
     );
 
-    float w1 = pow(m1, 1.32);
-    float w2 = pow(m2, 1.32);
+    float w1 = pow(m1, 1.42);
+    float w2 = pow(m2, 1.42);
     float ratio12 = w2 / max(w1 + w2, 0.001);
-    vec3 cloudHue = mix(u_c1, u_c2, smoothstep(0.08, 0.92, ratio12));
-    float cloudEnergy = clamp(max(w1, w2) + min(w1, w2) * 0.30, 0.0, 1.0);
+    vec3 cloudHue = mixVivid(u_c1, u_c2, smoothstep(0.16, 0.84, ratio12));
+    float cloudEnergy = clamp(max(w1, w2) + min(w1, w2) * 0.22, 0.0, 1.0);
+    cloudEnergy = pow(cloudEnergy, 1.14);
 
     float lightCoverAmt = clamp(u_contrastMode, 0.0, 1.0);
     float darkCoverAmt = clamp(-u_contrastMode, 0.0, 1.0);
 
-    float shadowChannel = pow(m3, 1.25) * (0.28 + 0.58 * lightCoverAmt);
-    float sculptedCloud = cloudEnergy * (1.0 - shadowChannel * 0.78);
+    float shadowChannel = pow(m3, 1.28) * (0.24 + 0.62 * lightCoverAmt);
+    float sculptedCloud = cloudEnergy * (1.0 - shadowChannel * 0.82);
 
-    vec3 spaceVoid = vec3(0.012, 0.010, 0.030);
-    vec3 nebula = spaceVoid;
+    vec3 spaceVoid = vec3(0.004, 0.003, 0.012);
+    vec3 deepChannel = u_c3 * (pow(m3, 1.35) * (0.28 + 0.22 * lightCoverAmt));
+    vec3 nebula = spaceVoid + deepChannel * (1.0 - smoothstep(0.15, 0.72, sculptedCloud));
 
-    nebula += u_c3 * (pow(m3, 1.20) * (0.36 + 0.22 * lightCoverAmt) * (1.0 - sculptedCloud * 0.65));
-    nebula = mix(nebula, cloudHue * (0.86 + 0.24 * sculptedCloud), smoothstep(0.05, 0.92, sculptedCloud));
+    float cloudMask = smoothstep(0.10, 0.86, sculptedCloud);
+    nebula = mixVivid(nebula, cloudHue * (0.94 + 0.18 * sculptedCloud), cloudMask);
 
-    if (darkCoverAmt > 0.02) {
-      float brightPlume = pow(m3, 1.18) * darkCoverAmt;
-      float ribbon = smoothstep(0.56, 0.98, 0.5 + 0.5 * sin(q.x * 2.8 - q.y * 2.2 + t * 0.95));
-      vec3 brightTint = mix(u_c3, u_cCore, ribbon * 0.34);
-      nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(brightTint * (brightPlume * 0.78 + ribbon * darkCoverAmt * 0.24), 0.0, 0.92));
+    float darkRibbonFactor = max(darkCoverAmt, (1.0 - lightCoverAmt) * 0.35);
+    if (darkRibbonFactor > 0.02) {
+      float brightPlume = pow(m3, 1.24) * darkRibbonFactor;
+      float ribbon = smoothstep(0.58, 0.98, 0.5 + 0.5 * sin(q.x * 2.8 - q.y * 2.2 + t * 0.95));
+      vec3 brightTint = mixVivid(u_c3, u_cCore, ribbon * 0.16);
+      float neonAdd = clamp(brightPlume * 0.72 + ribbon * darkCoverAmt * 0.20, 0.0, 0.88);
+      nebula = max(nebula, brightTint * neonAdd) + brightTint * (neonAdd * 0.26 * (1.0 - nebula));
     }
 
-    float coverAura = exp(-dist * (2.25 - u_bass * 0.32));
-    vec3 auraTint = mix(u_c1, mix(u_c2, u_c3, darkCoverAmt * 0.45), 0.5 + 0.5 * sin(t * 0.75 + p.x * 2.0));
-    nebula += auraTint * (coverAura * (0.28 + u_bass * 0.14 + u_accent * 0.20) * (1.0 - lightCoverAmt * 0.25));
+    float coverAura = exp(-dist * (2.30 - u_bass * 0.32));
+    vec3 auraTint = mixVivid(u_c1, mixVivid(u_c2, u_c3, darkCoverAmt * 0.42), 0.5 + 0.5 * sin(t * 0.75 + p.x * 2.0));
+    nebula += auraTint * (coverAura * (0.32 + u_bass * 0.16 + u_accent * 0.22) * (1.0 - lightCoverAmt * 0.22));
 
     float luma = dot(nebula, vec3(0.299, 0.587, 0.114));
-    nebula = max(mix(vec3(luma), nebula, 1.20), vec3(0.0));
+    nebula = max(mix(vec3(luma), nebula, 1.44), vec3(0.0));
+    float minChan = min(min(nebula.r, nebula.g), nebula.b);
+    float maxChan = max(max(nebula.r, nebula.g), nebula.b);
+    nebula = max(nebula - vec3(minChan * 0.28 * (1.0 - maxChan * 0.50)), vec3(0.0));
+
     float peak = max(max(nebula.r, nebula.g), nebula.b);
-    if (peak > 0.86) {
-      float softPeak = 0.86 + (peak - 0.86) / (1.0 + (peak - 0.86) * 2.2);
+    if (peak > 0.94) {
+      float softPeak = 0.94 + (peak - 0.94) / (1.0 + (peak - 0.94) * 2.4);
       nebula *= softPeak / peak;
     }
 
-    float guardFloor = mix(0.84, 0.66, lightCoverAmt);
-    float statusGuard = guardFloor + (1.0 - guardFloor) * smoothstep(0.02, 0.12, uv.y);
+    float guardFloor = mix(0.90, 0.78, lightCoverAmt);
+    float statusGuard = guardFloor + (1.0 - guardFloor) * smoothstep(0.015, 0.095, uv.y);
     float titleBandDist = abs(uv.y - 0.43);
-    float titleGuard = (guardFloor + 0.06) + (0.94 - guardFloor) * smoothstep(0.02, 0.12, titleBandDist);
+    float titleGuard = (guardFloor + 0.04) + (0.96 - guardFloor) * smoothstep(0.015, 0.095, titleBandDist);
     float bottomFade = smoothstep(0.96, 0.59, uv.y);
     float accentPulse = 1.0 + u_accent * 0.18 + u_high * 0.08;
 
     vec3 finalRgb = nebula * (statusGuard * titleGuard * bottomFade * u_intensity * accentPulse);
-    finalRgb = max(finalRgb, vec3(0.006, 0.005, 0.015) * (0.35 + 0.65 * bottomFade));
+    finalRgb = max(finalRgb, vec3(0.004, 0.003, 0.012) * (0.35 + 0.65 * bottomFade));
 
     gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0), 1.0);
   }
