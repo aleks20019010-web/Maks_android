@@ -903,6 +903,7 @@ export function App() {
                 genre={currentTrack?.genre}
                 artist={currentTrack?.artist}
                 isPlaying={isPlaying || isSpeaking}
+                getAudioBands={() => audioEngine.getAudioBands()}
               />
               {/* Шапка с переключателем Плеер ↔ Ядро Макса */}
               <div className="relative z-10 flex items-center justify-between gap-3">

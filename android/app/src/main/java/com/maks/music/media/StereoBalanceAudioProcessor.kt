@@ -7,9 +7,22 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sqrt
 
+data class AudioBandEnergy(
+    val overall: Float = 0f,
+    val bass: Float = 0f,
+    val mid: Float = 0f,
+    val high: Float = 0f,
+    val accent: Float = 0f,
+) {
+    companion object {
+        val ZERO = AudioBandEnergy()
+    }
+}
+
 /**
  * Плавный L/R стерео-баланс для 16-bit PCM в Media3 AudioProcessor цепочке +
- * безопасный расчёт уровня энергии музыки (RMS) без нативного android.media.audiofx.Visualizer.
+ * безопасный расчёт общей энергии и 3 полос частот (bass/mid/high + accent)
+ * без нативного android.media.audiofx.Visualizer.
  * balance в диапазоне [-1f..1f]:
  *  -1f -> L = 1.0, R = 0.0
  *   0f -> L = 1.0, R = 1.0
@@ -30,7 +43,16 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
     var onEnergySample: ((Float) -> Unit)? = null
 
     @Volatile
+    var onAudioBandsSample: ((AudioBandEnergy) -> Unit)? = null
+
+    @Volatile
     private var lastEnergyEmitMs: Long = 0L
+
+    private var sampleRateHz: Float = 44100f
+    private var lpState: Double = 0.0
+    private var hpPrevIn: Double = 0.0
+    private var hpState: Double = 0.0
+    private var slowEnergyEnv: Double = 0.0
 
     fun setBalance(newBalance: Float) {
         val clamped = newBalance.coerceIn(-1f, 1f)
@@ -50,6 +72,13 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
         val isSupported = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT &&
             inputAudioFormat.channelCount == 2 &&
             inputAudioFormat.sampleRate > 0
+        if (isSupported) {
+            sampleRateHz = inputAudioFormat.sampleRate.toFloat()
+            lpState = 0.0
+            hpPrevIn = 0.0
+            hpState = 0.0
+            slowEnergyEnv = 0.0
+        }
         return if (isSupported) inputAudioFormat else AudioProcessor.AudioFormat.NOT_SET
     }
 
@@ -60,8 +89,9 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
         val lGain = leftGain
         val rGain = rightGain
         val energyCb = onEnergySample
+        val bandsCb = onAudioBandsSample
         val nowMs = System.currentTimeMillis()
-        val shouldEmitEnergy = energyCb != null && (nowMs - lastEnergyEmitMs) >= 45L
+        val shouldEmitEnergy = (energyCb != null || bandsCb != null) && (nowMs - lastEnergyEmitMs) >= 40L
 
         val frameBytes = 4 // 2 канала * 2 байта (16-bit PCM)
         val usableBytes = (remaining / frameBytes) * frameBytes
@@ -72,10 +102,10 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
             return
         }
 
-        // Если центр (1.0 / 1.0) — копируем без потерь, но при необходимости замеряем RMS для анимаций
+        // Если центр (1.0 / 1.0) — копируем без потерь, но при необходимости замеряем RMS и полосы частот
         if (lGain >= 0.999f && rGain >= 0.999f) {
             if (shouldEmitEnergy) {
-                emitEnergyFromBuffer(inputBuffer, usableBytes, energyCb!!, nowMs)
+                emitEnergyFromBuffer(inputBuffer, usableBytes, energyCb, bandsCb, nowMs)
             }
             val out = replaceOutputBuffer(remaining)
             out.put(inputBuffer)
@@ -88,9 +118,16 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
         out.order(ByteOrder.LITTLE_ENDIAN)
 
         val frames = usableBytes / frameBytes
+        val sampleStride = (frames / 96).coerceAtLeast(1)
+        val dtEff = sampleStride / sampleRateHz.coerceAtLeast(8000f)
+        val lpAlpha = (dtEff / (dtEff + 0.00085)).coerceIn(0.02, 0.75)   // ~190 Hz
+        val hpAlpha = (0.000075 / (dtEff + 0.000075)).coerceIn(0.08, 0.92) // ~2.1 kHz
+
         var sumSq = 0.0
+        var sumBassSq = 0.0
+        var sumMidSq = 0.0
+        var sumHighSq = 0.0
         var sampledCount = 0
-        val sampleStride = (frames / 64).coerceAtLeast(1)
 
         for (i in 0 until frames) {
             val leftSample = inputBuffer.short.toInt()
@@ -102,7 +139,15 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
 
             if (shouldEmitEnergy && i % sampleStride == 0) {
                 val mono = (scaledL + scaledR) * (0.5 / 32768.0)
+                lpState += lpAlpha * (mono - lpState)
+                hpState = hpAlpha * (hpState + mono - hpPrevIn)
+                hpPrevIn = mono
+                val mid = mono - lpState - hpState
+
                 sumSq += mono * mono
+                sumBassSq += lpState * lpState
+                sumMidSq += mid * mid
+                sumHighSq += hpState * hpState
                 sampledCount++
             }
         }
@@ -114,16 +159,24 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
         out.flip()
 
         if (shouldEmitEnergy && sampledCount > 0) {
-            lastEnergyEmitMs = nowMs
-            val rms = sqrt(sumSq / sampledCount).toFloat()
-            energyCb?.invoke((rms * 2.8f).coerceIn(0f, 1f))
+            emitComputedBands(
+                sumSq = sumSq,
+                sumBassSq = sumBassSq,
+                sumMidSq = sumMidSq,
+                sumHighSq = sumHighSq,
+                count = sampledCount,
+                energyCb = energyCb,
+                bandsCb = bandsCb,
+                nowMs = nowMs,
+            )
         }
     }
 
     private fun emitEnergyFromBuffer(
         inputBuffer: ByteBuffer,
         usableBytes: Int,
-        energyCb: (Float) -> Unit,
+        energyCb: ((Float) -> Unit)?,
+        bandsCb: ((AudioBandEnergy) -> Unit)?,
         nowMs: Long,
     ) {
         val frames = usableBytes / 4
@@ -131,8 +184,15 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
         val startPos = inputBuffer.position()
         val prevOrder = inputBuffer.order()
         inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
-        val sampleStride = (frames / 64).coerceAtLeast(1)
+        val sampleStride = (frames / 96).coerceAtLeast(1)
+        val dtEff = sampleStride / sampleRateHz.coerceAtLeast(8000f)
+        val lpAlpha = (dtEff / (dtEff + 0.00085)).coerceIn(0.02, 0.75)
+        val hpAlpha = (0.000075 / (dtEff + 0.000075)).coerceIn(0.08, 0.92)
+
         var sumSq = 0.0
+        var sumBassSq = 0.0
+        var sumMidSq = 0.0
+        var sumHighSq = 0.0
         var count = 0
         var f = 0
         while (f < frames) {
@@ -140,15 +200,70 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
             val l = inputBuffer.getShort(bytePos).toInt()
             val r = inputBuffer.getShort(bytePos + 2).toInt()
             val mono = (l + r) * (0.5 / 32768.0)
+
+            lpState += lpAlpha * (mono - lpState)
+            hpState = hpAlpha * (hpState + mono - hpPrevIn)
+            hpPrevIn = mono
+            val mid = mono - lpState - hpState
+
             sumSq += mono * mono
+            sumBassSq += lpState * lpState
+            sumMidSq += mid * mid
+            sumHighSq += hpState * hpState
             count++
             f += sampleStride
         }
         inputBuffer.order(prevOrder)
         if (count > 0) {
-            lastEnergyEmitMs = nowMs
-            val rms = sqrt(sumSq / count).toFloat()
-            energyCb((rms * 2.8f).coerceIn(0f, 1f))
+            emitComputedBands(
+                sumSq = sumSq,
+                sumBassSq = sumBassSq,
+                sumMidSq = sumMidSq,
+                sumHighSq = sumHighSq,
+                count = count,
+                energyCb = energyCb,
+                bandsCb = bandsCb,
+                nowMs = nowMs,
+            )
+        }
+    }
+
+    private fun emitComputedBands(
+        sumSq: Double,
+        sumBassSq: Double,
+        sumMidSq: Double,
+        sumHighSq: Double,
+        count: Int,
+        energyCb: ((Float) -> Unit)?,
+        bandsCb: ((AudioBandEnergy) -> Unit)?,
+        nowMs: Long,
+    ) {
+        lastEnergyEmitMs = nowMs
+        val inv = 1.0 / count
+        val rmsOverall = sqrt(sumSq * inv).toFloat()
+        val overall = (rmsOverall * 2.8f).coerceIn(0f, 1f)
+        energyCb?.invoke(overall)
+
+        if (bandsCb != null) {
+            val bass = (sqrt(sumBassSq * inv).toFloat() * 3.4f).coerceIn(0f, 1f)
+            val mid = (sqrt(sumMidSq * inv).toFloat() * 3.6f).coerceIn(0f, 1f)
+            val high = (sqrt(sumHighSq * inv).toFloat() * 4.8f).coerceIn(0f, 1f)
+
+            val instFocus = overall * 0.55 + bass * 0.45
+            val envRate = if (instFocus > slowEnergyEnv) 0.14 else 0.04
+            slowEnergyEnv += (instFocus - slowEnergyEnv) * envRate
+            val accentDelta = (instFocus - slowEnergyEnv).coerceAtLeast(0.0)
+            val accent = (accentDelta * 3.8).toFloat().coerceIn(0f, 1f)
+
+            bandsCb(
+                AudioBandEnergy(
+                    overall = overall,
+                    bass = bass,
+                    mid = mid,
+                    high = high,
+                    accent = accent,
+                )
+            )
         }
     }
 }

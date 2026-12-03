@@ -10,6 +10,7 @@ import com.maks.music.MaksApplication
 import com.maks.music.MaksBanner
 import com.maks.music.core.MaksSettingsState
 import com.maks.music.core.memory.MusicMemoryDb
+import com.maks.music.media.AudioBandEnergy
 import com.maks.music.media.LocalTrack
 import com.maks.music.media.PlayerUiState
 import com.maks.music.media.WaveSettings
@@ -33,6 +34,7 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
     // FFT-энергия по низам (0..1) от LocalMusicController.visualizer.
     // UI читает и пульсирует аватаром/спектром под бит.
     val musicEnergy: StateFlow<Float> = app.musicController.musicEnergy
+    val audioBands: StateFlow<AudioBandEnergy> = app.musicController.audioBands
 
     fun refreshLibrary(forceRescan: Boolean = true) {
         viewModelScope.launch {

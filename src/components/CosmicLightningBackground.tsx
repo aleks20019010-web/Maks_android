@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import type { AudioBands } from '../core/localAudioEngine';
 
 export interface CoverEnergyPalette {
   id: string;
@@ -12,51 +13,53 @@ interface CosmicLightningBackgroundProps {
   trackId?: string;
   genre?: string;
   artist?: string;
+  coverUrl?: string;
   palette?: CoverEnergyPalette;
   isPlaying: boolean;
   audioEnergy?: number;
+  getAudioBands?: () => AudioBands;
 }
 
 const TRACK_COVER_PALETTES: Record<string, CoverEnergyPalette> = {
   t1: {
-    // Тётя в пролёте — Deep electric blue, royal violet, vibrant magenta-crimson & warm amber flare
+    // Electric sapphire, vivid neon violet & hot magenta-rose
     id: 't1',
-    primary: [240, 24, 155],
-    secondary: [52, 92, 255],
-    tertiary: [255, 118, 38],
-    coreHighlight: [255, 228, 252],
+    primary: [0, 145, 255],
+    secondary: [184, 24, 255],
+    tertiary: [255, 16, 148],
+    coreHighlight: [236, 224, 255],
   },
   t2: {
-    // русский рок — fiery amber, golden copper & deep crimson
+    // Neon amber-orange, hot crimson & ultraviolet plasma
     id: 't2',
-    primary: [245, 130, 32],
-    secondary: [220, 48, 38],
-    tertiary: [255, 196, 68],
-    coreHighlight: [255, 244, 214],
+    primary: [255, 122, 0],
+    secondary: [255, 18, 96],
+    tertiary: [162, 24, 255],
+    coreHighlight: [255, 236, 206],
   },
   t3: {
-    // электроника / синтвейв — electric cyan, cobalt blue & neon violet
+    // Laser cyan, cobalt neon blue & vivid aquamarine
     id: 't3',
-    primary: [18, 178, 255],
-    secondary: [96, 56, 255],
-    tertiary: [0, 232, 198],
-    coreHighlight: [224, 250, 255],
+    primary: [0, 235, 255],
+    secondary: [56, 74, 255],
+    tertiary: [0, 255, 178],
+    coreHighlight: [220, 250, 255],
   },
   t4: {
-    // фонк / драйв — ruby crimson, darkscarlet & purple plasma
+    // Neon ruby, hot orchid-purple & electric tangerine
     id: 't4',
-    primary: [236, 28, 76],
-    secondary: [158, 24, 224],
-    tertiary: [255, 92, 54],
-    coreHighlight: [255, 224, 234],
+    primary: [255, 18, 96],
+    secondary: [176, 18, 255],
+    tertiary: [255, 92, 16],
+    coreHighlight: [255, 222, 240],
   },
   t5: {
-    // чилл / лёгкая — emerald teal, soft sapphire & lavender
+    // Neon mint-emerald, sapphire & radiant violet
     id: 't5',
-    primary: [24, 206, 168],
-    secondary: [48, 118, 246],
-    tertiary: [142, 84, 248],
-    coreHighlight: [224, 255, 246],
+    primary: [0, 245, 184],
+    secondary: [18, 128, 255],
+    tertiary: [172, 48, 255],
+    coreHighlight: [222, 255, 248],
   },
 };
 
@@ -75,75 +78,17 @@ function resolveCoverPalette(
   if (key.includes('рок') || key.includes('rock') || key.includes('гребенщиков')) {
     return TRACK_COVER_PALETTES.t2;
   }
-  if (key.includes('электро') || key.includes('быстрее') || key.includes('synth')) {
+  if (key.includes('электро') || key.includes('быстрее') || key.includes('synth') || key.includes('фонк')) {
     return TRACK_COVER_PALETTES.t3;
   }
-  if (key.includes('энерг') || key.includes('фонк') || key.includes('тяж')) {
+  if (key.includes('энерг') || key.includes('тяж') || key.includes('весел')) {
     return TRACK_COVER_PALETTES.t4;
   }
-  if (key.includes('лёгк') || key.includes('чилл') || key.includes('джаз')) {
+  if (key.includes('лёгк') || key.includes('чилл') || key.includes('джаз') || key.includes('спокой')) {
     return TRACK_COVER_PALETTES.t5;
   }
   return TRACK_COVER_PALETTES.t1;
 }
-
-interface Volumetric3dSubBranch {
-  attachIndex: number;
-  sideSign: number;
-  pitchZ: number;
-  length3d: number;
-  phaseOffset: number;
-  cycleDuration: number;
-  noiseSeed: number;
-  px: Float32Array;
-  py: Float32Array;
-}
-
-interface Volumetric3dDischarge {
-  baseAngle: number;
-  angularVelocity: number;
-  baseDepthZ: number;
-  depthAmplitudeZ: number;
-  depthSpeed: number;
-  reach3d: number;
-  helixGroup: number;
-  helixPhaseOffset: number;
-  cycleDuration: number;
-  initialPhaseOffset: number;
-  colorSlot: number;
-  noiseSeed: number;
-  subBranches: Volumetric3dSubBranch[];
-  px: Float32Array;
-  py: Float32Array;
-  pz: Float32Array;
-  ctrlX: Float32Array;
-  ctrlY: Float32Array;
-  ctrlZ: Float32Array;
-}
-
-interface Volumetric3dNebulaCloud {
-  angle: number;
-  angularSpeed: number;
-  radius3d: number;
-  baseZ: number;
-  depthPhase: number;
-  size3d: number;
-  colorSlot: number;
-}
-
-interface Volumetric3dParticle {
-  angle: number;
-  angularSpeed: number;
-  radialDist: number;
-  radialPhase: number;
-  zDepth: number;
-  zSpeed: number;
-  sizeDp: number;
-  colorSlot: number;
-}
-
-const MAIN_POINTS = 17;
-const SUB_POINTS = 8;
 
 function lerpRgb(
   a: [number, number, number],
@@ -152,9 +97,9 @@ function lerpRgb(
 ): [number, number, number] {
   const k = Math.max(0, Math.min(1, t));
   return [
-    Math.round(a[0] + (b[0] - a[0]) * k),
-    Math.round(a[1] + (b[1] - a[1]) * k),
-    Math.round(a[2] + (b[2] - a[2]) * k),
+    a[0] + (b[0] - a[0]) * k,
+    a[1] + (b[1] - a[1]) * k,
+    a[2] + (b[2] - a[2]) * k,
   ];
 }
 
@@ -216,733 +161,628 @@ function hslToRgb(hDeg: number, s: number, l: number): [number, number, number] 
   ];
 }
 
+function circularHueDistanceDeg(h1: number, h2: number): number {
+  const diff = Math.abs(h1 - h2) % 360;
+  return diff > 180 ? 360 - diff : diff;
+}
+
 /**
- * Cleans up dull, muddy, or low-saturation cover art colors into pure luminous plasma tones
- * while preserving the cover's authentic hue family.
+ * Purifies cover hues into vivid cosmic gas tones while preserving hue identity
+ * and keeping distinct colors separated instead of blending into gray/olive mud.
  */
-function purifyPlasmaColor(
+function purifyNebulaColor(
   rgb: [number, number, number],
-  hueShiftDeg = 0,
-  minSat = 0.78,
-  targetLightness = 0.58
+  minSat = 0.92,
+  targetLightness = 0.51
 ): [number, number, number] {
   const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
-  let cleanHue = (h + hueShiftDeg + 360) % 360;
-  // Pull murky yellow-brown midtones toward clean gold/amber or vibrant crimson
-  if (cleanHue >= 32 && cleanHue <= 54 && l < 0.48) {
-    cleanHue = cleanHue < 43 ? 28 : 52;
+  let cleanHue = (h + 360) % 360;
+  if (cleanHue >= 38 && cleanHue <= 74 && s < 0.78) {
+    cleanHue = cleanHue < 54 ? 30 : 138;
   }
-  const cleanSat = Math.max(minSat, Math.min(0.98, s * 1.15));
-  const cleanLight = Math.max(0.46, Math.min(0.72, l * 0.45 + targetLightness * 0.55));
+  const cleanSat = Math.max(minSat, Math.min(1.0, s * 1.24));
+  const cleanLight = Math.max(0.46, Math.min(0.56, l * 0.30 + targetLightness * 0.70));
   return hslToRgb(cleanHue, cleanSat, cleanLight);
 }
 
 /**
- * Continuous 3D curl-like plasma wave field.
- * Evaluates smooth 3D trigonometric turbulence so discharges bend, morph, and undulate
- * organically in (X, Y, Z) without chaotic jumps or flickering.
+ * Extracts 2-3 pure distinct colors from a cover image URL using 24 fine 15° hue sectors.
  */
-function smoothPlasmaField3D(
-  x: number,
-  y: number,
-  z: number,
-  time: number,
-  seed: number
-): [number, number, number] {
-  const t1 = time * 0.42 + seed;
-  const t2 = time * 0.27 - seed * 0.63;
+function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPalette): CoverEnergyPalette {
+  try {
+    const size = 32;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return fallback;
 
-  const nx =
-    Math.sin(y * 2.5 + z * 1.9 + t1) * 0.52 +
-    Math.cos(z * 3.8 - x * 2.2 + t2 * 1.35) * 0.31 +
-    Math.sin((x + y) * 4.9 + t1 * 1.75) * 0.17;
+    ctx.drawImage(img, 0, 0, size, size);
+    const data = ctx.getImageData(0, 0, size, size).data;
 
-  const ny =
-    Math.cos(x * 2.6 - z * 2.1 + t2) * 0.52 +
-    Math.sin(z * 3.6 + y * 2.4 - t1 * 1.25) * 0.31 +
-    Math.cos((y - z) * 4.7 + t2 * 1.65) * 0.17;
+    const bucketCount = 24;
+    const weightSum = new Float32Array(bucketCount);
+    const cosSum = new Float32Array(bucketCount);
+    const sinSum = new Float32Array(bucketCount);
+    const satSum = new Float32Array(bucketCount);
+    const lightSum = new Float32Array(bucketCount);
 
-  const nz =
-    Math.sin(x * 2.3 + y * 2.5 - t1 * 0.9) * 0.55 +
-    Math.cos(y * 3.4 - x * 2.8 + t2 * 1.15) * 0.3 +
-    Math.sin((z + x) * 4.3 + t1 * 1.4) * 0.15;
+    let totalPixels = 0;
+    let totalLight = 0;
+    let brightPixels = 0;
+    let totalChromatic = 0;
 
-  return [nx, ny, nz];
+    for (let y = 0; y < size; y++) {
+      const ny = y / (size - 1) - 0.5;
+      for (let x = 0; x < size; x++) {
+        const nx = x / (size - 1) - 0.5;
+        const idx = (y * size + x) * 4;
+        if (data[idx + 3] < 40) continue;
+
+        const [h, s, l] = rgbToHsl(data[idx], data[idx + 1], data[idx + 2]);
+        totalPixels++;
+        totalLight += l;
+        if (l > 0.30) brightPixels++;
+
+        if (l > 0.12 && l < 0.94 && s > 0.16) {
+          const centerWeight = Math.max(0.6, Math.min(1.18, 1.18 - Math.hypot(nx, ny)));
+          const w = Math.pow(s, 1.35) * Math.pow(l, 0.75) * centerWeight;
+          const b = Math.min(bucketCount - 1, Math.max(0, Math.floor(h / 15)));
+          const hRad = (h * Math.PI) / 180;
+          weightSum[b] += w;
+          cosSum[b] += Math.cos(hRad) * w;
+          sinSum[b] += Math.sin(hRad) * w;
+          satSum[b] += s * w;
+          lightSum[b] += l * w;
+          totalChromatic += w;
+        }
+      }
+    }
+
+    if (totalPixels === 0 || (totalLight / totalPixels < 0.18 && brightPixels / totalPixels < 0.11) || totalChromatic < totalPixels * 0.018) {
+      return {
+        id: 'dark-cover',
+        primary: [32, 118, 255],
+        secondary: [152, 34, 255],
+        tertiary: [0, 206, 232],
+        coreHighlight: [222, 236, 255],
+      };
+    }
+
+    const ranked = Array.from({ length: bucketCount }, (_, i) => i)
+      .filter((b) => weightSum[b] > 0.001)
+      .sort((a, b) => weightSum[b] - weightSum[a]);
+
+    if (ranked.length === 0) return fallback;
+
+    const bucketToRgb = (b: number): [number, number, number] => {
+      const w = Math.max(1e-4, weightSum[b]);
+      const hDeg = (((Math.atan2(sinSum[b], cosSum[b]) * 180) / Math.PI) + 360) % 360;
+      const s = Math.max(0.76, Math.min(0.96, satSum[b] / w));
+      const l = Math.max(0.48, Math.min(0.66, lightSum[b] / w));
+      return hslToRgb(hDeg, s, l);
+    };
+
+    const bucketHue = (b: number) => (((Math.atan2(sinSum[b], cosSum[b]) * 180) / Math.PI) + 360) % 360;
+
+    const dom = ranked[0];
+    const h1 = bucketHue(dom);
+    const c1 = purifyNebulaColor(bucketToRgb(dom), 0.80, 0.58);
+
+    const second = ranked.slice(1).find((b) => {
+      const d = circularHueDistanceDeg(h1, bucketHue(b));
+      const share = weightSum[b] / totalChromatic;
+      return (d >= 28 && share >= 0.085) || (d >= 50 && share >= 0.055);
+    });
+
+    const h2 = second !== undefined ? bucketHue(second) : (h1 + 34) % 360;
+    const c2 = second !== undefined
+      ? purifyNebulaColor(bucketToRgb(second), 0.78, 0.56)
+      : hslToRgb(h2, 0.86, 0.56);
+
+    const third = ranked.slice(1).find((b) => {
+      if (b === second) return false;
+      const hb = bucketHue(b);
+      const share = weightSum[b] / totalChromatic;
+      return circularHueDistanceDeg(h1, hb) >= 26 && circularHueDistanceDeg(h2, hb) >= 26 && share >= 0.05;
+    });
+
+    const c3 = third !== undefined
+      ? purifyNebulaColor(bucketToRgb(third), 0.74, 0.52)
+      : hslToRgb((h1 - 38 + 360) % 360, 0.80, 0.50);
+
+    return {
+      id: 'extracted-cover',
+      primary: c1,
+      secondary: c2,
+      tertiary: c3,
+      coreHighlight: lerpRgb(c1, [255, 255, 255], 0.72),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+const VERTEX_SHADER_SRC = `
+  attribute vec2 a_pos;
+  void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+  }
+`;
+
+const FRAGMENT_SHADER_SRC = `
+  #ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+  #else
+  precision mediump float;
+  #endif
+
+  uniform vec2 u_resolution;
+  uniform float u_time;
+  uniform float u_intensity;
+  uniform float u_bass;
+  uniform float u_mid;
+  uniform float u_high;
+  uniform float u_accent;
+  uniform vec2 u_flow;
+  uniform vec3 u_c1;
+  uniform vec3 u_c2;
+  uniform vec3 u_c3;
+  uniform vec3 u_cCore;
+
+  float hash31(vec3 p) {
+    p = fract(p * vec3(127.1, 311.7, 74.7));
+    p += dot(p, p.yzx + 34.53);
+    return fract((p.x + p.y) * p.z);
+  }
+
+  float noise3d(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+
+    float nxy0 = mix(nx00, nx10, u.y);
+    float nxy1 = mix(nx01, nx11, u.y);
+
+    return mix(nxy0, nxy1, u.z);
+  }
+
+  float fbm3d(vec3 p) {
+    float v = 0.0;
+    float a = 0.585;
+    for (int i = 0; i < 3; i++) {
+      v += a * noise3d(p);
+      p = vec3(
+        p.x * 1.56 - p.y * 1.12 + 1.37,
+        p.x * 1.12 + p.y * 1.56 - 0.89,
+        p.z * 1.42 + 2.13
+      );
+      a *= 0.48;
+    }
+    return clamp(v, 0.0, 1.0);
+  }
+
+  vec2 domainWarp(vec2 q, float zTime, float warpStrength) {
+    float wx = fbm3d(vec3(q * 1.05 + vec2(1.7, 3.2), zTime)) - 0.5;
+    float wy = fbm3d(vec3(q * 1.05 + vec2(5.4, -2.1), zTime + 4.8)) - 0.5;
+    return q + vec2(wx, wy) * warpStrength;
+  }
+
+  void main() {
+    vec2 res = max(u_resolution, vec2(1.0));
+    vec2 uvRaw = gl_FragCoord.xy / res;
+    vec2 uv = vec2(uvRaw.x, 1.0 - uvRaw.y);
+    float aspect = res.x / res.y;
+
+    vec2 coverOrigin = vec2(0.50, 0.25);
+    vec2 p = vec2((uv.x - coverOrigin.x) * aspect, uv.y - coverOrigin.y);
+    float dist = length(p);
+
+    float morphT = u_time * 0.20;
+    float warpAmt = 0.98 + u_mid * 0.36;
+    float breathScale = 1.0 - u_bass * 0.09;
+
+    // Field 1 (Primary)
+    vec2 w1 = domainWarp(p * (1.26 * breathScale) + u_flow * 0.55, morphT * 0.55 + 1.1, warpAmt);
+    float f1 = fbm3d(vec3(w1 + u_flow * 0.18, morphT * 0.48 + 0.6));
+    float mask1 = smoothstep(0.39, 0.68, f1);
+    float glow1 = smoothstep(0.28, 0.62, f1) * 0.44;
+
+    // Field 2 (Secondary - independent phase & rotation)
+    vec2 rotP2 = vec2(p.x * 0.78 - p.y * 0.62, p.x * 0.62 + p.y * 0.78);
+    vec2 w2 = domainWarp(rotP2 * 1.46 - u_flow * 0.78 + vec2(2.6, -1.7), morphT * 0.68 + 5.2, warpAmt * 1.08);
+    float f2 = fbm3d(vec3(w2 - u_flow * 0.22, morphT * 0.58 + 3.4));
+    float mask2 = smoothstep(0.41, 0.70, f2);
+    float glow2 = smoothstep(0.30, 0.64, f2) * 0.40;
+
+    // Field 3 (Tertiary - deep parallax layer)
+    vec2 rotP3 = vec2(p.x * 0.88 + p.y * 0.47, -p.x * 0.47 + p.y * 0.88);
+    vec2 w3 = domainWarp(rotP3 * 1.12 + u_flow * 0.36 + vec2(-2.3, 2.9), morphT * 0.44 + 8.7, warpAmt * 0.86);
+    float f3 = fbm3d(vec3(w3 + u_flow * 0.12, morphT * 0.40 + 6.9));
+    float mask3 = smoothstep(0.38, 0.69, f3);
+
+    // Vivid neon screen blend over obsidian dark space
+    vec3 spaceVoid = vec3(0.008, 0.006, 0.020);
+    vec3 col1 = u_c1 * (pow(mask1, 1.15) * 0.94 + glow1 * 0.56);
+    vec3 col2 = u_c2 * (pow(mask2, 1.15) * 0.88 + glow2 * 0.50);
+    vec3 col3 = u_c3 * (pow(mask3, 1.18) * 0.80);
+
+    vec3 nebula = spaceVoid;
+    nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col3, 0.0, 0.96));
+    nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col1, 0.0, 0.96));
+    nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col2, 0.0, 0.96));
+
+    // Luminous cover aura
+    float coverAura = exp(-dist * (2.02 - u_bass * 0.35));
+    vec3 auraTint = mix(u_c1, u_c2, smoothstep(-0.35, 0.35, p.x));
+    nebula += auraTint * (coverAura * (0.34 + u_bass * 0.16 + u_accent * 0.24));
+
+    // Soft glowing internal plasma veins strictly inside cloud masses
+    vec2 veinWarp = domainWarp(p * 1.55 + u_flow * 0.88, morphT * 0.76 + 11.4, 1.38 + u_mid * 0.30);
+    float veinScalar = fbm3d(vec3(veinWarp, morphT * 0.62 + 2.8));
+    float cloudPresence = clamp(max(mask1, mask2) * 1.15 + mask3 * 0.55, 0.0, 1.0);
+    float veinLife = smoothstep(0.32, 0.68, noise3d(vec3(p * 1.05 + u_flow * 0.35, morphT * 0.45 + 9.2)));
+    float veinCore = exp(-abs(veinScalar - 0.51) * 16.0) * cloudPresence * veinLife;
+    float veinHalo = exp(-abs(veinScalar - 0.51) * 6.0) * cloudPresence * veinLife;
+
+    vec3 veinColor = mix(mix(u_c1, u_c2, mask2 / max(mask1 + mask2, 0.001)), u_cCore, 0.38);
+    float veinBoost = 0.44 + u_high * 0.24 + u_accent * 0.36;
+    nebula += veinColor * (veinCore * veinBoost + veinHalo * veinBoost * 0.48);
+
+    // Fine nebula stardust shimmer
+    float dustNoise = noise3d(vec3(p * 16.0 + u_flow * 1.4, morphT * 1.1));
+    float dustMask = smoothstep(0.84, 0.985, dustNoise) * cloudPresence * (0.18 + u_high * 0.46);
+    nebula += mix(u_cCore, u_c1, 0.35) * dustMask;
+
+    // Vibrance boost keeps neon hues pure and punchy
+    float luma = dot(nebula, vec3(0.299, 0.587, 0.114));
+    nebula = max(mix(vec3(luma), nebula, 1.32), vec3(0.0));
+
+    // Readability protection behind track title (~0.43) & smooth bottom darkening
+    float titleBandDist = abs(uv.y - 0.43);
+    float titleGuard = 0.80 + 0.20 * smoothstep(0.02, 0.09, titleBandDist);
+    float bottomFade = smoothstep(0.96, 0.60, uv.y);
+    float accentPulse = 1.0 + u_accent * 0.24 + u_high * 0.10;
+
+    vec3 finalRgb = nebula * (titleGuard * bottomFade * u_intensity * accentPulse);
+    finalRgb = max(finalRgb, vec3(0.004, 0.004, 0.012) * (0.35 + 0.65 * bottomFade));
+
+    gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0), 1.0);
+  }
+`;
+
+function compileShader(gl: WebGLRenderingContext, type: number, src: string): WebGLShader | null {
+  const shader = gl.createShader(type);
+  if (!shader) return null;
+  gl.shaderSource(shader, src);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    gl.deleteShader(shader);
+    return null;
+  }
+  return shader;
 }
 
 /**
- * Protects UI readability across the track title ("Тётя в пролёте" around yNorm ~ 0.38),
- * transport buttons (yNorm ~ 0.49), and bottom navigation while keeping energy rich
- * around the cover art and behind the 3D genre carousel.
+ * Generates soft pre-baked offscreen fractal cloud sprites for Canvas2D fallback
+ * when WebGL is unavailable.
  */
-function computeUiReadabilityAttenuation(yNorm: number): number {
-  const titleDelta = (yNorm - 0.385) / 0.058;
-  const titleGuard = 1 - 0.54 * Math.exp(-titleDelta * titleDelta);
+function createCloudSprite(rgb: [number, number, number]): HTMLCanvasElement {
+  const size = 192;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  if (!ctx) return c;
 
-  const controlsDelta = (yNorm - 0.495) / 0.062;
-  const controlsGuard = 1 - 0.34 * Math.exp(-controlsDelta * controlsDelta);
-
-  let bottomFade = 1;
-  if (yNorm > 0.68) {
-    const t = Math.min(1, Math.max(0, (yNorm - 0.68) / 0.25));
-    bottomFade = Math.pow(1 - t, 1.85);
+  const half = size / 2;
+  for (let i = 0; i < 6; i++) {
+    const ox = half + Math.cos(i * 1.1) * size * 0.14;
+    const oy = half + Math.sin(i * 1.45) * size * 0.12;
+    const r = size * (0.34 + (i % 3) * 0.08);
+    const g = ctx.createRadialGradient(ox, oy, 0, ox, oy, r);
+    g.addColorStop(0, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.26)`);
+    g.addColorStop(0.5, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.09)`);
+    g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(ox, oy, r, 0, Math.PI * 2);
+    ctx.fill();
   }
-
-  return Math.max(0.03, Math.min(1, titleGuard * controlsGuard * bottomFade));
-}
-
-function buildSmoothSplinePath(
-  ctx: CanvasRenderingContext2D,
-  xs: Float32Array,
-  ys: Float32Array,
-  count: number
-) {
-  ctx.beginPath();
-  if (count < 2) return;
-  ctx.moveTo(xs[0], ys[0]);
-  if (count === 2) {
-    ctx.lineTo(xs[1], ys[1]);
-    return;
-  }
-  for (let i = 1; i < count - 1; i++) {
-    const midX = (xs[i] + xs[i + 1]) * 0.5;
-    const midY = (ys[i] + ys[i + 1]) * 0.5;
-    ctx.quadraticCurveTo(xs[i], ys[i], midX, midY);
-  }
-  ctx.lineTo(xs[count - 1], ys[count - 1]);
-}
-
-function createVolumetric3dScene() {
-  const discharges: Volumetric3dDischarge[] = [];
-  const totalDischarges = 10;
-
-  for (let i = 0; i < totalDischarges; i++) {
-    const baseAngle = (i / totalDischarges) * Math.PI * 2 + (i % 2 === 0 ? 0.12 : -0.09);
-    const depthTier = i % 3; // 0 = foreground near camera, 1 = mid-space, 2 = deep nebula
-    const baseDepthZ = depthTier === 0 ? -0.44 : depthTier === 1 ? 0.14 : 0.78;
-    const depthAmp = depthTier === 0 ? 0.26 : depthTier === 1 ? 0.34 : 0.4;
-    const angularVel = (i % 2 === 0 ? 1 : -1) * (0.028 + (i % 4) * 0.007);
-    const reach3d = depthTier === 0 ? 1.12 : depthTier === 1 ? 1.28 : 1.46;
-
-    const helixGroup = i < 6 ? Math.floor(i / 2) + 1 : 0;
-    const helixOffset = (i % 2) * Math.PI;
-
-    const subBranches: Volumetric3dSubBranch[] = [0, 1, 2].map((sIdx) => ({
-      attachIndex: (3 + sIdx * 4 + (i % 3)) % (MAIN_POINTS - 4) + 2,
-      sideSign: (sIdx + i) % 2 === 0 ? 1 : -1,
-      pitchZ: (sIdx - 1) * 0.36,
-      length3d: 0.25 + sIdx * 0.08 + (i % 2) * 0.05,
-      phaseOffset: sIdx * 0.33 + i * 0.19,
-      cycleDuration: 6.2 + sIdx * 1.7 + (i % 3) * 0.85,
-      noiseSeed: i * 19.3 + sIdx * 7.1 + 3.7,
-      px: new Float32Array(SUB_POINTS),
-      py: new Float32Array(SUB_POINTS),
-    }));
-
-    discharges.push({
-      baseAngle,
-      angularVelocity: angularVel,
-      baseDepthZ,
-      depthAmplitudeZ: depthAmp,
-      depthSpeed: 0.19 + (i % 4) * 0.05,
-      reach3d,
-      helixGroup,
-      helixPhaseOffset: helixOffset,
-      cycleDuration: 10.5 + (i % 4) * 2.3,
-      initialPhaseOffset: (i / totalDischarges) * 0.95,
-      colorSlot: i % 3,
-      noiseSeed: i * 13.7 + 1.9,
-      subBranches,
-      px: new Float32Array(MAIN_POINTS),
-      py: new Float32Array(MAIN_POINTS),
-      pz: new Float32Array(MAIN_POINTS),
-      ctrlX: new Float32Array(MAIN_POINTS),
-      ctrlY: new Float32Array(MAIN_POINTS),
-      ctrlZ: new Float32Array(MAIN_POINTS),
-    });
-  }
-
-  const clouds: Volumetric3dNebulaCloud[] = [0, 1, 2, 3, 4, 5].map((cIdx) => ({
-    angle: (cIdx / 6) * Math.PI * 2 + 0.35,
-    angularSpeed: (cIdx % 2 === 0 ? 1 : -1) * (0.016 + cIdx * 0.004),
-    radius3d: 0.32 + (cIdx % 3) * 0.24,
-    baseZ: -0.22 + (cIdx % 3) * 0.44,
-    depthPhase: cIdx * 1.3,
-    size3d: 0.56 + (cIdx % 3) * 0.18,
-    colorSlot: cIdx % 3,
-  }));
-
-  const particles: Volumetric3dParticle[] = Array.from({ length: 32 }, (_, pIdx) => ({
-    angle: (pIdx / 32) * Math.PI * 2,
-    angularSpeed: (pIdx % 2 === 0 ? 1 : -1) * (0.025 + (pIdx % 5) * 0.009),
-    radialDist: 0.18 + ((pIdx * 17) % 100) / 100 * 0.85,
-    radialPhase: pIdx * 0.77,
-    zDepth: -0.58 + (pIdx % 8) * 0.22,
-    zSpeed: 0.15 + (pIdx % 4) * 0.05,
-    sizeDp: 1.4 + (pIdx % 3) * 0.85,
-    colorSlot: pIdx % 4,
-  }));
-
-  const sortedIndices = new Int32Array(totalDischarges);
-  const averageDepths = new Float32Array(totalDischarges);
-
-  return {
-    discharges,
-    clouds,
-    particles,
-    sortedIndices,
-    averageDepths,
-  };
+  return c;
 }
 
 export const CosmicLightningBackground: React.FC<CosmicLightningBackgroundProps> = ({
   trackId,
   genre,
   artist,
+  coverUrl,
   palette,
   isPlaying,
-  audioEnergy = 0.5,
+  audioEnergy = 0,
+  getAudioBands,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const sceneRef = useRef(createVolumetric3dScene());
+  const isPlayingRef = useRef(isPlaying);
+  const audioEnergyRef = useRef(audioEnergy);
+  const getAudioBandsRef = useRef(getAudioBands);
 
-  const activePalette = resolveCoverPalette(trackId, genre, artist, palette);
+  isPlayingRef.current = isPlaying;
+  audioEnergyRef.current = audioEnergy;
+  getAudioBandsRef.current = getAudioBands;
 
-  // Purify and harmonize target palette so dull covers never produce murky colors
-  // and single-color covers always get rich multi-shade depth
-  const purifiedPrimary = purifyPlasmaColor(activePalette.primary, 0, 0.82, 0.58);
-  const purifiedSecondary = purifyPlasmaColor(activePalette.secondary, 16, 0.84, 0.56);
-  const purifiedTertiary = purifyPlasmaColor(activePalette.tertiary, -22, 0.78, 0.52);
-  const purifiedCore = lerpRgb(purifiedPrimary, [255, 255, 255], 0.75);
+  const initialResolved = resolveCoverPalette(trackId, genre, artist, palette);
+  const initialP1 = purifyNebulaColor(initialResolved.primary, 0.80, 0.58);
+  const initialP2 = purifyNebulaColor(initialResolved.secondary, 0.78, 0.56);
+  const initialP3 = purifyNebulaColor(initialResolved.tertiary, 0.74, 0.52);
+  const initialCore = lerpRgb(initialP1, [255, 255, 255], 0.72);
 
   const currentColorsRef = useRef({
-    primary: [...purifiedPrimary] as [number, number, number],
-    secondary: [...purifiedSecondary] as [number, number, number],
-    tertiary: [...purifiedTertiary] as [number, number, number],
-    coreHighlight: [...purifiedCore] as [number, number, number],
+    primary: [...initialP1] as [number, number, number],
+    secondary: [...initialP2] as [number, number, number],
+    tertiary: [...initialP3] as [number, number, number],
+    coreHighlight: [...initialCore] as [number, number, number],
   });
 
   const targetColorsRef = useRef({
-    primary: purifiedPrimary,
-    secondary: purifiedSecondary,
-    tertiary: purifiedTertiary,
-    coreHighlight: purifiedCore,
+    primary: initialP1,
+    secondary: initialP2,
+    tertiary: initialP3,
+    coreHighlight: initialCore,
   });
 
   useEffect(() => {
     const resolved = resolveCoverPalette(trackId, genre, artist, palette);
-    const p1 = purifyPlasmaColor(resolved.primary, 0, 0.82, 0.58);
-    const p2 = purifyPlasmaColor(resolved.secondary, 16, 0.84, 0.56);
-    const p3 = purifyPlasmaColor(resolved.tertiary, -22, 0.78, 0.52);
-    const core = lerpRgb(p1, [255, 255, 255], 0.75);
-
-    targetColorsRef.current = {
-      primary: p1,
-      secondary: p2,
-      tertiary: p3,
-      coreHighlight: core,
+    const applyPalette = (p: CoverEnergyPalette) => {
+      const p1 = purifyNebulaColor(p.primary, 0.80, 0.58);
+      const p2 = purifyNebulaColor(p.secondary, 0.78, 0.56);
+      const p3 = purifyNebulaColor(p.tertiary, 0.74, 0.52);
+      targetColorsRef.current = {
+        primary: p1,
+        secondary: p2,
+        tertiary: p3,
+        coreHighlight: lerpRgb(p1, [255, 255, 255], 0.72),
+      };
     };
-  }, [trackId, genre, artist, palette]);
+
+    applyPalette(resolved);
+
+    if (coverUrl && !palette) {
+      let cancelled = false;
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (!cancelled) {
+          applyPalette(extractPaletteFromImage(img, resolved));
+        }
+      };
+      img.src = coverUrl;
+      return () => {
+        cancelled = true;
+      };
+    }
+    return undefined;
+  }, [trackId, genre, artist, coverUrl, palette]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
 
-    let animationFrameId: number;
-    let phaseTime = 14.0;
+    const gl = canvas.getContext('webgl', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      powerPreference: 'low-power',
+    });
+
+    let glProgram: WebGLProgram | null = null;
+    let glUniforms: Record<string, WebGLUniformLocation | null> = {};
+    let ctx2d: CanvasRenderingContext2D | null = null;
+    let fallbackSprites: HTMLCanvasElement[] | null = null;
+
+    if (gl) {
+      const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
+      const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
+      if (vs && fs) {
+        const prog = gl.createProgram();
+        if (prog) {
+          gl.attachShader(prog, vs);
+          gl.attachShader(prog, fs);
+          gl.linkProgram(prog);
+          if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+            glProgram = prog;
+            const buf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+            gl.bufferData(
+              gl.ARRAY_BUFFER,
+              new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
+              gl.STATIC_DRAW
+            );
+            const posLoc = gl.getAttribLocation(prog, 'a_pos');
+            gl.enableVertexAttribArray(posLoc);
+            gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+            glUniforms = {
+              u_resolution: gl.getUniformLocation(prog, 'u_resolution'),
+              u_time: gl.getUniformLocation(prog, 'u_time'),
+              u_intensity: gl.getUniformLocation(prog, 'u_intensity'),
+              u_bass: gl.getUniformLocation(prog, 'u_bass'),
+              u_mid: gl.getUniformLocation(prog, 'u_mid'),
+              u_high: gl.getUniformLocation(prog, 'u_high'),
+              u_accent: gl.getUniformLocation(prog, 'u_accent'),
+              u_flow: gl.getUniformLocation(prog, 'u_flow'),
+              u_c1: gl.getUniformLocation(prog, 'u_c1'),
+              u_c2: gl.getUniformLocation(prog, 'u_c2'),
+              u_c3: gl.getUniformLocation(prog, 'u_c3'),
+              u_cCore: gl.getUniformLocation(prog, 'u_cCore'),
+            };
+          }
+        }
+      }
+    }
+
+    if (!glProgram) {
+      ctx2d = canvas.getContext('2d');
+      if (ctx2d) {
+        fallbackSprites = [
+          createCloudSprite(currentColorsRef.current.primary),
+          createCloudSprite(currentColorsRef.current.secondary),
+          createCloudSprite(currentColorsRef.current.tertiary),
+        ];
+      }
+    }
+
+    let animationFrameId = 0;
+    let timeSec = 14.0;
     let lastTimestamp = performance.now();
-    let smoothedFrameMs = 16.6;
+    let smoothBass = 0;
+    let smoothMid = 0;
+    let smoothHigh = 0;
+    let smoothAccent = 0;
+    let smoothPlayIntensity = isPlayingRef.current ? 1.06 : 0.88;
+    let targetFlowAngle = 0.42;
+    let flowDirX = Math.cos(targetFlowAngle);
+    let flowDirY = Math.sin(targetFlowAngle);
+    let flowX = 0;
+    let flowY = 0;
 
     const renderFrame = (now: number) => {
       const rawDtMs = now - lastTimestamp;
       lastTimestamp = now;
 
-      if (rawDtMs > 0 && rawDtMs < 120) {
-        smoothedFrameMs = smoothedFrameMs * 0.92 + rawDtMs * 0.08;
-      }
-      const highPerformanceTier = smoothedFrameMs < 24.5;
-
-      // Advance simulation smoothly when playing and tab is visible
-      const dtSec = Math.min(0.05, Math.max(0.001, rawDtMs / 1000));
-      if (isPlaying && !document.hidden) {
-        phaseTime += dtSec * (0.85 + audioEnergy * 0.35);
+      if (document.hidden) {
+        animationFrameId = requestAnimationFrame(renderFrame);
+        return;
       }
 
-      // Smooth palette transition (no abrupt color jumps on track change)
+      const dt = Math.min(0.05, Math.max(0.001, rawDtMs / 1000));
+      const playing = isPlayingRef.current;
+
+      const targetIntensity = playing ? 1.06 : 0.88;
+      smoothPlayIntensity += (targetIntensity - smoothPlayIntensity) * Math.min(1, dt * 2.2);
+
+      const bands: AudioBands = playing
+        ? getAudioBandsRef.current?.() ?? {
+            overall: audioEnergyRef.current,
+            bass: audioEnergyRef.current,
+            mid: audioEnergyRef.current * 0.85,
+            high: audioEnergyRef.current * 0.7,
+            accent: 0,
+          }
+        : { overall: 0, bass: 0, mid: 0, high: 0, accent: 0 };
+
+      const kBass = bands.bass > smoothBass ? 5.5 : 1.8;
+      const kMid = bands.mid > smoothMid ? 4.8 : 1.9;
+      const kHigh = bands.high > smoothHigh ? 5.2 : 2.2;
+      const kAcc = bands.accent > smoothAccent ? 8.5 : 2.4;
+
+      smoothBass += (bands.bass - smoothBass) * Math.min(1, dt * kBass);
+      smoothMid += (bands.mid - smoothMid) * Math.min(1, dt * kMid);
+      smoothHigh += (bands.high - smoothHigh) * Math.min(1, dt * kHigh);
+      smoothAccent += (bands.accent - smoothAccent) * Math.min(1, dt * kAcc);
+
+      const morphSpeed = playing
+        ? 0.34 + smoothMid * 0.50 + smoothBass * 0.24 + smoothAccent * 0.22
+        : 0.12;
+      timeSec += dt * morphSpeed;
+
+      targetFlowAngle += dt * (0.045 + 0.035 * Math.sin(timeSec * 0.23));
+      const steer = Math.min(1, dt * 0.65);
+      flowDirX += (Math.cos(targetFlowAngle) - flowDirX) * steer;
+      flowDirY += (Math.sin(targetFlowAngle) - flowDirY) * steer;
+
+      const driftSpeed = playing ? 0.09 + smoothBass * 0.16 + smoothAccent * 0.09 : 0.028;
+      flowX += flowDirX * dt * driftSpeed;
+      flowY += flowDirY * dt * driftSpeed;
+
+      // Smooth palette transition (continuous motion, zero flicker)
       const cur = currentColorsRef.current;
       const tgt = targetColorsRef.current;
-      const colorStep = Math.min(1, dtSec * 2.4);
+      const colorStep = Math.min(1, dt * 1.8);
       cur.primary = lerpRgb(cur.primary, tgt.primary, colorStep);
       cur.secondary = lerpRgb(cur.secondary, tgt.secondary, colorStep);
       cur.tertiary = lerpRgb(cur.tertiary, tgt.tertiary, colorStep);
       cur.coreHighlight = lerpRgb(cur.coreHighlight, tgt.coreHighlight, colorStep);
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
+      const targetW = Math.max(1, Math.floor(w * dpr));
+      const targetH = Math.max(1, Math.floor(h * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
 
-      ctx.save();
-      ctx.scale(dpr, dpr);
-
-      // Cover art origin in 3D space
-      const originX = w * 0.5;
-      const originY = h * 0.215;
-      const worldScale = Math.min(w, h) * 0.54;
-      const cameraFocal = 1.85;
-      const cameraOffsetZ = 2.25;
-
-      // 1. Deep space void base
-      const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
-      bgGrad.addColorStop(0, '#04020A');
-      bgGrad.addColorStop(0.55, '#030108');
-      bgGrad.addColorStop(1, '#010003');
-      ctx.fillStyle = bgGrad;
-      ctx.fillRect(0, 0, w, h);
-
-      const scene = sceneRef.current;
-      const paletteSlots: [number, number, number][] = [
-        cur.primary,
-        cur.secondary,
-        cur.tertiary,
-        cur.coreHighlight,
-      ];
-
-      // 2. Volumetric 3D Nebula Clouds drifting in (X, Y, Z) behind and around discharges
-      ctx.globalCompositeOperation = 'lighter';
-      for (let cIdx = 0; cIdx < scene.clouds.length; cIdx++) {
-        const cloud = scene.clouds[cIdx];
-        const cAngle =
-          cloud.angle +
-          phaseTime * cloud.angularSpeed +
-          0.18 * Math.sin(phaseTime * 0.24 + cloud.depthPhase);
-        const cz =
-          cloud.baseZ + 0.34 * Math.sin(phaseTime * 0.21 + cloud.depthPhase);
-        const cx =
-          Math.cos(cAngle) *
-          cloud.radius3d *
-          (0.88 + 0.14 * Math.sin(phaseTime * 0.31 + cIdx));
-        const cy =
-          Math.sin(cAngle) * cloud.radius3d * 0.85 + 0.15;
-
-        const persp = cameraFocal / Math.max(0.45, cz + cameraOffsetZ);
-        const sx = originX + cx * worldScale * persp;
-        const sy = originY + cy * worldScale * persp;
-        const sr = Math.max(45, cloud.size3d * worldScale * persp);
-
-        const yNorm = Math.max(0, Math.min(1, sy / h));
-        const uiGuard = computeUiReadabilityAttenuation(yNorm);
-        const depthFade = Math.max(0.28, Math.min(1, (1.42 - cz) / 1.85));
-        const cloudColor = paletteSlots[cloud.colorSlot];
-        const alpha = (0.14 + 0.05 * audioEnergy) * depthFade * uiGuard;
-
-        const nebulaGrad = ctx.createRadialGradient(sx, sy, 0, sx, sy, sr);
-        nebulaGrad.addColorStop(
-          0,
-          `rgba(${cloudColor[0]}, ${cloudColor[1]}, ${cloudColor[2]}, ${alpha.toFixed(3)})`
+      if (gl && glProgram) {
+        gl.viewport(0, 0, targetW, targetH);
+        gl.useProgram(glProgram);
+        gl.uniform2f(glUniforms.u_resolution, targetW, targetH);
+        gl.uniform1f(glUniforms.u_time, timeSec);
+        gl.uniform1f(glUniforms.u_intensity, smoothPlayIntensity);
+        gl.uniform1f(glUniforms.u_bass, smoothBass);
+        gl.uniform1f(glUniforms.u_mid, smoothMid);
+        gl.uniform1f(glUniforms.u_high, smoothHigh);
+        gl.uniform1f(glUniforms.u_accent, smoothAccent);
+        gl.uniform2f(glUniforms.u_flow, flowX, flowY);
+        gl.uniform3f(glUniforms.u_c1, cur.primary[0] / 255, cur.primary[1] / 255, cur.primary[2] / 255);
+        gl.uniform3f(glUniforms.u_c2, cur.secondary[0] / 255, cur.secondary[1] / 255, cur.secondary[2] / 255);
+        gl.uniform3f(glUniforms.u_c3, cur.tertiary[0] / 255, cur.tertiary[1] / 255, cur.tertiary[2] / 255);
+        gl.uniform3f(
+          glUniforms.u_cCore,
+          cur.coreHighlight[0] / 255,
+          cur.coreHighlight[1] / 255,
+          cur.coreHighlight[2] / 255
         );
-        nebulaGrad.addColorStop(
-          0.48,
-          `rgba(${cloudColor[0]}, ${cloudColor[1]}, ${cloudColor[2]}, ${(alpha * 0.42).toFixed(3)})`
-        );
-        nebulaGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      } else if (ctx2d && fallbackSprites) {
+        ctx2d.save();
+        ctx2d.scale(dpr, dpr);
+        ctx2d.globalCompositeOperation = 'source-over';
+        ctx2d.fillStyle = '#04030d';
+        ctx2d.fillRect(0, 0, w, h);
 
-        ctx.fillStyle = nebulaGrad;
-        ctx.beginPath();
-        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Subtle central cover aura
-      const auraRadius = w * (0.48 + 0.04 * Math.sin(phaseTime * 0.8));
-      const auraGrad = ctx.createRadialGradient(
-        originX,
-        originY,
-        0,
-        originX,
-        originY,
-        auraRadius
-      );
-      auraGrad.addColorStop(
-        0,
-        `rgba(${cur.primary[0]}, ${cur.primary[1]}, ${cur.primary[2]}, ${(0.2 + audioEnergy * 0.08).toFixed(3)})`
-      );
-      auraGrad.addColorStop(
-        0.45,
-        `rgba(${cur.secondary[0]}, ${cur.secondary[1]}, ${cur.secondary[2]}, 0.075)`
-      );
-      auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = auraGrad;
-      ctx.beginPath();
-      ctx.arc(originX, originY, auraRadius, 0, Math.PI * 2);
-      ctx.fill();
-
-      // 3. Evaluate 3D coordinates (X, Y, Z) of every discharge and perspective-project them
-      const discharges = scene.discharges;
-      for (let dIdx = 0; dIdx < discharges.length; dIdx++) {
-        const d = discharges[dIdx];
-        const liveAngle =
-          d.baseAngle +
-          phaseTime * d.angularVelocity +
-          0.22 * Math.sin(phaseTime * 0.25 + d.noiseSeed);
-
-        const dirX = Math.cos(liveAngle);
-        const dirY = Math.sin(liveAngle);
-        const perpX = -dirY;
-        const perpY = dirX;
-
-        const baseZ =
-          d.baseDepthZ +
-          d.depthAmplitudeZ * Math.sin(phaseTime * d.depthSpeed + d.noiseSeed);
-
-        let sumZ = 0;
-        for (let i = 0; i < MAIN_POINTS; i++) {
-          const u = i / (MAIN_POINTS - 1);
-          const radialDist = (0.1 + u * d.reach3d) * (1 + 0.04 * audioEnergy);
-
-          // Helical 3D intertwining for paired filaments
-          let helixLat = 0;
-          let helixZ = 0;
-          if (d.helixGroup > 0) {
-            const helixAngle =
-              u * 5.2 - phaseTime * 0.72 + d.helixPhaseOffset;
-            const envelope = Math.sin(u * Math.PI) * 0.14;
-            helixLat = Math.sin(helixAngle) * envelope;
-            helixZ = Math.cos(helixAngle) * envelope;
-          }
-
-          // Smooth 3D plasma curl noise bending the filament in X, Y, Z
-          const sampleX = dirX * u * 1.45;
-          const sampleY = dirY * u * 1.45;
-          const sampleZ = baseZ + u * 0.42;
-          const [nx, ny, nz] = smoothPlasmaField3D(
-            sampleX,
-            sampleY,
-            sampleZ,
-            phaseTime,
-            d.noiseSeed
-          );
-
-          const bendEnvelope = Math.pow(u, 0.82) * 0.27;
-          const x3d =
-            dirX * radialDist +
-            perpX * (helixLat + nx * bendEnvelope) +
-            ny * bendEnvelope * 0.35;
-          const y3d =
-            dirY * radialDist * 1.06 +
-            perpY * (helixLat + ny * bendEnvelope) +
-            nx * bendEnvelope * 0.35;
-          const z3d = Math.max(
-            -0.78,
-            Math.min(1.25, baseZ + helixZ + nz * (0.24 * u))
-          );
-
-          d.ctrlX[i] = x3d;
-          d.ctrlY[i] = y3d;
-          d.ctrlZ[i] = z3d;
-          sumZ += z3d;
-
-          const persp = cameraFocal / Math.max(0.42, z3d + cameraOffsetZ);
-          d.px[i] = originX + x3d * worldScale * persp;
-          d.py[i] = originY + y3d * worldScale * persp;
-          d.pz[i] = z3d;
+        ctx2d.globalCompositeOperation = 'screen';
+        for (let i = 0; i < 6; i++) {
+          const sprite = fallbackSprites[i % fallbackSprites.length];
+          const cx = w * (0.28 + 0.44 * ((i * 0.37 + Math.sin(timeSec * 0.2 + i) * 0.12) % 1));
+          const cy = h * (0.16 + 0.26 * ((i * 0.29 + Math.cos(timeSec * 0.17 + i) * 0.1) % 1));
+          const r = Math.min(w, h) * (0.48 + (i % 3) * 0.14) * (1 + smoothBass * 0.08);
+          ctx2d.globalAlpha = 0.55 * smoothPlayIntensity;
+          ctx2d.drawImage(sprite, cx - r, cy - r, r * 2, r * 2);
         }
 
-        scene.averageDepths[dIdx] = sumZ / MAIN_POINTS;
-        scene.sortedIndices[dIdx] = dIdx;
+        ctx2d.globalCompositeOperation = 'source-over';
+        ctx2d.globalAlpha = 1;
+        const bottomFade = ctx2d.createLinearGradient(0, h * 0.55, 0, h);
+        bottomFade.addColorStop(0, 'rgba(3, 2, 10, 0)');
+        bottomFade.addColorStop(1, 'rgba(3, 2, 10, 0.96)');
+        ctx2d.fillStyle = bottomFade;
+        ctx2d.fillRect(0, 0, w, h);
+        ctx2d.restore();
       }
 
-      // 4. Sort discharges back-to-front by average Z depth (far nebula first, near foreground last)
-      for (let i = 1; i < discharges.length; i++) {
-        const keyIdx = scene.sortedIndices[i];
-        const keyDepth = scene.averageDepths[keyIdx];
-        let j = i - 1;
-        while (j >= 0 && scene.averageDepths[scene.sortedIndices[j]] < keyDepth) {
-          scene.sortedIndices[j + 1] = scene.sortedIndices[j];
-          j--;
-        }
-        scene.sortedIndices[j + 1] = keyIdx;
-      }
-
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-
-      // 5. Render living 3D discharges and their sprouting/dissolving 3D sub-branches
-      for (let orderIdx = 0; orderIdx < discharges.length; orderIdx++) {
-        const dIdx = scene.sortedIndices[orderIdx];
-        const d = discharges[dIdx];
-        const avgZ = scene.averageDepths[dIdx];
-
-        // Smooth lifecycle emergence & dissolution bell curve (zero flickering)
-        const rawCycle =
-          (phaseTime / d.cycleDuration + d.initialPhaseOffset) % 1.0;
-        const lifePhase = rawCycle < 0 ? rawCycle + 1 : rawCycle;
-        const lifeEnvelope = Math.pow(Math.sin(lifePhase * Math.PI), 1.55);
-        if (lifeEnvelope < 0.025) continue;
-
-        const depthScale = Math.max(0.45, Math.min(1.32, (1.52 - avgZ) / 1.72));
-        const depthAlpha = Math.max(0.24, Math.min(1.0, (1.42 - avgZ) / 1.65));
-
-        const midYNorm = Math.max(
-          0,
-          Math.min(1, d.py[Math.floor(MAIN_POINTS / 2)] / h)
-        );
-        const uiAttenuation = computeUiReadabilityAttenuation(midYNorm);
-
-        const visibility =
-          lifeEnvelope *
-          depthAlpha *
-          uiAttenuation *
-          (0.84 + 0.16 * audioEnergy);
-        if (visibility < 0.025) continue;
-
-        const branchColor = paletteSlots[d.colorSlot];
-
-        // Traveling longitudinal energy wave so brightness varies along the length
-        const pulsePos =
-          0.18 +
-          0.62 *
-            (0.5 + 0.5 * Math.sin(phaseTime * 0.68 + d.noiseSeed));
-        const pulseIdx = Math.min(
-          MAIN_POINTS - 2,
-          Math.max(1, Math.round(pulsePos * (MAIN_POINTS - 1)))
-        );
-
-        const startX = d.px[0];
-        const startY = d.py[0];
-        const endX = d.px[MAIN_POINTS - 1];
-        const endY = d.py[MAIN_POINTS - 1];
-
-        // Build smooth quadratic spline path for the main 3D discharge
-        buildSmoothSplinePath(ctx, d.px, d.py, MAIN_POINTS);
-
-        // Longitudinal gradient for non-uniform brightness along the filament
-        const makeBranchGradient = (peakAlpha: number, coreMix = 0) => {
-          const c =
-            coreMix > 0
-              ? lerpRgb(branchColor, cur.coreHighlight, coreMix)
-              : branchColor;
-          const grad = ctx.createLinearGradient(startX, startY, endX, endY);
-          grad.addColorStop(
-            0,
-            `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${(peakAlpha * 0.15).toFixed(3)})`
-          );
-          grad.addColorStop(
-            Math.max(0.08, pulsePos - 0.25),
-            `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${(peakAlpha * 0.65).toFixed(3)})`
-          );
-          grad.addColorStop(
-            pulsePos,
-            `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${peakAlpha.toFixed(3)})`
-          );
-          grad.addColorStop(
-            Math.min(0.92, pulsePos + 0.25),
-            `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${(peakAlpha * 0.55).toFixed(3)})`
-          );
-          grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-          return grad;
-        };
-
-        // Pass 1: Wide volumetric atmospheric halo
-        ctx.strokeStyle = makeBranchGradient(0.16 * visibility, 0);
-        ctx.lineWidth = 13 * depthScale;
-        ctx.stroke();
-
-        // Pass 2: Medium emissive plasma aura
-        ctx.strokeStyle = makeBranchGradient(0.42 * visibility, 0.22);
-        ctx.lineWidth = 4.4 * depthScale;
-        ctx.stroke();
-
-        // Pass 3: Razor-thin hot filament core
-        ctx.strokeStyle = makeBranchGradient(0.88 * visibility, 0.78);
-        ctx.lineWidth = 1.25 * depthScale;
-        ctx.stroke();
-
-        // Soft glowing plasma node at the energy heart along the curve
-        const heartX = d.px[pulseIdx];
-        const heartY = d.py[pulseIdx];
-        const heartR = 14 * depthScale;
-        const heartGrad = ctx.createRadialGradient(
-          heartX,
-          heartY,
-          0,
-          heartX,
-          heartY,
-          heartR
-        );
-        heartGrad.addColorStop(
-          0,
-          `rgba(${cur.coreHighlight[0]}, ${cur.coreHighlight[1]}, ${cur.coreHighlight[2]}, ${(0.62 * visibility).toFixed(3)})`
-        );
-        heartGrad.addColorStop(
-          0.4,
-          `rgba(${branchColor[0]}, ${branchColor[1]}, ${branchColor[2]}, ${(0.24 * visibility).toFixed(3)})`
-        );
-        heartGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = heartGrad;
-        ctx.beginPath();
-        ctx.arc(heartX, heartY, heartR, 0, Math.PI * 2);
-        ctx.fill();
-
-        // 5b. Procedural 3D sub-branches that softly sprout, grow outward, bend, and dissolve
-        // Kept deliberately subtle ("вторичные — едва заметными")
-        const maxSubs = highPerformanceTier ? d.subBranches.length : 1;
-        for (let sIdx = 0; sIdx < maxSubs; sIdx++) {
-          const sub = d.subBranches[sIdx];
-          const rawSubCycle =
-            (phaseTime / sub.cycleDuration + sub.phaseOffset) % 1.0;
-          const subCycle = rawSubCycle < 0 ? rawSubCycle + 1 : rawSubCycle;
-
-          const subLife = Math.pow(Math.sin(subCycle * Math.PI), 1.7);
-          const subVisibility = visibility * subLife * 0.42;
-          if (subVisibility < 0.018) continue;
-
-          const growthFactor = Math.min(
-            1,
-            Math.max(0.28, Math.sin(subCycle * Math.PI * 0.85) * 1.12)
-          );
-
-          const aIdx = sub.attachIndex;
-          const ax = d.ctrlX[aIdx];
-          const ay = d.ctrlY[aIdx];
-          const az = d.ctrlZ[aIdx];
-
-          const tx = d.ctrlX[aIdx + 1] - d.ctrlX[aIdx - 1];
-          const ty = d.ctrlY[aIdx + 1] - d.ctrlY[aIdx - 1];
-          const tLen = Math.max(
-            0.001,
-            Math.hypot(tx, ty)
-          );
-          const ux = tx / tLen;
-          const uy = ty / tLen;
-
-          // Fork angle ~38 degrees off parent tangent in 3D
-          const forkCos = 0.78;
-          const forkSin = 0.62 * sub.sideSign;
-          const bDirX = ux * forkCos - uy * forkSin;
-          const bDirY = uy * forkCos + ux * forkSin;
-
-          for (let k = 0; k < SUB_POINTS; k++) {
-            const v = (k / (SUB_POINTS - 1)) * growthFactor;
-            const dist = v * sub.length3d;
-
-            const [snx, sny, snz] = smoothPlasmaField3D(
-              ax + bDirX * dist * 1.6,
-              ay + bDirY * dist * 1.6,
-              az + sub.pitchZ * dist,
-              phaseTime * 1.1,
-              sub.noiseSeed
-            );
-
-            const bend = Math.pow(v, 0.9) * 0.13;
-            const sx3d = ax + bDirX * dist + snx * bend;
-            const sy3d = ay + bDirY * dist + sny * bend;
-            const sz3d = Math.max(
-              -0.78,
-              Math.min(1.28, az + sub.pitchZ * dist + snz * bend * 0.8)
-            );
-
-            const sPersp =
-              cameraFocal / Math.max(0.42, sz3d + cameraOffsetZ);
-            sub.px[k] = originX + sx3d * worldScale * sPersp;
-            sub.py[k] = originY + sy3d * worldScale * sPersp;
-          }
-
-          buildSmoothSplinePath(ctx, sub.px, sub.py, SUB_POINTS);
-
-          // Subtle secondary halo
-          ctx.strokeStyle = `rgba(${branchColor[0]}, ${branchColor[1]}, ${branchColor[2]}, ${(0.22 * subVisibility).toFixed(3)})`;
-          ctx.lineWidth = 2.6 * depthScale;
-          ctx.stroke();
-
-          // Whisper-thin secondary filament core
-          const subCore = lerpRgb(branchColor, cur.coreHighlight, 0.55);
-          ctx.strokeStyle = `rgba(${subCore[0]}, ${subCore[1]}, ${subCore[2]}, ${(0.52 * subVisibility).toFixed(3)})`;
-          ctx.lineWidth = 0.75 * depthScale;
-          ctx.stroke();
-        }
-      }
-
-      // 6. Volumetric 3D energy particles floating across depth layers
-      const particleLimit = highPerformanceTier ? scene.particles.length : 16;
-      for (let pIdx = 0; pIdx < particleLimit; pIdx++) {
-        const p = scene.particles[pIdx];
-        const pAngle = p.angle + phaseTime * p.angularSpeed;
-        const pRad =
-          p.radialDist *
-          (0.84 + 0.16 * Math.sin(phaseTime * 0.35 + p.radialPhase));
-        const pz =
-          p.zDepth + 0.42 * Math.sin(phaseTime * p.zSpeed + p.radialPhase);
-
-        const px3d = Math.cos(pAngle) * pRad;
-        const py3d = Math.sin(pAngle) * pRad * 1.08 + 0.08;
-
-        const persp = cameraFocal / Math.max(0.45, pz + cameraOffsetZ);
-        const sx = originX + px3d * worldScale * persp;
-        const sy = originY + py3d * worldScale * persp;
-
-        if (sx < -20 || sx > w + 20 || sy < -20 || sy > h + 20) continue;
-
-        const yNorm = Math.max(0, Math.min(1, sy / h));
-        const uiAtten = computeUiReadabilityAttenuation(yNorm);
-        const pLife =
-          0.5 + 0.5 * Math.sin(phaseTime * 0.9 + p.radialPhase * 2.1);
-        const depthAlpha = Math.max(0.2, Math.min(1, (1.42 - pz) / 1.8));
-        const alpha = (0.18 + 0.44 * pLife) * depthAlpha * uiAtten;
-        if (alpha < 0.03) continue;
-
-        const pColor = paletteSlots[p.colorSlot];
-        const pRadius = Math.max(0.8, p.sizeDp * persp * 0.85);
-
-        const pGrad = ctx.createRadialGradient(
-          sx,
-          sy,
-          0,
-          sx,
-          sy,
-          pRadius * 3.4
-        );
-        pGrad.addColorStop(
-          0,
-          `rgba(${cur.coreHighlight[0]}, ${cur.coreHighlight[1]}, ${cur.coreHighlight[2]}, ${alpha.toFixed(3)})`
-        );
-        pGrad.addColorStop(
-          0.45,
-          `rgba(${pColor[0]}, ${pColor[1]}, ${pColor[2]}, ${(alpha * 0.42).toFixed(3)})`
-        );
-        pGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-
-        ctx.fillStyle = pGrad;
-        ctx.beginPath();
-        ctx.arc(sx, sy, pRadius * 3.4, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // 7. Protective UI Readability & Deep Bottom Darkening Overlay
-      ctx.globalCompositeOperation = 'source-over';
-      const vignette = ctx.createLinearGradient(0, 0, 0, h);
-      vignette.addColorStop(0, 'rgba(2, 1, 6, 0.35)');
-      vignette.addColorStop(0.18, 'rgba(2, 1, 6, 0.05)');
-      vignette.addColorStop(0.38, 'rgba(3, 1, 8, 0.36)'); // Protects track title text
-      vignette.addColorStop(0.54, 'rgba(3, 1, 8, 0.16)'); // Keeps 3D genre wheel atmospheric
-      vignette.addColorStop(0.75, 'rgba(2, 1, 6, 0.62)');
-      vignette.addColorStop(0.9, 'rgba(1, 0, 4, 0.92)');
-      vignette.addColorStop(1, 'rgba(1, 0, 3, 0.98)');
-      ctx.fillStyle = vignette;
-      ctx.fillRect(0, 0, w, h);
-
-      ctx.restore();
       animationFrameId = requestAnimationFrame(renderFrame);
     };
 
     animationFrameId = requestAnimationFrame(renderFrame);
     return () => cancelAnimationFrame(animationFrameId);
-  }, [isPlaying, audioEnergy]);
+  }, []);
 
   return (
     <canvas

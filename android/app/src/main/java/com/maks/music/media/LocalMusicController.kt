@@ -88,6 +88,7 @@ class LocalMusicController(
     private var hasCompletedInitialScan: Boolean = false
 
     val musicEnergy = MutableStateFlow(0f)
+    val audioBands = MutableStateFlow(AudioBandEnergy.ZERO)
 
     private val artworkBytesCache = object : LruCache<String, ByteArray>(4 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
@@ -151,6 +152,7 @@ class LocalMusicController(
             _uiState.update { it.copy(isPlaying = isPlaying) }
             if (!isPlaying) {
                 musicEnergy.value = 0f
+                audioBands.value = AudioBandEnergy.ZERO
             }
         }
 
@@ -333,6 +335,14 @@ class LocalMusicController(
         }
     }
 
+    fun onAudioBandsSample(bands: AudioBandEnergy) {
+        if (_uiState.value.isPlaying) {
+            audioBands.value = bands
+        } else {
+            audioBands.value = AudioBandEnergy.ZERO
+        }
+    }
+
     @OptIn(UnstableApi::class)
     fun bindPlayer(exoPlayer: ExoPlayer) {
         player = exoPlayer
@@ -355,6 +365,7 @@ class LocalMusicController(
         runCatching { player?.removeListener(playerListener) }
         equalizer.release()
         musicEnergy.value = 0f
+        audioBands.value = AudioBandEnergy.ZERO
         player = null
     }
 

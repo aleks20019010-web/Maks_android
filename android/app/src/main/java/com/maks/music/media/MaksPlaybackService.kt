@@ -159,6 +159,9 @@ class MaksPlaybackService : MediaSessionService() {
         stereoBalanceProcessor.onEnergySample = { energy ->
             app.musicController.onAudioEnergySample(energy)
         }
+        stereoBalanceProcessor.onAudioBandsSample = { bands ->
+            app.musicController.onAudioBandsSample(bands)
+        }
 
         // ВАЖНО: сначала создаём и регистрируем MediaSession через addSession(session),
         // и только ПОСЛЕ этого привязываем ExoPlayer (который сразу может запустить play()).

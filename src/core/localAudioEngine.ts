@@ -1,5 +1,13 @@
 import type { LocalTrackItem } from './maksMusicEngine';
 
+export interface AudioBands {
+  overall: number;
+  bass: number;
+  mid: number;
+  high: number;
+  accent: number;
+}
+
 export interface EqPresetDef {
   id: string;
   label: string;
@@ -35,6 +43,7 @@ export class LocalWebAudioEngine {
   private filters: BiquadFilterNode[] = [];
   private analyser: AnalyserNode | null = null;
   private freqData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(64));
+  private slowBandEnv = 0;
 
   private audioEl: HTMLAudioElement | null = null;
   private mediaSource: MediaElementAudioSourceNode | null = null;
@@ -246,6 +255,50 @@ export class LocalWebAudioEngine {
       sum += norm;
     }
     return { bars: out, energy: sum / bars };
+  }
+
+  public getAudioBands(): AudioBands {
+    if (!this.analyser || !this.isPlaying) {
+      this.slowBandEnv *= 0.9;
+      return { overall: 0, bass: 0, mid: 0, high: 0, accent: 0 };
+    }
+    this.analyser.getByteFrequencyData(this.freqData);
+    const len = this.freqData.length;
+    if (len === 0) return { overall: 0, bass: 0, mid: 0, high: 0, accent: 0 };
+
+    // fftSize=128 -> 64 bins across ~0..22kHz (~344 Hz/bin)
+    let bassSum = 0;
+    let bassCount = 0;
+    let midSum = 0;
+    let midCount = 0;
+    let highSum = 0;
+    let highCount = 0;
+
+    for (let i = 0; i < len; i++) {
+      const v = this.freqData[i] / 255;
+      if (i <= 2) {
+        bassSum += v;
+        bassCount++;
+      } else if (i <= 12) {
+        midSum += v;
+        midCount++;
+      } else if (i <= 44) {
+        highSum += v;
+        highCount++;
+      }
+    }
+
+    const bass = Math.min(1, (bassCount > 0 ? bassSum / bassCount : 0) * 1.15);
+    const mid = Math.min(1, (midCount > 0 ? midSum / midCount : 0) * 1.25);
+    const high = Math.min(1, (highCount > 0 ? highSum / highCount : 0) * 1.45);
+    const overall = Math.min(1, bass * 0.44 + mid * 0.36 + high * 0.2);
+
+    const focus = overall * 0.52 + bass * 0.48;
+    const rate = focus > this.slowBandEnv ? 0.16 : 0.045;
+    this.slowBandEnv += (focus - this.slowBandEnv) * rate;
+    const accent = Math.min(1, Math.max(0, (focus - this.slowBandEnv) * 3.6));
+
+    return { overall, bass, mid, high, accent };
   }
 
   private startDemoSynth(track: LocalTrackItem): void {

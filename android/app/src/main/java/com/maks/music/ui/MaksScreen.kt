@@ -80,6 +80,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.maks.music.MaksBanner
+import com.maks.music.media.AudioBandEnergy
 import com.maks.music.media.PlayerUiState
 import com.maks.music.voice.VoiceEngineState
 import kotlin.math.PI
@@ -109,7 +110,7 @@ private data class AmbientPalette(
     val secondary: Color,
     val tertiary: Color,
     val coreHighlight: Color,
-    val brightnessScale: Float = 0.92f,
+    val brightnessScale: Float = 1.0f,
 )
 
 private val SpecularGlassBorder = Brush.verticalGradient(
@@ -121,27 +122,32 @@ private val SpecularGlassBorder = Brush.verticalGradient(
 )
 
 /**
- * Спокойная резервная космическая палитра на случай отсутствия обложки или ошибки чтения.
+ * Гармоничная космическая резервная палитра на случай отсутствия обложки.
  */
 private val FallbackCosmicPalette = AmbientPalette(
-    primary = Color(0xFF7248B8),
-    secondary = Color(0xFF2E5B9E),
-    tertiary = Color(0xFF4B2D82),
-    coreHighlight = Color(0xFFD9C8FF),
-    brightnessScale = 0.78f,
+    primary = Color(0xFF9E2BFF),
+    secondary = Color(0xFF0099FF),
+    tertiary = Color(0xFFFF1E9C),
+    coreHighlight = Color(0xFFF4E4FF),
+    brightnessScale = 1.04f,
 )
 
 /**
- * AGSL GPU-шейдер трёхмерной космической плазменной среды (Android 13+):
- * - рендерит 3 параллакс-слоя глубины Z (глубокая туманность, средний слой плазмы, ближний ореол);
- * - использует непрерывный 3D-шум noise3d(float3(x, y, z)) для плавного изменения формы энергетических облаков и глубинных 3D-прожилок во времени;
- * - ослабляет яркость в зоне текста названия трека, кнопок управления и нижней части экрана.
+ * AGSL GPU-шейдер органической объёмной космической туманности (Android 13+):
+ * - 3 независимых ярких неоновых поля (c1, c2, c3) с domain-warped fBm шумом и нормализованной амплитудой,
+ *   исключающих выцветание в блеклую пастель или смешивание в грязь;
+ * - глубокие тёмные просветы космоса для сочного контраста;
+ * - мягкие светящиеся внутренние энергетические прожилки внутри облаков;
+ * - когерентное инерционное течение и многополосная реакция на бас / середину / высокие / акценты.
  */
 private const val COSMIC_LIGHTNING_NETWORK_AGSL = """
     uniform float2 iResolution;
     uniform float iTime;
     uniform float iIntensity;
-    uniform float iEnergy;
+    uniform float iBass;
+    uniform float iMid;
+    uniform float iHigh;
+    uniform float iAccent;
     uniform float2 iFlow;
     uniform float3 c1;
     uniform float3 c2;
@@ -181,37 +187,23 @@ private const val COSMIC_LIGHTNING_NETWORK_AGSL = """
 
     float fbm3d(float3 p) {
         float v = 0.0;
-        float a = 0.54;
+        float a = 0.585;
         for (int i = 0; i < 3; i++) {
             v += a * noise3d(p);
             p = float3(
-                p.x * 1.62 - p.y * 1.15 + 1.3,
-                p.x * 1.15 + p.y * 1.62 - 0.9,
-                p.z * 1.48 + 2.1
+                p.x * 1.56 - p.y * 1.12 + 1.37,
+                p.x * 1.12 + p.y * 1.56 - 0.89,
+                p.z * 1.42 + 2.13
             );
             a *= 0.48;
         }
-        return v;
+        return clamp(v, 0.0, 1.0);
     }
 
-    float ridge3d(float3 p) {
-        float acc = 0.0;
-        float weight = 1.0;
-        float amp = 0.58;
-        for (int i = 0; i < 3; i++) {
-            float n = noise3d(p);
-            float r = 1.0 - abs(n * 2.0 - 1.0);
-            r = r * r * weight;
-            weight = clamp(r * 1.75, 0.0, 1.0);
-            acc += r * amp;
-            p = float3(
-                p.x * 1.74 + p.y * 1.24 - 1.7,
-                -p.x * 1.24 + p.y * 1.74 + 1.1,
-                p.z * 1.55 + 0.85
-            );
-            amp *= 0.50;
-        }
-        return acc;
+    float2 domainWarp(float2 q, float zTime, float warpStrength) {
+        float wx = fbm3d(float3(q * 1.05 + float2(1.7, 3.2), zTime)) - 0.5;
+        float wy = fbm3d(float3(q * 1.05 + float2(5.4, -2.1), zTime + 4.8)) - 0.5;
+        return q + float2(wx, wy) * warpStrength;
     }
 
     half4 main(float2 fragCoord) {
@@ -219,67 +211,83 @@ private const val COSMIC_LIGHTNING_NETWORK_AGSL = """
         float2 uv = fragCoord / res;
         float aspect = res.x / res.y;
 
-        // Центр 3D-излучения — область обложки текущего трека
-        float2 coverOrigin = float2(0.50, 0.22);
+        // Область обложки трека (центр энергетического притяжения)
+        float2 coverOrigin = float2(0.50, 0.225);
         float2 p = float2((uv.x - coverOrigin.x) * aspect, uv.y - coverOrigin.y);
         float dist = length(p);
 
-        // Спокойное плавное течение времени в 3D-среде
-        float t = iTime * 0.24;
+        float morphT = iTime * 0.20;
+        float warpAmt = 0.98 + iMid * 0.36;
+        float breathScale = 1.0 - iBass * 0.09;
 
-        // Слой 1 (Глубокий Z = 1.25): объёмные космические туманности
-        float3 posDeep = float3(p * 1.75 + iFlow * 0.14, t * 0.55 + 1.25);
-        float nebDeep = fbm3d(posDeep);
-        float3 posMid = float3(p * 2.35 - iFlow * 0.20 + float2(nebDeep * 0.45), t * 0.72 + 0.45);
-        float nebMid = fbm3d(posMid);
+        // Поле 1 (Primary c1): насыщенные неоновые облака
+        float2 w1 = domainWarp(p * (1.28 * breathScale) + iFlow * 0.55, morphT * 0.55 + 1.1, warpAmt);
+        float f1 = fbm3d(float3(w1 + iFlow * 0.18, morphT * 0.48 + 0.6));
+        float mask1 = smoothstep(0.39, 0.68, f1);
+        float glow1 = smoothstep(0.28, 0.62, f1) * 0.42;
 
-        float cloudDeepMask = smoothstep(0.26, 0.84, nebDeep);
-        float cloudMidMask = smoothstep(0.30, 0.88, nebMid);
+        // Поле 2 (Secondary c2): независимое контрастное неоновое облако со своей фазой
+        float2 rotP2 = float2(p.x * 0.78 - p.y * 0.62, p.x * 0.62 + p.y * 0.78);
+        float2 w2 = domainWarp(rotP2 * 1.46 - iFlow * 0.78 + float2(2.6, -1.7), morphT * 0.68 + 5.2, warpAmt * 1.08);
+        float f2 = fbm3d(float3(w2 - iFlow * 0.22, morphT * 0.58 + 3.4));
+        float mask2 = smoothstep(0.41, 0.70, f2);
+        float glow2 = smoothstep(0.30, 0.64, f2) * 0.38;
 
-        // Многоцветная контрастная палитра туманности (не заливает сцену одним цветом)
-        float3 nebulaCol = mix(c3 * 0.42, c2 * 0.82, clamp(nebDeep * 1.2, 0.0, 1.0));
-        nebulaCol = mix(nebulaCol, c1 * 0.90, clamp(cloudMidMask * 0.85, 0.0, 1.0));
+        // Поле 3 (Tertiary c3): глубокий цветной слой туманности
+        float2 rotP3 = float2(p.x * 0.88 + p.y * 0.47, -p.x * 0.47 + p.y * 0.88);
+        float2 w3 = domainWarp(rotP3 * 1.14 + iFlow * 0.36 + float2(-2.3, 2.9), morphT * 0.44 + 8.7, warpAmt * 0.86);
+        float f3 = fbm3d(float3(w3 + iFlow * 0.12, morphT * 0.40 + 6.9));
+        float mask3 = smoothstep(0.38, 0.69, f3);
 
-        float coverHalo = exp(-dist * (2.25 - iEnergy * 0.28));
-        float3 baseSpace = float3(0.006, 0.008, 0.018);
-        float3 color = baseSpace + nebulaCol * (cloudDeepMask * 0.42 + cloudMidMask * 0.34 + coverHalo * 0.38);
+        // Насыщенное screen-сложение поверх глубокого чёрно-синего космоса
+        float3 spaceVoid = float3(0.006, 0.005, 0.016);
+        float3 col1 = c1 * (pow(mask1, 1.15) * 0.92 + glow1 * 0.54);
+        float3 col2 = c2 * (pow(mask2, 1.15) * 0.86 + glow2 * 0.48);
+        float3 col3 = c3 * (pow(mask3, 1.18) * 0.78);
 
-        // Слой 2 и 3: Глубинные 3D-энергетические потоки внутри туманности (плавно меняют форму по оси Z)
-        float3 veinPosBack = float3(p * 2.40 + float2(nebDeep * 0.70, nebMid * 0.65), t * 0.68 + 0.95);
-        float3 veinPosFront = float3(
-            float2(p.x * 2.05 - p.y * 0.95, p.x * 0.95 + p.y * 2.05) + float2(-nebMid * 0.60, nebDeep * 0.60),
-            -t * 0.62 + 0.25
-        );
+        float3 nebula = spaceVoid;
+        nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col3, 0.0, 0.96));
+        nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col1, 0.0, 0.96));
+        nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col2, 0.0, 0.96));
 
-        float rBack = ridge3d(veinPosBack);
-        float rFront = ridge3d(veinPosFront);
+        // Мягкое неоновое сияние вокруг обложки трека
+        float coverAura = exp(-dist * (2.05 - iBass * 0.35));
+        float3 auraTint = mix(c1, c2, smoothstep(-0.35, 0.35, p.x));
+        nebula += auraTint * (coverAura * (0.34 + iBass * 0.16 + iAccent * 0.24));
 
-        // Плавная модуляция появления и растворения глубинных потоков в 3D
-        float lifeBack = smoothstep(0.36, 0.74, noise3d(float3(p * 1.1, t * 0.42 + 3.7)));
-        float lifeFront = smoothstep(0.38, 0.76, noise3d(float3(p * 1.3 + 2.1, -t * 0.38 + 7.1)));
+        // Деликатные светящиеся внутренние прожилки внутри газовых облаков
+        float2 veinWarp = domainWarp(p * 1.55 + iFlow * 0.88, morphT * 0.76 + 11.4, 1.38 + iMid * 0.30);
+        float veinScalar = fbm3d(float3(veinWarp, morphT * 0.62 + 2.8));
+        float cloudPresence = clamp(max(mask1, mask2) * 1.15 + mask3 * 0.55, 0.0, 1.0);
+        float veinLife = smoothstep(0.32, 0.68, noise3d(float3(p * 1.05 + iFlow * 0.35, morphT * 0.45 + 9.2)));
+        float veinCore = exp(-abs(veinScalar - 0.51) * 16.0) * cloudPresence * veinLife;
+        float veinHalo = exp(-abs(veinScalar - 0.51) * 6.0) * cloudPresence * veinLife;
 
-        float deepHalo = pow(clamp(rBack, 0.0, 1.0), 2.8) * lifeBack * 0.26;
-        float deepFilament = pow(clamp(rBack, 0.0, 1.0), 6.2) * lifeBack * 0.48;
-        float midHalo = pow(clamp(rFront, 0.0, 1.0), 2.5) * lifeFront * 0.30;
-        float midFilament = pow(clamp(rFront, 0.0, 1.0), 5.8) * lifeFront * 0.62;
-        float intertwineGlow = pow(clamp(rBack * rFront * 1.32, 0.0, 1.0), 4.6) * (lifeBack * lifeFront) * 0.75;
+        float3 veinColor = mix(mix(c1, c2, mask2 / max(mask1 + mask2, 0.001)), cCore, 0.38);
+        float veinBoost = 0.42 + iHigh * 0.24 + iAccent * 0.34;
+        nebula += veinColor * (veinCore * veinBoost + veinHalo * veinBoost * 0.48);
 
-        color += c3 * deepHalo + mix(c2, cCore, 0.32) * deepFilament;
-        color += mix(c1, c2, 0.5) * midHalo + mix(c1, cCore, 0.48) * midFilament;
-        color += cCore * intertwineGlow;
+        // Тонкое мерцание звёздной пыли
+        float dustNoise = noise3d(float3(p * 16.0 + iFlow * 1.4, morphT * 1.1));
+        float dustMask = smoothstep(0.84, 0.985, dustNoise) * cloudPresence * (0.18 + iHigh * 0.46);
+        nebula += mix(cCore, c1, 0.35) * dustMask;
 
-        // Защита читаемости текста названия трека (uv.y ~ 0.36..0.44) и кнопок управления (uv.y ~ 0.48..0.58)
-        float titleBandDist = abs(uv.y - 0.39);
-        float titleGuard = 0.62 + 0.38 * smoothstep(0.02, 0.09, titleBandDist);
+        // Усиление цветовой чистоты (vibrance), чтобы облака оставались сочными и неоновыми
+        float luma = dot(nebula, float3(0.299, 0.587, 0.114));
+        nebula = max(mix(float3(luma), nebula, 1.32), float3(0.0));
 
-        // Постоянный вертикальный градиент затемнения нижней части экрана
-        float topMidMask = smoothstep(0.84, 0.22, uv.y);
-        float bottomDarkMask = smoothstep(0.94, 0.48, uv.y);
-        float verticalEnvelope = clamp(topMidMask * 0.68 + bottomDarkMask * 0.32, 0.0, 1.0) * bottomDarkMask;
+        // Защита читаемости текста названия трека/исполнителя
+        float titleBandDist = abs(uv.y - 0.395);
+        float titleGuard = 0.78 + 0.22 * smoothstep(0.018, 0.085, titleBandDist);
 
-        color *= verticalEnvelope * titleGuard * iIntensity;
+        // Плавный переход нижней части экрана в глубокий чёрный цвет
+        float bottomFade = smoothstep(0.95, 0.58, uv.y);
+        float accentPulse = 1.0 + iAccent * 0.24 + iHigh * 0.10;
 
-        return half4(clamp(color, 0.0, 1.0), 1.0);
+        float3 finalRgb = nebula * (titleGuard * bottomFade * iIntensity * accentPulse);
+        finalRgb = max(finalRgb, float3(0.003, 0.003, 0.008) * bottomFade);
+
+        return half4(clamp(finalRgb, 0.0, 1.0), 1.0);
     }
 """
 
@@ -296,39 +304,35 @@ private fun circularHueDistanceDeg(h1: Float, h2: Float): Float {
 }
 
 /**
- * Очищает слишком тусклые, грязные или болотно-серые оттенки обложки,
- * сохраняя благородную энергетическую чистоту и контрастность цвета.
+ * Очищает оттенок обложки для космической туманности:
+ * сохраняет подлинный цветовой характер, убирает мутность и приподнимает насыщенность.
  */
-private fun purifyEnergyHsv(hueDeg: Float, rawSat: Float, rawVal: Float): FloatArray {
+private fun purifyNebulaHsv(hueDeg: Float, rawSat: Float, rawVal: Float): FloatArray {
     var h = ((hueDeg % 360f) + 360f) % 360f
-    // Если оттенок попадает в «грязную» жёлто-зелёно-коричневую зону с низкой яркостью (42°..78°),
-    // мягко сдвигаем его к чистому янтарно-золотому (36°..42°) или изумрудно-бирюзовому
-    if (h in 44f..76f && rawVal < 0.72f) {
-        h = if (h < 60f) 38f else 82f
+    // Отводим любые грязные коричнево-болотные оттенки в чистый неоновый янтарь или изумруд
+    if (h in 38f..74f && rawSat < 0.78f) {
+        h = if (h < 54f) 32f else 138f
     }
-    val cleanSat = rawSat.coerceIn(0.64f, 0.96f)
-    val cleanVal = rawVal.coerceIn(0.74f, 0.98f)
+    val cleanSat = (rawSat * 1.25f).coerceIn(0.90f, 1.0f)
+    val cleanVal = (rawVal * 1.15f).coerceIn(0.94f, 1.0f)
     return floatArrayOf(h, cleanSat, cleanVal)
 }
 
 /**
- * Автоматически анализирует обложку текущего трека и строит гармоничную многослойную 3D-палитру:
- * - извлекает доминирующие цвета обложки;
- * - корректирует слишком тусклые и грязные оттенки;
- * - не перекрашивает всю сцену в один плоский цвет, а формирует контрастное сочетание
- *   основного разряда (primary), переплетающегося компаньона (secondary), глубинной туманности (tertiary)
- *   и тонкого emissive-ядра (coreHighlight);
- * - для тёмных обложек возвращает сдержанные холодные оттенки с мягкими световыми акцентами.
+ * Извлекает 2–3 чистых ярких неоновых цвета из обложки трека:
+ * - использует 24 узких цветовых сектора (15°), чтобы синий, фиолетовый и розовый не смешивались в бурый оттенок;
+ * - выделяет доминирующий цвет + до двух контрастных неоновых цветов обложки;
+ * - для тёмных или монохромных обложек подбирает насыщенную космическую палитру.
  */
 private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): AmbientPalette {
     val fallback = when {
         modeLabel.contains("лайк", ignoreCase = true) || modeLabel.contains("Избранное", ignoreCase = true) ->
             AmbientPalette(
-                primary = Color(0xFFE02B68),
-                secondary = Color(0xFF9E248C),
-                tertiary = Color(0xFF4D1A6E),
-                coreHighlight = Color(0xFFFFCEE0),
-                brightnessScale = 0.84f,
+                primary = Color(0xFFFF1F7D),
+                secondary = Color(0xFF942BFF),
+                tertiary = Color(0xFF009EFF),
+                coreHighlight = Color(0xFFFFD8F0),
+                brightnessScale = 1.04f,
             )
         else -> FallbackCosmicPalette
     }
@@ -336,11 +340,11 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
     if (coverArt == null || coverArt.isRecycled) return fallback
 
     return runCatching {
-        val sampleSize = 24
+        val sampleSize = 32
         val small = Bitmap.createScaledBitmap(coverArt, sampleSize, sampleSize, true)
         try {
             val hsv = FloatArray(3)
-            val bucketCount = 12
+            val bucketCount = 24 // 15° на сектор — сохраняет чистые оттенки без смешивания в грязь
             val bucketWeight = FloatArray(bucketCount)
             val bucketCosH = FloatArray(bucketCount)
             val bucketSinH = FloatArray(bucketCount)
@@ -359,7 +363,7 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
                 val ny = (y / (small.height - 1f).coerceAtLeast(1f)) - 0.5f
                 for (x in 0 until small.width) {
                     val nx = (x / (small.width - 1f).coerceAtLeast(1f)) - 0.5f
-                    val centerFactor = (1.15f - sqrt(nx * nx + ny * ny)).coerceIn(0.55f, 1.15f)
+                    val centerFactor = (1.18f - sqrt(nx * nx + ny * ny)).coerceIn(0.60f, 1.18f)
 
                     val pixel = small.getPixel(x, y)
                     if (AndroidColor.alpha(pixel) < 40) continue
@@ -372,7 +376,7 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
 
                     totalPixels++
                     totalValSum += v
-                    if (v > 0.34f) brightPixelCount++
+                    if (v > 0.30f) brightPixelCount++
 
                     if (s > 0.05f && v > 0.08f) {
                         val fw = s * v
@@ -381,11 +385,11 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
                         faintWeight += fw
                     }
 
-                    // Отсекаем грязно-серые и слишком тёмные пиксели при выборе энергетических цветов
-                    if (v > 0.16f && s > 0.15f) {
-                        val clarityBoost = (s * v).pow(0.65f)
-                        val weight = s.pow(1.20f) * v * clarityBoost * centerFactor
-                        val b = ((h / 30f).toInt()).coerceIn(0, bucketCount - 1)
+                    // Отсекаем серые/почти чёрные пиксели, сохраняя даже небольшие яркие акценты
+                    if (v > 0.14f && s > 0.16f) {
+                        val vibrancy = s.pow(1.35f) * v.pow(0.95f) * (0.4f + 0.6f * s * v)
+                        val weight = vibrancy * centerFactor
+                        val b = ((h / 15f).toInt()).coerceIn(0, bucketCount - 1)
                         bucketWeight[b] += weight
                         bucketCosH[b] += cos(hRad) * weight
                         bucketSinH[b] += sin(hRad) * weight
@@ -401,28 +405,28 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
             val avgVal = totalValSum / totalPixels
             val brightRatio = brightPixelCount.toFloat() / totalPixels.toFloat()
             val isDarkOrMutedCover =
-                (avgVal < 0.23f && brightRatio < 0.12f) || totalChromaticWeight < (totalPixels * 0.022f)
+                (avgVal < 0.21f && brightRatio < 0.11f) || totalChromaticWeight < (totalPixels * 0.018f)
 
             if (isDarkOrMutedCover) {
-                val baseCoolHue = if (faintWeight > 0.25f) {
+                val baseCoolHue = if (faintWeight > 0.22f) {
                     val rawH = (atan2(faintSinH, faintCosH) * (180.0 / PI)).toFloat()
                     ((rawH % 360f) + 360f) % 360f
                 } else {
-                    218f
+                    228f
                 }
                 return@runCatching AmbientPalette(
-                    primary = hsvToComposeColor(baseCoolHue, 0.46f, 0.60f),
-                    secondary = hsvToComposeColor(baseCoolHue + 22f, 0.50f, 0.46f),
-                    tertiary = hsvToComposeColor(baseCoolHue - 24f, 0.42f, 0.34f),
-                    coreHighlight = hsvToComposeColor(baseCoolHue, 0.20f, 0.88f),
-                    brightnessScale = 0.64f,
+                    primary = hsvToComposeColor(baseCoolHue, 0.86f, 0.92f),
+                    secondary = hsvToComposeColor(baseCoolHue + 36f, 0.90f, 0.88f),
+                    tertiary = hsvToComposeColor(baseCoolHue - 38f, 0.84f, 0.84f),
+                    coreHighlight = hsvToComposeColor(baseCoolHue, 0.24f, 0.98f),
+                    brightnessScale = 0.96f,
                 )
             }
 
             val smoothedWeight = FloatArray(bucketCount) { i ->
                 val prev = (i - 1 + bucketCount) % bucketCount
                 val next = (i + 1) % bucketCount
-                bucketWeight[i] + 0.26f * (bucketWeight[prev] + bucketWeight[next])
+                bucketWeight[i] + 0.18f * (bucketWeight[prev] + bucketWeight[next])
             }
 
             val rankedBuckets = (0 until bucketCount)
@@ -436,7 +440,7 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
                 val rawHue = (atan2(bucketSinH[b], bucketCosH[b]) * (180.0 / PI)).toFloat()
                 val rawSat = bucketSatSum[b] / w
                 val rawVal = bucketValSum[b] / w
-                return purifyEnergyHsv(rawHue, rawSat, rawVal)
+                return purifyNebulaHsv(rawHue, rawSat, rawVal)
             }
 
             val domBucket = rankedBuckets.first()
@@ -445,56 +449,55 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
             val s1 = hsv1[1]
             val v1 = hsv1[2]
 
-            // Ищем второй реальный оттенок обложки (>= 12% веса) или строим гармоничный близкий оттенок (+24°),
-            // чтобы сцена имела объём и глубину и не сливалась в один плоский цвет
             val secondBucket = rankedBuckets.drop(1).firstOrNull { b ->
                 val candHsv = extractCleanBucketHsv(b)
                 val hueDist = circularHueDistanceDeg(h1, candHsv[0])
-                hueDist >= 22f && (bucketWeight[b] / totalChromaticWeight) >= 0.12f
+                val share = bucketWeight[b] / totalChromaticWeight
+                (hueDist >= 28f && share >= 0.085f) || (hueDist >= 50f && share >= 0.055f)
             }
 
             val hsv2 = if (secondBucket != null) {
                 extractCleanBucketHsv(secondBucket)
             } else {
                 floatArrayOf(
-                    (h1 + 24f) % 360f,
-                    (s1 * 1.02f).coerceIn(0.62f, 0.96f),
-                    (v1 * 0.86f).coerceIn(0.60f, 0.92f),
+                    (h1 + 36f) % 360f,
+                    0.94f,
+                    0.96f,
                 )
             }
 
-            // Третий глубокий оттенок для дальнего слоя туманности и глубоких Z-разрядов
             val thirdBucket = rankedBuckets.drop(1).firstOrNull { b ->
                 if (b == secondBucket) return@firstOrNull false
                 val candHsv = extractCleanBucketHsv(b)
                 val dist1 = circularHueDistanceDeg(h1, candHsv[0])
                 val dist2 = circularHueDistanceDeg(hsv2[0], candHsv[0])
-                dist1 >= 20f && dist2 >= 18f && (bucketWeight[b] / totalChromaticWeight) >= 0.08f
+                val share = bucketWeight[b] / totalChromaticWeight
+                dist1 >= 26f && dist2 >= 26f && share >= 0.050f
             }
 
             val hsv3 = if (thirdBucket != null) {
                 extractCleanBucketHsv(thirdBucket).also {
-                    it[2] = (it[2] * 0.74f).coerceIn(0.42f, 0.78f)
+                    it[1] = it[1].coerceIn(0.88f, 1.0f)
+                    it[2] = it[2].coerceIn(0.90f, 1.0f)
                 }
             } else {
                 floatArrayOf(
-                    (h1 - 26f + 360f) % 360f,
-                    (s1 * 0.94f).coerceIn(0.56f, 0.92f),
-                    (v1 * 0.64f).coerceIn(0.38f, 0.74f),
+                    (h1 - 40f + 360f) % 360f,
+                    0.92f,
+                    0.92f,
                 )
             }
 
             val brightnessScale = when {
-                avgVal < 0.30f -> 0.76f
-                avgVal > 0.76f -> 0.86f
-                else -> 0.92f
+                avgVal < 0.26f -> 1.00f
+                else -> 1.06f
             }
 
             AmbientPalette(
                 primary = hsvToComposeColor(h1, s1, v1),
                 secondary = hsvToComposeColor(hsv2[0], hsv2[1], hsv2[2]),
                 tertiary = hsvToComposeColor(hsv3[0], hsv3[1], hsv3[2]),
-                coreHighlight = hsvToComposeColor(h1, (s1 * 0.30f).coerceIn(0.14f, 0.38f), 1.0f),
+                coreHighlight = hsvToComposeColor(h1, (s1 * 0.28f).coerceIn(0.14f, 0.36f), 1.0f),
                 brightnessScale = brightnessScale,
             )
         } finally {
@@ -506,118 +509,53 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
 }
 
 /**
- * Непрерывное гладкое 3D-поле процедурного плазменного шума (без аллокаций, O(1)).
- * Возвращает значение в диапазоне [-1f, +1f], плавно меняющееся по координатам (x, y, z) и времени t.
+ * Непрерывное 3D-поле плазменной турбулентности (без аллокаций, без скачков по индексам).
  */
 private fun smoothPlasmaField3D(x: Float, y: Float, z: Float, t: Float): Float {
-    val n1 = sin(x * 2.7f + z * 1.9f + t * 0.75f) * cos(y * 2.5f - z * 1.6f - t * 0.62f)
-    val n2 = sin(x * 5.1f - y * 4.3f + z * 3.4f - t * 1.05f) * 0.48f
-    val n3 = cos(y * 6.4f + z * 4.8f - x * 3.2f + t * 0.88f) * 0.24f
-    return (n1 + n2 + n3) * 0.58f
+    val n1 = sin(x * 2.4f + z * 1.7f + t * 0.65f) * cos(y * 2.2f - z * 1.5f - t * 0.54f)
+    val n2 = sin(x * 4.5f - y * 3.8f + z * 2.9f - t * 0.92f) * 0.45f
+    val n3 = cos(y * 5.6f + z * 4.1f - x * 2.9f + t * 0.76f) * 0.22f
+    return (n1 + n2 + n3) * 0.56f
 }
 
 /**
- * Процедурное 3D-ответвление (вторичная энергетическая ветвь), которое плавно вырастает из основного
- * 3D-разряда, изгибается в трёхмерном пространстве и постепенно растворяется.
+ * Мягкая органически изогнутая внутренняя энергетическая прожилка внутри облаков туманности.
+ * Движется и изгибается непрерывно во времени (без floor(cycle) скачков и резких спиц).
  */
-private class Volumetric3dSubBranch(
-    val anchorNodeIdx: Int,
-    val sideSign: Float,
-    val pitchZ: Float,
-    val reach3D: Float,
-    val appearPhase: Float,
-    val disappearPhase: Float,
-    val seedOffset: Float,
-    val pointCount: Int = 7,
-) {
-    val scrX = FloatArray(pointCount)
-    val scrY = FloatArray(pointCount)
-    val path = Path()
-}
-
-/**
- * Полноценный трёхмерный энергетический разряд в пространстве (X, Y, Z):
- * - имеет собственный слой глубины baseDepthZ и амплитуду 3D-изгиба по оси Z;
- * - постоянно перемещается в пространстве и меняет форму за счёт 3D-поля плазмы;
- * - переплетается с соседними разрядами по спиральной 3D-траектории (helixPartnerGroup);
- * - плавно появляется из туманности и постепенно растворяется по жизненному циклу.
- */
-private class Volumetric3dDischarge(
+private class VolumetricNebulaVein(
     val id: Int,
+    val centerX: Float,
+    val centerY: Float,
     val baseAngleRad: Float,
-    val angularDriftSpan: Float,
     val baseDepthZ: Float,
-    val depthSpanZ: Float,
-    val reach3D: Float,
-    val cycleSpeed: Float,
-    val initialPhase: Float,
+    val arcLength3D: Float,
+    val curvature: Float,
+    val lifeSpeed: Float,
+    val lifePhaseOffset: Float,
     val colorSlot: Int,
-    val helixGroup: Int,
-    val helixPhaseOffset: Float,
-    val isExpressivePrimary: Boolean,
-    val nodeCount: Int = 17,
+    val nodeCount: Int = 18,
 ) {
     val nodeX = FloatArray(nodeCount)
     val nodeY = FloatArray(nodeCount)
     val nodeZ = FloatArray(nodeCount)
     val scrX = FloatArray(nodeCount)
     val scrY = FloatArray(nodeCount)
-    val scrScale = FloatArray(nodeCount)
-
+    val fullSpinePath = Path()
+    val softHeartPath = Path()
     var currentMeanZ: Float = baseDepthZ
     var currentLifeAlpha: Float = 0f
     var currentMeanScale: Float = 1f
-
-    val fullSpinePath = Path()
-    val activeHeartPath = Path()
-
-    val subBranches: Array<Volumetric3dSubBranch> = arrayOf(
-        Volumetric3dSubBranch(
-            anchorNodeIdx = 4,
-            sideSign = if (id % 2 == 0) 1f else -1f,
-            pitchZ = -0.22f,
-            reach3D = reach3D * 0.42f,
-            appearPhase = 0.08f,
-            disappearPhase = 0.72f,
-            seedOffset = id * 3.1f + 1.2f,
-        ),
-        Volumetric3dSubBranch(
-            anchorNodeIdx = 8,
-            sideSign = if (id % 2 == 0) -1f else 1f,
-            pitchZ = 0.24f,
-            reach3D = reach3D * 0.36f,
-            appearPhase = 0.22f,
-            disappearPhase = 0.88f,
-            seedOffset = id * 4.7f + 2.9f,
-        ),
-        Volumetric3dSubBranch(
-            anchorNodeIdx = 11,
-            sideSign = if (id % 3 == 0) 1f else -1f,
-            pitchZ = -0.16f,
-            reach3D = reach3D * 0.28f,
-            appearPhase = 0.36f,
-            disappearPhase = 0.96f,
-            seedOffset = id * 5.9f + 4.4f,
-        ),
-    )
 }
 
-/**
- * Объёмное 3D-облако плазмы, медленно дрейфующее вокруг энергетических разрядов в глубине сцены.
- */
-private class Volumetric3dNebulaCloud(
+private class Volumetric3dNebulaLobe(
     val baseX: Float,
     val baseY: Float,
     val baseZ: Float,
     val radiusNorm: Float,
-    val speed: Float,
     val phase: Float,
     val colorSlot: Int,
 )
 
-/**
- * Трёхмерная светящаяся микрочастица энергии (X, Y, Z), движущаяся вдоль силовых линий в 3D.
- */
 private class Volumetric3dParticle(
     val baseAngleRad: Float,
     val baseRadius3D: Float,
@@ -628,122 +566,83 @@ private class Volumetric3dParticle(
     val colorSlot: Int,
 )
 
-/**
- * Предварительно аллоцированная 3D-сцена энергетической среды (ноль аллокаций в кадре).
- */
 private class Volumetric3dCosmicScene(
-    val discharges: List<Volumetric3dDischarge>,
-    val clouds: List<Volumetric3dNebulaCloud>,
+    val veins: List<VolumetricNebulaVein>,
+    val clouds: List<Volumetric3dNebulaLobe>,
     val particles: List<Volumetric3dParticle>,
 ) {
-    val sortedIndices = IntArray(discharges.size) { it }
+    val sortedIndices = IntArray(veins.size) { it }
 }
 
 private fun buildVolumetric3dCosmicScene(): Volumetric3dCosmicScene {
-    // 10 живых 3D-разрядов в 3 слоях глубины Z:
-    // Z < 0 — ближе к камере (передний объёмный слой),
-    // Z ~ 0..0.4 — средний слой с переплетающимися парами потоков,
-    // Z > 0.45 — глубокий слой внутри космической туманности.
-    val specs = listOf(
-        // Группа 1: Переплетающаяся пара слева-сверху (средний и ближний план)
-        Volumetric3dDischarge(
-            id = 0, baseAngleRad = -2.58f, angularDriftSpan = 0.38f,
-            baseDepthZ = -0.36f, depthSpanZ = 0.42f, reach3D = 0.72f,
-            cycleSpeed = 0.068f, initialPhase = 0.05f, colorSlot = 0,
-            helixGroup = 1, helixPhaseOffset = 0f, isExpressivePrimary = true,
+    // 6 мягких органических внутренних прожилок, плавно скользящих внутри газовых облаков
+    val veins = listOf(
+        VolumetricNebulaVein(
+            id = 0, centerX = -0.20f, centerY = -0.04f, baseAngleRad = -0.58f,
+            baseDepthZ = -0.22f, arcLength3D = 0.72f, curvature = 0.24f,
+            lifeSpeed = 0.26f, lifePhaseOffset = 0.1f, colorSlot = 0,
         ),
-        Volumetric3dDischarge(
-            id = 1, baseAngleRad = -2.46f, angularDriftSpan = 0.36f,
-            baseDepthZ = 0.06f, depthSpanZ = 0.44f, reach3D = 0.68f,
-            cycleSpeed = 0.068f, initialPhase = 0.22f, colorSlot = 1,
-            helixGroup = 1, helixPhaseOffset = PI.toFloat(), isExpressivePrimary = true,
+        VolumetricNebulaVein(
+            id = 1, centerX = 0.22f, centerY = -0.02f, baseAngleRad = 2.48f,
+            baseDepthZ = 0.08f, arcLength3D = 0.68f, curvature = -0.22f,
+            lifeSpeed = 0.23f, lifePhaseOffset = 1.6f, colorSlot = 1,
         ),
-        // Группа 2: Переплетающаяся пара справа-сверху
-        Volumetric3dDischarge(
-            id = 2, baseAngleRad = -0.56f, angularDriftSpan = 0.40f,
-            baseDepthZ = -0.42f, depthSpanZ = 0.45f, reach3D = 0.74f,
-            cycleSpeed = 0.062f, initialPhase = 0.40f, colorSlot = 0,
-            helixGroup = 2, helixPhaseOffset = 0f, isExpressivePrimary = true,
+        VolumetricNebulaVein(
+            id = 2, centerX = 0.00f, centerY = -0.14f, baseAngleRad = 0.18f,
+            baseDepthZ = -0.10f, arcLength3D = 0.78f, curvature = 0.26f,
+            lifeSpeed = 0.21f, lifePhaseOffset = 2.9f, colorSlot = 0,
         ),
-        Volumetric3dDischarge(
-            id = 3, baseAngleRad = -0.44f, angularDriftSpan = 0.38f,
-            baseDepthZ = 0.04f, depthSpanZ = 0.42f, reach3D = 0.66f,
-            cycleSpeed = 0.062f, initialPhase = 0.58f, colorSlot = 1,
-            helixGroup = 2, helixPhaseOffset = PI.toFloat(), isExpressivePrimary = true,
+        VolumetricNebulaVein(
+            id = 3, centerX = -0.16f, centerY = 0.15f, baseAngleRad = -0.28f,
+            baseDepthZ = 0.34f, arcLength3D = 0.64f, curvature = -0.20f,
+            lifeSpeed = 0.19f, lifePhaseOffset = 4.2f, colorSlot = 2,
         ),
-        // Группа 3: Переплетающиеся потоки в верхней короне над обложкой
-        Volumetric3dDischarge(
-            id = 4, baseAngleRad = -1.82f, angularDriftSpan = 0.44f,
-            baseDepthZ = -0.18f, depthSpanZ = 0.38f, reach3D = 0.62f,
-            cycleSpeed = 0.074f, initialPhase = 0.73f, colorSlot = 0,
-            helixGroup = 3, helixPhaseOffset = 0.5f, isExpressivePrimary = true,
+        VolumetricNebulaVein(
+            id = 4, centerX = 0.18f, centerY = 0.14f, baseAngleRad = 2.86f,
+            baseDepthZ = 0.42f, arcLength3D = 0.66f, curvature = 0.21f,
+            lifeSpeed = 0.24f, lifePhaseOffset = 5.3f, colorSlot = 1,
         ),
-        Volumetric3dDischarge(
-            id = 5, baseAngleRad = -1.28f, angularDriftSpan = 0.42f,
-            baseDepthZ = 0.22f, depthSpanZ = 0.36f, reach3D = 0.60f,
-            cycleSpeed = 0.058f, initialPhase = 0.14f, colorSlot = 1,
-            helixGroup = 3, helixPhaseOffset = 3.6f, isExpressivePrimary = false,
-        ),
-        // Боковые объёмные потоки среднего и ближнего плана (левый и правый)
-        Volumetric3dDischarge(
-            id = 6, baseAngleRad = 2.86f, angularDriftSpan = 0.34f,
-            baseDepthZ = -0.28f, depthSpanZ = 0.40f, reach3D = 0.65f,
-            cycleSpeed = 0.055f, initialPhase = 0.85f, colorSlot = 1,
-            helixGroup = 0, helixPhaseOffset = 1.1f, isExpressivePrimary = true,
-        ),
-        Volumetric3dDischarge(
-            id = 7, baseAngleRad = 0.26f, angularDriftSpan = 0.34f,
-            baseDepthZ = -0.22f, depthSpanZ = 0.40f, reach3D = 0.64f,
-            cycleSpeed = 0.060f, initialPhase = 0.49f, colorSlot = 0,
-            helixGroup = 0, helixPhaseOffset = 2.4f, isExpressivePrimary = true,
-        ),
-        // Глубокие фоновые 3D-разряды внутри туманности (Z > 0.55)
-        Volumetric3dDischarge(
-            id = 8, baseAngleRad = -2.18f, angularDriftSpan = 0.48f,
-            baseDepthZ = 0.68f, depthSpanZ = 0.35f, reach3D = 0.82f,
-            cycleSpeed = 0.046f, initialPhase = 0.31f, colorSlot = 2,
-            helixGroup = 0, helixPhaseOffset = 0.8f, isExpressivePrimary = false,
-        ),
-        Volumetric3dDischarge(
-            id = 9, baseAngleRad = -0.92f, angularDriftSpan = 0.48f,
-            baseDepthZ = 0.76f, depthSpanZ = 0.35f, reach3D = 0.84f,
-            cycleSpeed = 0.044f, initialPhase = 0.67f, colorSlot = 2,
-            helixGroup = 0, helixPhaseOffset = 4.2f, isExpressivePrimary = false,
+        VolumetricNebulaVein(
+            id = 5, centerX = 0.02f, centerY = 0.04f, baseAngleRad = -1.12f,
+            baseDepthZ = 0.62f, arcLength3D = 0.74f, curvature = -0.25f,
+            lifeSpeed = 0.18f, lifePhaseOffset = 3.7f, colorSlot = 2,
         ),
     )
 
+    // Многослойные газовые доли для pre-Android 13 fallback и мягкой глубины
     val clouds = listOf(
-        Volumetric3dNebulaCloud(-0.22f, -0.08f, 0.65f, 0.52f, 0.18f, 0.0f, 0),
-        Volumetric3dNebulaCloud(0.24f, -0.06f, 0.45f, 0.48f, 0.21f, 1.7f, 1),
-        Volumetric3dNebulaCloud(0.02f, -0.16f, 0.85f, 0.58f, 0.15f, 3.1f, 2),
-        Volumetric3dNebulaCloud(-0.28f, 0.14f, 0.25f, 0.42f, 0.23f, 4.4f, 1),
-        Volumetric3dNebulaCloud(0.26f, 0.12f, 0.15f, 0.44f, 0.20f, 5.6f, 0),
+        Volumetric3dNebulaLobe(-0.28f, -0.10f, 0.55f, 0.62f, 0.2f, 0),
+        Volumetric3dNebulaLobe(0.28f, -0.06f, 0.35f, 0.58f, 1.5f, 1),
+        Volumetric3dNebulaLobe(0.02f, -0.18f, 0.75f, 0.68f, 2.8f, 2),
+        Volumetric3dNebulaLobe(-0.24f, 0.16f, 0.20f, 0.52f, 4.1f, 1),
+        Volumetric3dNebulaLobe(0.26f, 0.14f, 0.12f, 0.54f, 5.2f, 0),
+        Volumetric3dNebulaLobe(0.00f, 0.06f, 0.48f, 0.64f, 3.6f, 2),
     )
 
-    val particles = (0 until 30).map { i ->
+    val particles = (0 until 24).map { i ->
         val golden = i * 2.399963f
-        val r3D = 0.10f + ((i * 37) % 100) / 100f * 0.56f
-        val zDepth = -0.55f + ((i * 53) % 100) / 100f * 1.35f
+        val r3D = 0.14f + ((i * 37) % 100) / 100f * 0.58f
+        val zDepth = -0.45f + ((i * 53) % 100) / 100f * 1.25f
         Volumetric3dParticle(
             baseAngleRad = golden,
             baseRadius3D = r3D,
             baseDepthZ = zDepth,
-            speed = 0.022f + (i % 5) * 0.006f,
+            speed = 0.016f + (i % 5) * 0.004f,
             phase = i * 0.83f,
-            sizeDp = 1.15f + (i % 3) * 0.55f,
+            sizeDp = 1.1f + (i % 3) * 0.5f,
             colorSlot = i % 3,
         )
     }
 
     return Volumetric3dCosmicScene(
-        discharges = specs,
+        veins = veins,
         clouds = clouds,
         particles = particles,
     )
 }
 
 /**
- * Строит гладкую кривую Безье по контрольным точкам без острых углов и переломов.
+ * Гладкая кривая Безье без резких углов.
  */
 private fun buildSmoothSplinePath(
     path: Path,
@@ -773,19 +672,12 @@ private fun buildSmoothSplinePath(
     )
 }
 
-/**
- * Коэффициент защиты читаемости элементов интерфейса по вертикальной координате экрана yNorm (0..1):
- * - верхняя область и ореол вокруг обложки (0.00..0.32) — полная выразительность;
- * - полоса текста названия трека и артиста (0.34..0.44) — мягкое приглушение ярких ядер;
- * - область кнопок управления и 3D-карусели жанров (0.46..0.76) — умеренный фоновый уровень;
- * - нижняя часть экрана (0.76..1.00) — глубокое затухание в темноту.
- */
 private fun computeUiReadabilityAttenuation(yNorm: Float): Float {
-    val bottomFade = (1f - ((yNorm - 0.44f) / 0.44f).coerceIn(0f, 1f)).pow(1.45f)
-    val titleDist = abs(yNorm - 0.39f)
-    val titleGuard = if (titleDist < 0.065f) {
-        val t = (titleDist / 0.065f).coerceIn(0f, 1f)
-        0.52f + 0.48f * (t * t * (3f - 2f * t))
+    val bottomFade = (1f - ((yNorm - 0.54f) / 0.38f).coerceIn(0f, 1f)).pow(1.45f)
+    val titleDist = abs(yNorm - 0.395f)
+    val titleGuard = if (titleDist < 0.068f) {
+        val t = (titleDist / 0.068f).coerceIn(0f, 1f)
+        0.64f + 0.36f * (t * t * (3f - 2f * t))
     } else {
         1f
     }
@@ -793,360 +685,235 @@ private fun computeUiReadabilityAttenuation(yNorm: Float): Float {
 }
 
 /**
- * Отрисовка объёмной 3D-среды энергетических разрядов, переплетающихся потоков плазмы,
- * туманностей и 3D-микрочастиц с перспективной проекцией камеры и сортировкой по глубине Z.
+ * Отрисовка объёмных 3D-прожилок и частиц поверх туманности (и полных облаков на Android < 13).
+ * Все координаты меняются строго непрерывно без скачков, с общим инерционным потоком.
  */
-private fun DrawScope.drawVolumetric3dLightningEnvironment(
+private fun DrawScope.drawVolumetric3dNebulaEnvironment(
     scene: Volumetric3dCosmicScene,
     c1: Color,
     c2: Color,
     c3: Color,
     coreHighlight: Color,
     timeSec: Float,
+    flowX: Float,
+    flowY: Float,
     intensity: Float,
-    smoothEnergy: Float,
+    bass: Float,
+    mid: Float,
+    high: Float,
+    accent: Float,
     includeNebulaFallback: Boolean,
     highPerformanceTier: Boolean,
 ) {
     val w = size.width
     val h = size.height
     val span = min(w, h) * 0.96f
-    // Центр 3D-пространства энергии — позади обложки текущего трека
     val originX = w * 0.50f
-    val originY = h * 0.22f
+    val originY = h * 0.225f
     val cameraFocal = 1.85f
     val cameraOffsetZ = 2.25f
 
     if (includeNebulaFallback) {
-        drawRect(Color(0xFF020308))
-    }
+        drawRect(Color(0xFF03020A))
+        // Независимые крупные газовые облака для каждого из 3 чистых цветов на Android < 13
+        for (cIdx in scene.clouds.indices) {
+            val cloud = scene.clouds[cIdx]
+            val parallax = 0.06f + (1.0f - ((cloud.baseZ + 0.3f) / 1.2f).coerceIn(0.2f, 1f)) * 0.08f
+            val cx3D = cloud.baseX + 0.14f * cos(timeSec * 0.22f + cloud.phase) + sin(flowX * 0.7f + cloud.phase) * parallax
+            val cy3D = cloud.baseY + 0.10f * sin(timeSec * 0.18f + cloud.phase) + sin(flowY * 0.7f + cloud.phase) * parallax
+            val cz3D = cloud.baseZ + 0.20f * sin(timeSec * 0.15f + cloud.phase * 1.2f)
 
-    // 1. Объёмные энергетические облака, медленно перемещающиеся вокруг разрядов в 3D-пространстве
-    for (cIdx in scene.clouds.indices) {
-        val cloud = scene.clouds[cIdx]
-        val cx3D = cloud.baseX + 0.14f * cos(timeSec * cloud.speed + cloud.phase)
-        val cy3D = cloud.baseY + 0.09f * sin(timeSec * (cloud.speed * 0.85f) + cloud.phase)
-        val cz3D = cloud.baseZ + 0.22f * sin(timeSec * (cloud.speed * 0.65f) + cloud.phase * 1.3f)
+            val persp = (cameraFocal / (cameraOffsetZ + cz3D).coerceAtLeast(0.65f)).coerceIn(0.45f, 1.45f)
+            val sx = originX + cx3D * span * persp
+            val sy = originY + cy3D * span * persp
+            val sr = (w * cloud.radiusNorm * persp * (1f + bass * 0.10f)).coerceAtLeast(16f)
 
-        val persp = (cameraFocal / (cameraOffsetZ + cz3D).coerceAtLeast(0.65f)).coerceIn(0.45f, 1.45f)
-        val sx = originX + cx3D * span * persp
-        val sy = originY + cy3D * span * persp
-        val sr = (w * cloud.radiusNorm * persp).coerceAtLeast(12f)
+            val cloudColor = when (cloud.colorSlot) {
+                0 -> c1
+                1 -> c2
+                else -> c3
+            }
+            val depthFade = ((1.35f - cz3D) / 1.85f).coerceIn(0.32f, 1f)
+            val yNorm = (sy / h.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val uiGuard = computeUiReadabilityAttenuation(yNorm)
+            val cloudAlpha = ((0.46f + bass * 0.10f + accent * 0.14f) * intensity * depthFade * uiGuard).coerceIn(0f, 0.76f)
+            if (cloudAlpha <= 0.015f) continue
 
-        val cloudColor = when (cloud.colorSlot) {
-            0 -> c1
-            1 -> c2
-            else -> c3
-        }
-        val depthFade = ((1.35f - cz3D) / 1.85f).coerceIn(0.28f, 1f)
-        val baseCloudAlpha = if (includeNebulaFallback) 0.34f else 0.16f
-        val cloudAlpha = (baseCloudAlpha * intensity * depthFade).coerceIn(0f, 0.65f)
-
-        drawCircle(
-            brush = Brush.radialGradient(
-                0.0f to cloudColor.copy(alpha = cloudAlpha),
-                0.52f to cloudColor.copy(alpha = cloudAlpha * 0.38f),
-                1.0f to Color.Transparent,
-                center = Offset(sx, sy),
+            drawCircle(
+                brush = Brush.radialGradient(
+                    0.0f to cloudColor.copy(alpha = cloudAlpha),
+                    0.46f to cloudColor.copy(alpha = cloudAlpha * 0.45f),
+                    1.0f to Color.Transparent,
+                    center = Offset(sx, sy),
+                    radius = sr,
+                ),
                 radius = sr,
-            ),
-            radius = sr,
-            center = Offset(sx, sy),
-            blendMode = BlendMode.Screen,
-        )
+                center = Offset(sx, sy),
+                blendMode = BlendMode.Screen,
+            )
+        }
     }
 
-    // 2. Вычисляем 3D-геометрию (X, Y, Z) и жизненный цикл каждого энергетического разряда
-    val discharges = scene.discharges
-    for (dIdx in discharges.indices) {
-        val d = discharges[dIdx]
+    // 1. Вычисляем плавные изогнутые внутренние энергетические прожилки в 3D (строго непрерывно по timeSec)
+    val veins = scene.veins
+    val morphRate = 0.55f + mid * 0.50f
+    for (vIdx in veins.indices) {
+        val v = veins[vIdx]
+        val lifeWave = 0.5f + 0.5f * sin(timeSec * v.lifeSpeed + v.lifePhaseOffset)
+        v.currentLifeAlpha = lifeWave.pow(1.65f)
 
-        // Непрерывная фаза жизненного цикла [0..1): разряд плавно рождается, движется в 3D и растворяется
-        val rawCycle = timeSec * d.cycleSpeed + d.initialPhase
-        val cycleIndex = kotlin.math.floor(rawCycle)
-        val lifePhase = (rawCycle - cycleIndex).coerceIn(0f, 1f)
-
-        // Гладкая колоколообразная кривая появления и растворения (0 на краях цикла, 1 в середине)
-        val sinLife = sin(lifePhase * PI.toFloat()).coerceIn(0f, 1f)
-        val lifeEnvelope = sinLife.pow(1.55f)
-        d.currentLifeAlpha = lifeEnvelope
-
-        // Плавное угловое и глубинное перемещение всего разряда в течение его жизни
-        val cycleSeed = cycleIndex * 1.73f + d.id * 2.41f
-        val slowAngleDrift = (lifePhase - 0.5f) * d.angularDriftSpan +
-            0.16f * sin(timeSec * 0.22f + cycleSeed)
-        val currentAngle = d.baseAngleRad + slowAngleDrift
-
-        val dirX = cos(currentAngle)
-        val dirY = sin(currentAngle)
+        val liveAngle = v.baseAngleRad + 0.28f * sin(timeSec * 0.16f + v.lifePhaseOffset)
+        val dirX = cos(liveAngle)
+        val dirY = sin(liveAngle)
         val perpX = -dirY
         val perpY = dirX
 
-        val depthCycleShift = 0.22f * cos(timeSec * 0.19f + cycleSeed) + (lifePhase - 0.5f) * 0.26f
-        val baseZ = (d.baseDepthZ + depthCycleShift).coerceIn(-0.78f, 1.25f)
+        val driftX = 0.08f * sin(flowX * 0.45f + v.lifePhaseOffset)
+        val driftY = 0.06f * cos(flowY * 0.45f + v.lifePhaseOffset)
+        val baseZ = (v.baseDepthZ + 0.24f * sin(timeSec * 0.19f + v.lifePhaseOffset)).coerceIn(-0.72f, 1.25f)
 
         var sumZ = 0f
         var sumScale = 0f
-        val nCount = d.nodeCount
-
+        val nCount = v.nodeCount
         for (i in 0 until nCount) {
             val u = i.toFloat() / (nCount - 1).toFloat()
-            // Плавный рост разряда из источника в начале жизни и уход от источника в конце
-            val startU = ((lifePhase - 0.68f) / 0.32f).coerceIn(0f, 1f) * 0.26f
-            val endU = (0.34f + (lifePhase / 0.42f).coerceIn(0f, 1f) * 0.66f).coerceIn(0.34f, 1f)
-            val effU = startU + u * (endU - startU)
+            val centered = u - 0.5f
+            val along = centered * v.arcLength3D * (1f + bass * 0.08f)
+            // Плавная дуга без острых спиц
+            val arcOffset = sin(u * PI.toFloat()) * v.curvature
 
-            val radialDist = (0.07f + effU * d.reach3D) * (1f + smoothEnergy * 0.08f)
+            val fieldLat = smoothPlasmaField3D(
+                x = (v.centerX + dirX * along) * 1.4f + v.id * 1.3f,
+                y = (v.centerY + dirY * along) * 1.4f,
+                z = baseZ + u * 0.4f,
+                t = timeSec * morphRate,
+            ) * (0.14f + mid * 0.06f) * sin(u * PI.toFloat())
 
-            // Базовая 3D-позиция вдоль направления потока
-            var x3D = dirX * radialDist
-            var y3D = dirY * radialDist
-            var z3D = baseZ + sin(effU * PI.toFloat() + d.helixPhaseOffset) * d.depthSpanZ
+            val fieldZ = smoothPlasmaField3D(
+                x = baseZ * 1.5f + u,
+                y = (v.centerX + dirX * along) * 1.3f,
+                z = (v.centerY + dirY * along) * 1.3f,
+                t = -timeSec * (morphRate * 0.85f) + 2.7f,
+            ) * 0.22f * sin(u * PI.toFloat())
 
-            // Спиральное 3D-переплетение для парных потоков (helixGroup > 0)
-            if (d.helixGroup > 0) {
-                val helixAngle = effU * 5.2f - timeSec * 0.68f + d.helixPhaseOffset
-                val helixRadius = 0.055f * sin(effU * PI.toFloat())
-                x3D += perpX * cos(helixAngle) * helixRadius
-                y3D += perpY * cos(helixAngle) * helixRadius
-                z3D += sin(helixAngle) * (helixRadius * 2.4f)
-            }
+            val x3D = v.centerX + driftX + dirX * along + perpX * (arcOffset + fieldLat)
+            val y3D = v.centerY + driftY + dirY * along + perpY * (arcOffset + fieldLat)
+            val z3D = (baseZ + cos(u * PI.toFloat()) * 0.18f + fieldZ).coerceIn(-0.78f, 1.32f)
 
-            // Процедурный 3D-изгиб в непрерывном поле плазменного шума
-            val envelopeBend = sin(u * PI.toFloat()).pow(0.75f)
-            val noiseLat = smoothPlasmaField3D(
-                x = x3D * 1.8f + d.id * 1.3f,
-                y = y3D * 1.8f + cycleIndex * 0.7f,
-                z = z3D * 1.4f,
-                t = timeSec * 0.65f,
-            )
-            val noiseZ = smoothPlasmaField3D(
-                x = z3D * 1.7f - d.id * 0.9f,
-                y = x3D * 1.6f,
-                z = y3D * 1.6f,
-                t = -timeSec * 0.58f + 2.1f,
-            )
-            // Тонкая высокочастотная природная фактура молнии (без резких скачков)
-            val fineRipple = sin(effU * 19.0f - timeSec * 1.45f + d.id * 2.7f) *
-                cos(effU * 13.0f + timeSec * 1.12f) * 0.018f * envelopeBend
+            v.nodeX[i] = x3D
+            v.nodeY[i] = y3D
+            v.nodeZ[i] = z3D
 
-            val lateralOffset = (noiseLat * 0.135f * envelopeBend) + fineRipple
-            x3D += perpX * lateralOffset
-            y3D += perpY * lateralOffset
-            z3D = (z3D + noiseZ * 0.22f * envelopeBend).coerceIn(-0.82f, 1.35f)
-
-            d.nodeX[i] = x3D
-            d.nodeY[i] = y3D
-            d.nodeZ[i] = z3D
-
-            // Перспективная 3D -> 2D проекция
-            val perspScale = (cameraFocal / (cameraOffsetZ + z3D).coerceAtLeast(0.55f)).coerceIn(0.46f, 1.52f)
-            d.scrX[i] = originX + x3D * span * perspScale
-            d.scrY[i] = originY + y3D * span * perspScale
-            d.scrScale[i] = perspScale
+            val perspScale = (cameraFocal / (cameraOffsetZ + z3D).coerceAtLeast(0.55f)).coerceIn(0.46f, 1.48f)
+            v.scrX[i] = originX + x3D * span * perspScale
+            v.scrY[i] = originY + y3D * span * perspScale
 
             sumZ += z3D
             sumScale += perspScale
         }
-
-        d.currentMeanZ = sumZ / nCount.toFloat()
-        d.currentMeanScale = sumScale / nCount.toFloat()
+        v.currentMeanZ = sumZ / nCount.toFloat()
+        v.currentMeanScale = sumScale / nCount.toFloat()
     }
 
-    // 3. Сортируем 3D-разряды по глубине Z (от самых глубоких в туманности к самым ближним к камере)
     val sorted = scene.sortedIndices
     for (i in 1 until sorted.size) {
         val keyIdx = sorted[i]
-        val keyZ = discharges[keyIdx].currentMeanZ
+        val keyZ = veins[keyIdx].currentMeanZ
         var j = i - 1
-        while (j >= 0 && discharges[sorted[j]].currentMeanZ < keyZ) {
+        while (j >= 0 && veins[sorted[j]].currentMeanZ < keyZ) {
             sorted[j + 1] = sorted[j]
             j--
         }
         sorted[j + 1] = keyIdx
     }
 
-    // 4. Отрисовка 3D-разрядов и их процедурных ответвлений по слоям глубины Z
     for (orderIdx in sorted.indices) {
-        val d = discharges[sorted[orderIdx]]
-        val lifeAlpha = d.currentLifeAlpha
-        if (lifeAlpha <= 0.02f) continue
+        val v = veins[sorted[orderIdx]]
+        val lifeAlpha = v.currentLifeAlpha
+        if (lifeAlpha <= 0.03f) continue
+        if (!highPerformanceTier && v.currentMeanZ > 0.45f) continue
 
-        // На пониженном уровне производительности пропускаем дальние фоновые разряды
-        if (!highPerformanceTier && !d.isExpressivePrimary && d.currentMeanZ > 0.5f) continue
-
-        val baseColor = when (d.colorSlot) {
+        val baseColor = when (v.colorSlot) {
             0 -> c1
             1 -> c2
             else -> c3
         }
 
-        // Атмосферное ослабление по глубине Z (дальние разряды мягче и глубже в туманности)
-        val depthBrightness = ((1.35f - d.currentMeanZ) / 1.95f).coerceIn(0.32f, 1.0f)
-        val midIdx = d.nodeCount / 2
-        val midYNorm = (d.scrY[midIdx] / h.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val depthBrightness = ((1.35f - v.currentMeanZ) / 1.90f).coerceIn(0.35f, 1.0f)
+        val midYNorm = (v.scrY[v.nodeCount / 2] / h.coerceAtLeast(1f)).coerceIn(0f, 1f)
         val uiGuard = computeUiReadabilityAttenuation(midYNorm)
 
-        val primaryMultiplier = if (d.isExpressivePrimary) 1.0f else 0.56f
-        val dischargeAlpha = (intensity * lifeAlpha * depthBrightness * uiGuard * primaryMultiplier *
-            (0.84f + smoothEnergy * 0.22f)).coerceIn(0f, 0.92f)
-        if (dischargeAlpha <= 0.02f) continue
+        // Умеренная деликатная яркость прожилок, чтобы они мягко жили внутри облаков и не спорили с UI
+        val veinAlpha = (intensity * lifeAlpha * depthBrightness * uiGuard *
+            (0.34f + high * 0.14f + accent * 0.24f)).coerceIn(0f, 0.56f)
+        if (veinAlpha <= 0.02f) continue
 
-        val pScale = d.currentMeanScale
+        val pScale = v.currentMeanScale
+        buildSmoothSplinePath(v.fullSpinePath, v.scrX, v.scrY, 0, v.nodeCount - 1)
 
-        // Строим гладкую 3D-кривую всего разряда
-        buildSmoothSplinePath(d.fullSpinePath, d.scrX, d.scrY, 0, d.nodeCount - 1)
+        // Непрерывный сдвиг активного участка сияния без пошагового дёрганья
+        val travelNorm = 0.22f + 0.56f * (0.5f + 0.5f * sin(timeSec * 0.48f + v.lifePhaseOffset))
+        val spanNodes = v.nodeCount - 1
+        val heartStart = (travelNorm * spanNodes - 3.0f).toInt().coerceIn(1, spanNodes - 5)
+        val heartEnd = (heartStart + 5).coerceAtMost(spanNodes - 1)
+        buildSmoothSplinePath(v.softHeartPath, v.scrX, v.scrY, heartStart, heartEnd)
 
-        // Вычисляем плавно перемещающееся энергетическое ядро вдоль разряда (неравномерная яркость)
-        val rawCycle = timeSec * d.cycleSpeed + d.initialPhase
-        val lifePhase = (rawCycle - kotlin.math.floor(rawCycle)).coerceIn(0f, 1f)
-        val heartCenterIdx = (3 + (lifePhase * (d.nodeCount - 7)).toInt()).coerceIn(3, d.nodeCount - 4)
-        val heartStart = (heartCenterIdx - 3).coerceAtLeast(1)
-        val heartEnd = (heartCenterIdx + 3).coerceAtMost(d.nodeCount - 2)
-        buildSmoothSplinePath(d.activeHeartPath, d.scrX, d.scrY, heartStart, heartEnd)
-
-        // Слой А: Мягкий светящийся emissive-ореол вокруг 3D-разряда (масштабируется перспективой Z)
-        val haloWidthPx = (6.2f * pScale).coerceIn(3.0f, 9.2f).dp.toPx()
+        val wideHaloPx = (11.0f * pScale).coerceIn(5.0f, 16.0f).dp.toPx()
         drawPath(
-            path = d.fullSpinePath,
-            color = baseColor.copy(alpha = (dischargeAlpha * 0.18f).coerceIn(0f, 1f)),
-            style = Stroke(width = haloWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            path = v.fullSpinePath,
+            color = baseColor.copy(alpha = (veinAlpha * 0.24f).coerceIn(0f, 1f)),
+            style = Stroke(width = wideHaloPx, cap = StrokeCap.Round, join = StrokeJoin.Round),
             blendMode = BlendMode.Screen,
         )
 
-        // Слой Б: Основное энергетическое тело разряда (тонкое и изящное, не превращается в толстую трубу)
-        val bodyWidthPx = (1.55f * pScale).coerceIn(0.8f, 2.25f).dp.toPx()
+        val softBodyPx = (3.0f * pScale).coerceIn(1.5f, 4.4f).dp.toPx()
         drawPath(
-            path = d.fullSpinePath,
-            color = baseColor.copy(alpha = (dischargeAlpha * 0.52f).coerceIn(0f, 1f)),
-            style = Stroke(width = bodyWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            path = v.softHeartPath,
+            color = mixColor(baseColor, coreHighlight, 0.35f).copy(alpha = (veinAlpha * 0.52f).coerceIn(0f, 1f)),
+            style = Stroke(width = softBodyPx, cap = StrokeCap.Round, join = StrokeJoin.Round),
             blendMode = BlendMode.Screen,
         )
-
-        // Слой В: Выразительный центральный участок и тонкое яркое ядро (только на активном участке)
-        val heartWidthPx = (1.85f * pScale).coerceIn(0.95f, 2.6f).dp.toPx()
-        drawPath(
-            path = d.activeHeartPath,
-            color = baseColor.copy(alpha = (dischargeAlpha * 0.68f).coerceIn(0f, 1f)),
-            style = Stroke(width = heartWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round),
-            blendMode = BlendMode.Screen,
-        )
-        if (d.isExpressivePrimary) {
-            val coreWidthPx = (0.78f * pScale).coerceIn(0.45f, 1.15f).dp.toPx()
-            drawPath(
-                path = d.activeHeartPath,
-                color = coreHighlight.copy(alpha = (dischargeAlpha * 0.72f).coerceIn(0f, 1f)),
-                style = Stroke(width = coreWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round),
-                blendMode = BlendMode.Screen,
-            )
-        }
-
-        // Слой Г: Вторичные 3D-ответвления (плавно вырастают, изгибаются в 3D и растворяются, заметно тоньше основных)
-        val maxSubBranches = if (highPerformanceTier) d.subBranches.size else 2
-        for (sbIdx in 0 until maxSubBranches) {
-            val sb = d.subBranches[sbIdx]
-            if (lifePhase < sb.appearPhase || lifePhase > sb.disappearPhase) continue
-
-            val sbSpan = (sb.disappearPhase - sb.appearPhase).coerceAtLeast(0.1f)
-            val sbProgress = ((lifePhase - sb.appearPhase) / sbSpan).coerceIn(0f, 1f)
-            // Плавное появление и растворение вторичной ветви
-            val sbEnvelope = sin(sbProgress * PI.toFloat()).pow(1.35f)
-            val sbAlpha = (dischargeAlpha * sbEnvelope * 0.46f).coerceIn(0f, 0.55f)
-            if (sbAlpha <= 0.02f) continue
-
-            // Постепенный рост длины ветви из узла основного разряда
-            val growthFactor = (0.30f + 0.70f * sin(sbProgress * (PI.toFloat() * 0.75f))).coerceIn(0.25f, 1f)
-
-            val aIdx = sb.anchorNodeIdx.coerceIn(1, d.nodeCount - 2)
-            val ax = d.nodeX[aIdx]
-            val ay = d.nodeY[aIdx]
-            val az = d.nodeZ[aIdx]
-
-            val tx = d.nodeX[aIdx + 1] - d.nodeX[aIdx - 1]
-            val ty = d.nodeY[aIdx + 1] - d.nodeY[aIdx - 1]
-            val baseBranchAngle = atan2(ty, tx) + sb.sideSign * (0.52f + 0.14f * sin(timeSec * 0.45f + sb.seedOffset))
-            val bDirX = cos(baseBranchAngle)
-            val bDirY = sin(baseBranchAngle)
-            val bPerpX = -bDirY
-            val bPerpY = bDirX
-
-            for (k in 0 until sb.pointCount) {
-                val fu = (k.toFloat() / (sb.pointCount - 1).toFloat()) * growthFactor
-                val dist3D = fu * sb.reach3D
-                val bend = smoothPlasmaField3D(
-                    x = (ax + bDirX * dist3D) * 2.4f + sb.seedOffset,
-                    y = (ay + bDirY * dist3D) * 2.4f,
-                    z = az + fu * sb.pitchZ,
-                    t = timeSec * 0.78f,
-                ) * 0.068f * fu
-
-                val bx = ax + bDirX * dist3D + bPerpX * bend
-                val by = ay + bDirY * dist3D + bPerpY * bend
-                val bz = (az + fu * sb.pitchZ + bend * 0.8f).coerceIn(-0.82f, 1.35f)
-
-                val bPersp = (cameraFocal / (cameraOffsetZ + bz).coerceAtLeast(0.55f)).coerceIn(0.45f, 1.50f)
-                sb.scrX[k] = originX + bx * span * bPersp
-                sb.scrY[k] = originY + by * span * bPersp
-            }
-
-            buildSmoothSplinePath(sb.path, sb.scrX, sb.scrY, 0, sb.pointCount - 1)
-
-            // Мягкий тонкий ореол и едва заметное изящное ядро вторичной ветви
-            val sbHaloPx = (2.8f * pScale).coerceIn(1.5f, 4.2f).dp.toPx()
-            val sbCorePx = (0.75f * pScale).coerceIn(0.4f, 1.1f).dp.toPx()
-            drawPath(
-                path = sb.path,
-                color = baseColor.copy(alpha = (sbAlpha * 0.28f).coerceIn(0f, 1f)),
-                style = Stroke(width = sbHaloPx, cap = StrokeCap.Round, join = StrokeJoin.Round),
-                blendMode = BlendMode.Screen,
-            )
-            drawPath(
-                path = sb.path,
-                color = mixColor(baseColor, coreHighlight, 0.35f).copy(alpha = sbAlpha),
-                style = Stroke(width = sbCorePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
-                blendMode = BlendMode.Screen,
-            )
-        }
     }
 
-    // 5. Трёхмерные частицы энергии (X, Y, Z), плавно дрейфующие вокруг разрядов с перспективой глубины
+    // 2. Тонкие светящиеся частицы космической пыли внутри туманности
     val particleLimit = if (highPerformanceTier) scene.particles.size else (scene.particles.size * 2) / 3
     for (pIdx in 0 until particleLimit) {
         val pt = scene.particles[pIdx]
-        val cycle = ((pt.baseRadius3D + timeSec * pt.speed) % 0.64f) + 0.06f
-        val angle = pt.baseAngleRad + 0.22f * sin(timeSec * 0.28f + pt.phase)
-        val z3D = (pt.baseDepthZ + 0.32f * cos(timeSec * 0.24f + pt.phase)).coerceIn(-0.75f, 1.25f)
+        val cycle = ((pt.baseRadius3D + timeSec * pt.speed) % 0.64f) + 0.08f
+        val angle = pt.baseAngleRad + 0.18f * sin(timeSec * 0.22f + pt.phase)
+        val z3D = (pt.baseDepthZ + 0.28f * cos(timeSec * 0.20f + pt.phase)).coerceIn(-0.72f, 1.25f)
 
         val persp = (cameraFocal / (cameraOffsetZ + z3D).coerceAtLeast(0.55f)).coerceIn(0.46f, 1.48f)
         val px = originX + cos(angle) * (span * cycle) * persp
         val py = originY + sin(angle) * (span * cycle * 0.88f) * persp
 
         val yNorm = (py / h.coerceAtLeast(1f)).coerceIn(0f, 1f)
-        if (yNorm > 0.74f) continue
+        if (yNorm > 0.72f) continue
 
         val uiAtten = computeUiReadabilityAttenuation(yNorm)
-        val lifeEnv = sin(((cycle - 0.06f) / 0.64f).coerceIn(0f, 1f) * PI.toFloat())
+        val lifeEnv = sin(((cycle - 0.08f) / 0.64f).coerceIn(0f, 1f) * PI.toFloat())
         val depthFade = ((1.35f - z3D) / 1.95f).coerceIn(0.30f, 1f)
-        val slowPulse = 0.55f + 0.45f * sin(timeSec * 0.95f + pt.phase)
-        val pAlpha = (intensity * lifeEnv * depthFade * slowPulse * uiAtten * 0.68f).coerceIn(0f, 0.78f)
-        if (pAlpha <= 0.03f) continue
+        val slowPulse = 0.52f + 0.48f * sin(timeSec * 0.75f + pt.phase)
+        val pAlpha = (intensity * lifeEnv * depthFade * slowPulse * uiAtten *
+            (0.36f + high * 0.32f + accent * 0.18f)).coerceIn(0f, 0.72f)
+        if (pAlpha <= 0.025f) continue
 
         val pColor = when (pt.colorSlot) {
             0 -> c1
             1 -> c2
             else -> c3
         }
-        val rPx = (pt.sizeDp * persp).coerceIn(0.7f, 2.8f).dp.toPx()
+        val rPx = (pt.sizeDp * persp).coerceIn(0.7f, 2.4f).dp.toPx()
 
         drawCircle(
-            color = pColor.copy(alpha = pAlpha * 0.42f),
-            radius = rPx * 2.4f,
+            color = pColor.copy(alpha = pAlpha * 0.45f),
+            radius = rPx * 2.3f,
             center = Offset(px, py),
             blendMode = BlendMode.Screen,
         )
         drawCircle(
-            color = coreHighlight.copy(alpha = pAlpha * 0.88f),
-            radius = rPx * 0.72f,
+            color = coreHighlight.copy(alpha = pAlpha * 0.82f),
+            radius = rPx * 0.70f,
             center = Offset(px, py),
             blendMode = BlendMode.Screen,
         )
@@ -1167,24 +934,24 @@ private fun mixColor(a: Color, b: Color, fraction: Float): Color {
 private fun LiveMeshGradientBackground(
     palette: AmbientPalette,
     isPlaying: Boolean,
-    musicEnergy: Float,
+    audioBands: AudioBandEnergy,
     modifier: Modifier = Modifier,
 ) {
-    // Плавный переход к новой гармоничной палитре при смене трека
-    val c1 by animateColorAsState(palette.primary, tween(1500), label = "cosmic3d_c1")
-    val c2 by animateColorAsState(palette.secondary, tween(1500), label = "cosmic3d_c2")
-    val c3 by animateColorAsState(palette.tertiary, tween(1500), label = "cosmic3d_c3")
-    val coreHighlight by animateColorAsState(palette.coreHighlight, tween(1500), label = "cosmic3d_core")
-    val brightnessScale by animateFloatAsState(palette.brightnessScale, tween(1500), label = "cosmic3d_bright")
+    // Плавный переход к новой чистой палитре при смене трека без сброса фазы движения
+    val c1 by animateColorAsState(palette.primary, tween(1600), label = "nebula_c1")
+    val c2 by animateColorAsState(palette.secondary, tween(1600), label = "nebula_c2")
+    val c3 by animateColorAsState(palette.tertiary, tween(1600), label = "nebula_c3")
+    val coreHighlight by animateColorAsState(palette.coreHighlight, tween(1600), label = "nebula_core")
+    val brightnessScale by animateFloatAsState(palette.brightnessScale, tween(1600), label = "nebula_bright")
 
     val playIntensity by animateFloatAsState(
-        targetValue = if (isPlaying) 1.0f else 0.58f,
-        animationSpec = tween(1000),
-        label = "cosmic3d_intensity",
+        targetValue = if (isPlaying) 1.06f else 0.86f,
+        animationSpec = tween(1100),
+        label = "nebula_intensity",
     )
-    val effectiveIntensity = (playIntensity * brightnessScale).coerceIn(0.32f, 0.96f)
+    val effectiveIntensity = (playIntensity * brightnessScale).coerceIn(0.78f, 1.18f)
 
-    // При сворачивании приложения полностью приостанавливаем анимационный цикл
+    // Полностью останавливаем цикл при сворачивании приложения
     val lifecycleOwner = LocalLifecycleOwner.current
     var isAppVisible by remember { mutableStateOf(true) }
     DisposableEffect(lifecycleOwner) {
@@ -1201,40 +968,70 @@ private fun LiveMeshGradientBackground(
         }
     }
 
-    var timeSec by remember { mutableFloatStateOf(0f) }
-    var smoothEnergy by remember { mutableFloatStateOf(0f) }
-    var driftAngle by remember { mutableFloatStateOf(0f) }
+    var timeSec by remember { mutableFloatStateOf(12f) }
+    var smoothBass by remember { mutableFloatStateOf(0f) }
+    var smoothMid by remember { mutableFloatStateOf(0f) }
+    var smoothHigh by remember { mutableFloatStateOf(0f) }
+    var smoothAccent by remember { mutableFloatStateOf(0f) }
+    var targetFlowAngle by remember { mutableFloatStateOf(0.42f) }
+    var flowDirX by remember { mutableFloatStateOf(cos(0.42f)) }
+    var flowDirY by remember { mutableFloatStateOf(sin(0.42f)) }
     var flowX by remember { mutableFloatStateOf(0f) }
     var flowY by remember { mutableFloatStateOf(0f) }
     var highPerformanceTier by remember { mutableStateOf(true) }
 
     val latestIsPlaying by rememberUpdatedState(isPlaying)
-    val latestEnergy by rememberUpdatedState(if (isPlaying) musicEnergy.coerceIn(0f, 1f) else 0f)
+    val latestBands by rememberUpdatedState(if (isPlaying) audioBands else AudioBandEnergy.ZERO)
 
-    // При остановке воспроизведения или сворачивании экрана приостанавливаем цикл
-    val shouldAnimate = isAppVisible && isPlaying
-    LaunchedEffect(shouldAnimate) {
-        if (!shouldAnimate) return@LaunchedEffect
+    // При паузе оставляем очень спокойный медленный дрейф, а при сворачивании останавливаем цикл полностью
+    LaunchedEffect(isAppVisible) {
+        if (!isAppVisible) return@LaunchedEffect
         var lastNanos = 0L
         var smoothedFrameMs = 16.6f
-        while (shouldAnimate) {
+        while (isAppVisible) {
             withFrameNanos { frameNanos ->
                 if (lastNanos != 0L) {
                     val rawDt = (frameNanos - lastNanos) / 1_000_000_000f
                     val frameMs = rawDt * 1000f
                     smoothedFrameMs = smoothedFrameMs * 0.92f + frameMs.coerceIn(8f, 60f) * 0.08f
-                    // Автоматическая адаптация детализации при снижении FPS устройства
                     highPerformanceTier = smoothedFrameMs < 24.5f
 
                     val dt = rawDt.coerceIn(0f, 0.05f)
-                    val k = if (latestEnergy > smoothEnergy) 3.2f else 1.4f
-                    smoothEnergy += (latestEnergy - smoothEnergy) * (dt * k).coerceAtMost(1f)
+                    val targetB = latestBands
 
-                    val flowSpeed = if (latestIsPlaying) (0.36f + smoothEnergy * 0.54f) else 0f
-                    timeSec += dt * flowSpeed
-                    driftAngle += dt * (0.11f + smoothEnergy * 0.28f)
-                    flowX += cos(driftAngle) * dt * (0.09f + smoothEnergy * 0.22f)
-                    flowY += sin(driftAngle) * dt * (0.09f + smoothEnergy * 0.22f)
+                    val kBass = if (targetB.bass > smoothBass) 5.5f else 1.8f
+                    val kMid = if (targetB.mid > smoothMid) 4.8f else 1.9f
+                    val kHigh = if (targetB.high > smoothHigh) 5.2f else 2.2f
+                    val kAcc = if (targetB.accent > smoothAccent) 8.5f else 2.4f
+
+                    smoothBass += (targetB.bass - smoothBass) * (dt * kBass).coerceAtMost(1f)
+                    smoothMid += (targetB.mid - smoothMid) * (dt * kMid).coerceAtMost(1f)
+                    smoothHigh += (targetB.high - smoothHigh) * (dt * kHigh).coerceAtMost(1f)
+                    smoothAccent += (targetB.accent - smoothAccent) * (dt * kAcc).coerceAtMost(1f)
+
+                    // На паузе движение замедляется до созерцательного темпа, в музыке реагирует на бас и середину
+                    val morphSpeed = if (latestIsPlaying) {
+                        0.32f + smoothMid * 0.48f + smoothBass * 0.24f + smoothAccent * 0.22f
+                    } else {
+                        0.11f
+                    }
+                    timeSec += dt * morphSpeed
+
+                    // Когерентное инерционное направление течения: плавно меняет курс без резких разворотов
+                    targetFlowAngle += dt * (0.045f + 0.035f * sin(timeSec * 0.23f))
+                    val targetDx = cos(targetFlowAngle)
+                    val targetDy = sin(targetFlowAngle)
+                    val steer = (dt * 0.65f).coerceAtMost(1f)
+                    flowDirX += (targetDx - flowDirX) * steer
+                    flowDirY += (targetDy - flowDirY) * steer
+
+                    val driftSpeed = if (latestIsPlaying) {
+                        0.085f + smoothBass * 0.16f + smoothAccent * 0.09f
+                    } else {
+                        0.028f
+                    }
+                    flowX += flowDirX * dt * driftSpeed
+                    flowY += flowDirY * dt * driftSpeed
                 }
                 lastNanos = frameNanos
             }
@@ -1259,7 +1056,10 @@ private fun LiveMeshGradientBackground(
             agslShader.setFloatUniform("iResolution", w, h)
             agslShader.setFloatUniform("iTime", timeSec)
             agslShader.setFloatUniform("iIntensity", effectiveIntensity)
-            agslShader.setFloatUniform("iEnergy", smoothEnergy)
+            agslShader.setFloatUniform("iBass", smoothBass)
+            agslShader.setFloatUniform("iMid", smoothMid)
+            agslShader.setFloatUniform("iHigh", smoothHigh)
+            agslShader.setFloatUniform("iAccent", smoothAccent)
             agslShader.setFloatUniform("iFlow", flowX, flowY)
             agslShader.setFloatUniform("c1", c1.red, c1.green, c1.blue)
             agslShader.setFloatUniform("c2", c2.red, c2.green, c2.blue)
@@ -1268,29 +1068,31 @@ private fun LiveMeshGradientBackground(
             drawRect(brush = ShaderBrush(agslShader))
         }
 
-        // Объёмная 3D-среда постоянно движущихся, ветвящихся и переплетающихся по глубине Z энергетических разрядов
-        drawVolumetric3dLightningEnvironment(
+        drawVolumetric3dNebulaEnvironment(
             scene = volumetricScene,
             c1 = c1,
             c2 = c2,
             c3 = c3,
             coreHighlight = coreHighlight,
             timeSec = timeSec,
+            flowX = flowX,
+            flowY = flowY,
             intensity = effectiveIntensity,
-            smoothEnergy = smoothEnergy,
+            bass = smoothBass,
+            mid = smoothMid,
+            high = smoothHigh,
+            accent = smoothAccent,
             includeNebulaFallback = !hasGpuShader,
             highPerformanceTier = highPerformanceTier,
         )
 
-        // Постоянный градиент глубокого затемнения нижней части экрана и мягкой защиты читаемости интерфейса
+        // Чистое плавное слияние нижней кромки в чёрный цвет под каруселью и навигацией без тройного затемнения
         drawRect(
             brush = Brush.verticalGradient(
-                0.00f to Color.Black.copy(alpha = 0.06f),
-                0.34f to Color.Black.copy(alpha = 0.14f),
-                0.42f to Color.Black.copy(alpha = 0.28f),
-                0.56f to Color.Black.copy(alpha = 0.54f),
-                0.70f to Color.Black.copy(alpha = 0.85f),
-                0.85f to Color.Black.copy(alpha = 0.96f),
+                0.00f to Color.Transparent,
+                0.64f to Color.Transparent,
+                0.80f to Color.Black.copy(alpha = 0.58f),
+                0.92f to Color.Black.copy(alpha = 0.94f),
                 1.00f to Color.Black,
             )
         )
@@ -1312,6 +1114,7 @@ fun MaksScreen(
     val voiceState by viewModel.voiceState.collectAsState()
     val micLevel by viewModel.micLevel.collectAsState()
     val musicEnergy by viewModel.musicEnergy.collectAsState()
+    val audioBands by viewModel.audioBands.collectAsState()
     val ttsSpeaking by viewModel.isTtsSpeaking.collectAsState()
     val emotion by viewModel.lastEmotion.collectAsState()
 
@@ -1353,7 +1156,7 @@ fun MaksScreen(
         LiveMeshGradientBackground(
             palette = palette,
             isPlaying = player.isPlaying || ttsSpeaking,
-            musicEnergy = musicEnergy,
+            audioBands = audioBands,
             modifier = Modifier.fillMaxSize(),
         )
 
