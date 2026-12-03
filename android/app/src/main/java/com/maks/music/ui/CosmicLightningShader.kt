@@ -61,6 +61,23 @@ internal const val COSMIC_LIGHTNING_AGSL_V2 = """
         return s * (1.0 - pow(0.5, float(n))) / max(norm, 0.001);
     }
 
+    // fbm с самозавихрением: контуры получаются рваными на всех масштабах
+    float wfbm(float2 p, int n, float gain, float warp) {
+        float a = 0.5;
+        float s = 0.0;
+        float norm = 0.0;
+        for (int i = 0; i < 5; i++) {
+            if (i >= n) break;
+            float nn = vnoise(p);
+            s += a * nn;
+            norm += a;
+            p += (nn - 0.5) * warp * float2(1.3, 0.9);
+            p = rot2(p) * 2.1 + float2(17.3, 9.1);
+            a *= gain;
+        }
+        return s * (1.0 - pow(0.5, float(n))) / max(norm, 0.001);
+    }
+
     float3 lift(float3 c, float minPeak) {
         float pk = max(max(c.r, c.g), c.b);
         return c * (max(minPeak, pk) / max(pk, 0.001));
@@ -87,18 +104,16 @@ internal const val COSMIC_LIGHTNING_AGSL_V2 = """
         float t = iTime;
         float bottomFade = 1.0 - smoothstep(0.57, 0.95, uv.y);
         float light = clamp(iContrastMode, 0.0, 1.0);
+        bool lite = iLite > 0.5;
 
         float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.40);
         float2 b = p * (2.3 * (1.0 - iBass * 0.035));
         float2 drift = float2(0.35 * sin(t * 0.11), 0.30 * cos(t * 0.09))
             + 0.22 * float2(sin(iFlow.x * 0.7), cos(iFlow.y * 0.6));
 
-        float wa = 0.9 + iMid * 0.40;
         float w1 = fbm(b * 0.9 + drift + float2(3.1, 1.7), 3, 0.5);
         float w2 = fbm(b * 0.9 + float2(-drift.y, drift.x) + float2(8.4, 5.2), 3, 0.5);
-        float2 q = b + (float2(w1, w2) - 0.5) * (wa * 1.5);
-        float cloud = fbm(q * 1.2 + drift, 5, 0.5);
-        float cl = smoothstep(0.35, 0.75, cloud);
+        float2 q = b + (float2(w1, w2) - 0.5) * (1.25 + iMid * 0.35);
 
         // Цвета обложки вдоль диагонали
         float3 cA = lift(c1, 0.85);
@@ -112,39 +127,42 @@ internal const val COSMIC_LIGHTNING_AGSL_V2 = """
             hue = mixVivid(cB, cC, (s - 0.5) / 0.5);
         }
 
-        // Жилы-молнии: три масштаба, у каждого светящееся гало
+        float wisp = 0.0;
+        float mass = 0.0;
         float v = 0.0;
         float halo = 0.0;
         if (bottomFade > 0.03) {
-            float2 j = float2(
-                fbm(q * 5.0 + float2(drift.y * 2.0 + 11.0, drift.x * 2.0 + 2.0), 2, 0.5),
-                fbm(q * 5.0 + float2(-drift.x * 2.0 + 5.0, drift.y * 2.0 + 19.0), 2, 0.5)
-            );
-            float2 jq = q + (j - 0.5) * 0.35;
-            int oct = (iLite > 0.5) ? 3 : 4;
-            for (int k = 0; k < 3; k++) {
-                if (k == 2 && iLite > 0.5) break;
+            // Дымка-туманность
+            float cn = wfbm(q * 1.6 + drift, lite ? 4 : 5, 0.55, 0.5);
+            wisp = pow(clamp(1.0 - abs(cn * 2.0 - 1.0), 0.0, 1.0), 2.2);
+            mass = smoothstep(0.35, 0.70, fbm(q * 0.9 + drift, 4, 0.5));
+
+            // Жилы-молнии: крупные длинные + мелкие рваные
+            for (int k = 0; k < 2; k++) {
+                if (k == 1 && lite) break;
                 float kk = float(k);
-                float f = (k == 0) ? 0.9 : ((k == 1) ? 1.8 : 3.4);
-                float wt = (k == 0) ? 1.0 : ((k == 1) ? 0.6 : 0.35);
-                float n = fbm(jq * f * 1.3 + drift * (1.0 + kk) + float2(4.0 * kk, -4.0 * kk), oct, 0.6);
+                float f = (k == 0) ? 0.8 : 2.0;
+                float wt = (k == 0) ? 1.0 : 0.6;
+                float wp = (k == 0) ? 0.5 : 1.2;
+                float n = wfbm(q * f * 1.5 + drift * (1.0 + kk) + float2(5.0 * kk, -5.0 * kk),
+                               lite ? 4 : 5, 0.58, wp);
                 float d = abs(n - 0.5);
-                v += clamp(0.0030 / (d + 0.0022), 0.0, 2.6) * wt;
-                halo += exp(-d * 6.0) * wt * 0.35;
+                v += clamp(0.0026 / (d + 0.0018), 0.0, 2.6) * wt;
+                halo += exp(-d * 9.0) * wt * 0.3;
             }
         }
-        float bm = 0.7 + iBass * 0.4 + iAccent * 0.5;
+        float bm = 0.75 + iBass * 0.4 + iAccent * 0.5;
 
-        float3 neb = float3(0.004, 0.003, 0.012)
-            + pow(hue, float3(1.3)) * ((0.04 + 0.22 * pow(cl, 1.3)) * (1.0 - 0.3 * light));
-        neb += pow(hue, float3(1.2)) * (halo * (0.25 + 0.75 * cl) * 0.24);
-        neb += (hue * 0.9 + cCore * 0.3) * (v * bm * 0.8);
-        neb += float3(1.0) * (clamp(v - 1.4, 0.0, 2.0) * 0.2);
+        float3 neb = float3(0.003, 0.002, 0.010)
+            + pow(hue, float3(1.3)) * (wisp * (0.14 + 0.45 * mass) * (1.0 - 0.3 * light));
+        neb += pow(hue, float3(1.2)) * (halo * (0.15 + 0.85 * mass) * 0.28);
+        neb += (hue * 0.85 + cCore * 0.35) * (v * bm * (0.45 + 0.55 * mass) * 1.35);
+        neb += float3(1.0) * (clamp(v - 1.2, 0.0, 2.0) * 0.25);
 
         // Слабое гало вокруг обложки (пульсирует в такт)
         float2 pc = float2((uv.x - 0.5) * aspect, uv.y - 0.225);
         float aura = exp(-length(pc) * (2.3 - iBass * 0.32));
-        neb += hue * (aura * (0.05 + iBass * 0.08 + iAccent * 0.10) * (1.0 - 0.22 * light));
+        neb += hue * (aura * (0.04 + iBass * 0.07 + iAccent * 0.09) * (1.0 - 0.22 * light));
 
         // Звёзды
         float2 g = float2(uv.x * aspect * 38.0, uv.y * 38.0);
