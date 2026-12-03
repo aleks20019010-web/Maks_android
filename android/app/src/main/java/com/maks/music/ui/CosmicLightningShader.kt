@@ -2,13 +2,15 @@ package com.maks.music.ui
 
 /**
  * AGSL-шейдер «космическая туманность с молниями» (Android 13+).
- * Уникформы те же, что у старого COSMIC_LIGHTNING_NETWORK_AGSL, + необязательный iLite.
+ * Униформы те же, что передаёт LiveMeshGradientBackground в MaksScreen.kt.
  *
- * - цвета: c1 → c2 → c3 вдоль диагонали (берутся из обложки), cCore — яркие искры жил;
- * - тонкие рваные светящиеся жилы (ridged-контуры fbm с доменным варпом);
- * - музыка: iBass — дыхание/яркость жил, iMid — сила турбулентности, iHigh — звёзды,
- *   iAccent — вспышки жил; всё сглаживается в Kotlin;
- * - нижний край плавно уходит в чёрный (bottomFade), как раньше.
+ * - цвета: c1, c2, c3 плавно перетекают из обложки с сохранением насыщенности (mixVivid)
+ *   и контрастным балансом (iContrastMode > 0 — тёмные разломы для светлых обложек, < 0 — яркие всполохи для тёмных);
+ * - объёмная глубокая туманность без «пыльного» серого налёта;
+ * - двухуровневые живые энергетические молнии с мягким свечением, плавным появлением/затуханием
+ *   и ощущением потока энергии от обложки трека;
+ * - музыка: iBass — пульсация и дыхание от обложки, iMid — турбулентность потоков,
+ *   iHigh — мерцание частиц, iAccent — яркие вспышки разрядов.
  */
 internal const val COSMIC_LIGHTNING_AGSL_V2 = """
     uniform float2 iResolution;
@@ -55,13 +57,13 @@ internal const val COSMIC_LIGHTNING_AGSL_V2 = """
             if (i >= n) break;
             s += a * vnoise(p);
             norm += a;
-            p = rot2(p) * 2.03 + float2(17.3, 9.1);
+            p = rot2(p) * 2.02 + float2(17.3, 9.1);
             a *= gain;
         }
-        return s * (1.0 - pow(0.5, float(n))) / max(norm, 0.001);
+        return s / max(norm, 0.001);
     }
 
-    // fbm с самозавихрением: контуры получаются рваными на всех масштабах
+    // Сглаженный вихревой fbm: даёт текучие изогнутые разряды без резких пиксельных изломов
     float wfbm(float2 p, int n, float gain, float warp) {
         float a = 0.5;
         float s = 0.0;
@@ -71,11 +73,11 @@ internal const val COSMIC_LIGHTNING_AGSL_V2 = """
             float nn = vnoise(p);
             s += a * nn;
             norm += a;
-            p += (nn - 0.5) * warp * float2(1.3, 0.9);
-            p = rot2(p) * 2.1 + float2(17.3, 9.1);
+            p += (nn - 0.5) * warp * float2(1.15, 0.85);
+            p = rot2(p) * 2.04 + float2(13.7, 7.9);
             a *= gain;
         }
-        return s * (1.0 - pow(0.5, float(n))) / max(norm, 0.001);
+        return s / max(norm, 0.001);
     }
 
     float3 lift(float3 c, float minPeak) {
@@ -83,15 +85,29 @@ internal const val COSMIC_LIGHTNING_AGSL_V2 = """
         return c * (max(minPeak, pk) / max(pk, 0.001));
     }
 
-    // Плавное смешивание без провала в серо-бурый тон
+    // Чистое смешивание цветов без провала в пыльный серо-бурый тон на стыках
     float3 mixVivid(float3 a, float3 b, float t) {
+        float minA = min(min(a.r, a.g), a.b);
+        float maxA = max(max(a.r, a.g), a.b);
+        float minB = min(min(b.r, b.g), b.b);
+        float maxB = max(max(b.r, b.g), b.b);
+
         float3 m = mix(a, b, t);
-        float targetMax = mix(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b), t);
-        float targetMin = mix(min(min(a.r, a.g), a.b), min(min(b.r, b.g), b.b), t);
-        float mn = min(min(m.r, m.g), m.b);
-        float3 clean = max(m - float3(max(mn - targetMin, 0.0) * 0.9), float3(0.0));
+        float curChroma = max(max(m.r, m.g), m.b) - min(min(m.r, m.g), m.b);
+        float targetChroma = max(mix(maxA - minA, maxB - minB, t), 0.001);
+        float oppFactor = 1.0 - clamp(curChroma / targetChroma, 0.0, 1.0);
+        float tCrisp = mix(t, smoothstep(0.36, 0.64, t), oppFactor * 0.82);
+
+        float3 m2 = mix(a, b, tCrisp);
+        float targetMin = mix(minA, minB, tCrisp);
+        float targetMax = mix(maxA, maxB, tCrisp);
+        float min2 = min(min(m2.r, m2.g), m2.b);
+
+        float3 clean = max(m2 - float3(max(min2 - targetMin, 0.0) * 0.88), float3(0.0));
         float cm = max(max(clean.r, clean.g), clean.b);
-        if (cm > 0.001) clean *= clamp(targetMax / cm, 0.9, 2.2);
+        if (cm > 0.001) {
+            clean *= clamp(targetMax / cm, 0.92, 2.35);
+        }
         return clean;
     }
 
@@ -101,85 +117,125 @@ internal const val COSMIC_LIGHTNING_AGSL_V2 = """
         if (uv.y > 0.945) return half4(0.0, 0.0, 0.0, 1.0);
 
         float aspect = res.x / res.y;
-        float t = iTime;
+        float t = iTime * 0.68;
         float bottomFade = 1.0 - smoothstep(0.57, 0.95, uv.y);
         float light = clamp(iContrastMode, 0.0, 1.0);
+        float dark = clamp(-iContrastMode, 0.0, 1.0);
         bool lite = iLite > 0.5;
 
-        float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.40);
-        float2 b = p * (2.3 * (1.0 - iBass * 0.035));
-        float2 drift = float2(0.35 * sin(t * 0.11), 0.30 * cos(t * 0.09))
-            + 0.22 * float2(sin(iFlow.x * 0.7), cos(iFlow.y * 0.6));
+        // Координаты с фокусом на центре обложки трека
+        float2 coverOrigin = float2(0.50, 0.225);
+        float2 pc = float2((uv.x - coverOrigin.x) * aspect, uv.y - coverOrigin.y);
+        float coverDist = length(pc);
+        float2 p = float2((uv.x - 0.50) * aspect, uv.y - 0.36);
 
-        float w1 = fbm(b * 0.9 + drift + float2(3.1, 1.7), 3, 0.5);
-        float w2 = fbm(b * 0.9 + float2(-drift.y, drift.x) + float2(8.4, 5.2), 3, 0.5);
-        float2 q = b + (float2(w1, w2) - 0.5) * (1.25 + iMid * 0.35);
+        // Живое плавное течение с постоянной компонентой iFlow и мягким дыханием от баса
+        float2 flowVec = iFlow * 0.42;
+        float2 drift = float2(0.45 * sin(t * 0.32), 0.38 * cos(t * 0.27)) + flowVec;
+        float2 b = p * (2.05 * (1.0 - iBass * 0.045));
 
-        // Цвета обложки вдоль диагонали
-        float3 cA = lift(c1, 0.85);
-        float3 cB = lift(c2, 0.85);
-        float3 cC = lift(c3, 0.85);
-        float s = clamp(0.5 + (p.x * 0.62 - p.y * 0.78) * 1.3 + (w1 - 0.5) * 1.0, 0.0, 1.0);
-        float3 hue;
-        if (s < 0.5) {
-            hue = mixVivid(cA, cB, s / 0.5);
-        } else {
-            hue = mixVivid(cB, cC, (s - 0.5) / 0.5);
-        }
+        float w1 = fbm(b * 0.85 + drift * 0.85 + float2(3.1, 1.7), 3, 0.5);
+        float w2 = fbm(b * 0.85 - float2(drift.y, -drift.x) * 0.78 + float2(8.4, 5.2), 3, 0.5);
+        float2 q = b + (float2(w1, w2) - 0.5) * (1.15 + iMid * 0.36);
+
+        // Чистые цвета обложки + учёт светлого/тёмного контраста
+        float3 cA = lift(c1, 0.90);
+        float3 cB = lift(c2, 0.90);
+        float3 cC = mix(lift(c3, 0.90), c3, light * 0.82);
+
+        // Перетекающие вихревые зоны цветов c1, c2, c3 по всему экрану
+        float orbit1 = 0.5 + 0.5 * sin(q.x * 1.45 - q.y * 1.15 + t * 0.48 + (w1 - 0.5) * 2.4);
+        float orbit2 = 0.5 + 0.5 * cos(q.x * 1.25 + q.y * 1.55 - t * 0.41 + (w2 - 0.5) * 2.4);
+        float3 cloudHue = mixVivid(cA, cB, smoothstep(0.18, 0.82, orbit1));
+        float3 vividHue = mixVivid(cloudHue, cC, smoothstep(0.28, 0.86, orbit2) * (0.48 + 0.38 * dark));
 
         float wisp = 0.0;
         float mass = 0.0;
-        float v = 0.0;
+        float vDeep = 0.0;
+        float vNear = 0.0;
         float halo = 0.0;
+
         if (bottomFade > 0.03) {
-            // Дымка-туманность
-            float cn = wfbm(q * 1.6 + drift, lite ? 4 : 5, 0.55, 0.5);
-            wisp = pow(clamp(1.0 - abs(cn * 2.0 - 1.0), 0.0, 1.0), 2.2);
-            mass = smoothstep(0.35, 0.70, fbm(q * 0.9 + drift, 4, 0.5));
+            // Объёмные облака туманности
+            float cn = wfbm(q * 1.35 + drift * 0.75, lite ? 3 : 4, 0.54, 0.42);
+            wisp = pow(clamp(1.0 - abs(cn * 2.0 - 1.0), 0.0, 1.0), 1.65);
+            mass = smoothstep(0.28, 0.76, fbm(q * 0.78 + drift * 0.65, 4, 0.52));
 
-            // Жилы-молнии: крупные длинные + мелкие рваные
-            for (int k = 0; k < 2; k++) {
-                if (k == 1 && lite) break;
-                float kk = float(k);
-                float f = (k == 0) ? 0.8 : 2.0;
-                float wt = (k == 0) ? 1.0 : 0.6;
-                float wp = (k == 0) ? 0.5 : 1.2;
-                float n = wfbm(q * f * 1.5 + drift * (1.0 + kk) + float2(5.0 * kk, -5.0 * kk),
-                               lite ? 4 : 5, 0.58, wp);
-                float d = abs(n - 0.5);
-                v += clamp(0.0026 / (d + 0.0018), 0.0, 2.6) * wt;
-                halo += exp(-d * 9.0) * wt * 0.3;
-            }
+            // Импульс энергии, исходящий от обложки трека
+            float radialPulse = 0.72 + 0.28 * sin(coverDist * 5.2 - t * 2.15 + w1 * 2.6);
+
+            // Слой 1 (глубокие плавные энергетические русла внутри туманности)
+            float2 qDeep = q * 1.05 + drift * 0.95 + float2(4.2, -2.7);
+            float n0 = wfbm(qDeep, lite ? 3 : 4, 0.54, 0.46);
+            float d0 = abs(n0 - 0.5);
+            float life0 = smoothstep(0.12, 0.88, 0.5 + 0.5 * sin(q.x * 1.3 + q.y * 1.1 - t * 0.95 + w2 * 3.0));
+            vDeep = clamp(0.0048 / (d0 + 0.0038), 0.0, 1.85) * (0.45 + 0.55 * life0) * radialPulse;
+            halo += exp(-d0 * 7.2) * 0.42 * (0.55 + 0.45 * life0);
+
+            // Слой 2 (передний объёмный слой ветвящихся плазменных молний с мягким жизненным циклом)
+            float2 qNear = q * (lite ? 1.55 : 1.75) - drift * 1.25 + float2(-6.1, 3.8);
+            float n1 = wfbm(qNear, lite ? 3 : 4, 0.56, 0.64);
+            float d1 = abs(n1 - 0.5);
+            float life1 = smoothstep(0.18, 0.92, 0.5 + 0.5 * cos(q.x * 1.9 - q.y * 1.6 + t * 1.25 + w1 * 3.4));
+            vNear = clamp(0.0036 / (d1 + 0.0030), 0.0, 2.15) * (0.35 + 0.65 * life1) * radialPulse;
+            halo += exp(-d1 * 8.8) * 0.34 * (0.45 + 0.55 * life1);
         }
-        float bm = 0.75 + iBass * 0.4 + iAccent * 0.5;
 
-        float3 neb = float3(0.003, 0.002, 0.010)
-            + pow(hue, float3(1.3)) * (wisp * (0.14 + 0.45 * mass) * (1.0 - 0.3 * light));
-        neb += pow(hue, float3(1.2)) * (halo * (0.15 + 0.85 * mass) * 0.28);
-        neb += (hue * 0.85 + cCore * 0.35) * (v * bm * (0.45 + 0.55 * mass) * 1.35);
-        neb += float3(1.0) * (clamp(v - 1.2, 0.0, 2.0) * 0.25);
+        // На светлых обложках глубокий c3 дополнительно вырезает тёмные космические разломы
+        float darkRift = 1.0 - light * 0.56 * smoothstep(0.32, 0.85, orbit2);
+        float bm = 0.72 + iBass * 0.42 + iAccent * 0.55;
 
-        // Слабое гало вокруг обложки (пульсирует в такт)
-        float2 pc = float2((uv.x - 0.5) * aspect, uv.y - 0.225);
-        float aura = exp(-length(pc) * (2.3 - iBass * 0.32));
-        neb += hue * (aura * (0.04 + iBass * 0.07 + iAccent * 0.09) * (1.0 - 0.22 * light));
+        // Глубокий чистый космос + сочная объёмная туманность без серой дымки
+        float3 spaceVoid = float3(0.004, 0.003, 0.014);
+        float cloudStrength = (0.16 + 0.78 * mass + 0.40 * wisp) * darkRift;
+        float3 neb = spaceVoid + vividHue * (cloudStrength * 0.80);
 
-        // Звёзды
-        float2 g = float2(uv.x * aspect * 38.0, uv.y * 38.0);
+        // Тёмный контрастный штрих c3 в просветах для светлых обложек / светлый неон для тёмных
+        neb += cC * (light * 0.22 * smoothstep(0.45, 0.90, orbit2) * (1.0 - mass * 0.6));
+
+        // Мягкое свечение плазменного ореола и цветные молнии с живым ядром
+        float3 boltTint = mixVivid(vividHue, cC, 0.30 + 0.25 * dark);
+        neb += boltTint * (halo * (0.35 + 0.65 * mass) * 0.46);
+
+        float3 deepCoreTint = mixVivid(boltTint, cCore, 0.30);
+        float3 nearCoreTint = mixVivid(boltTint, cCore, 0.52);
+        neb += deepCoreTint * (vDeep * bm * (0.48 + 0.52 * mass) * 0.52);
+        neb += nearCoreTint * (vNear * bm * (0.42 + 0.58 * mass) * 0.62);
+
+        // Энергетическое гало, расходящееся от обложки трека
+        float aura = exp(-coverDist * (2.15 - iBass * 0.34));
+        neb += mixVivid(cA, cB, 0.5 + 0.5 * sin(t * 0.75)) * (aura * (0.18 + iBass * 0.14 + iAccent * 0.18) * (1.0 - 0.22 * light));
+
+        // Дрейфующие светящиеся космические частицы
+        float2 starFlow = float2(flowVec.x * 2.6, flowVec.y * 2.6);
+        float2 g = float2(uv.x * aspect * 30.0, uv.y * 30.0) + starFlow;
         float h = hash21(floor(g));
         float2 f2 = fract(g) - 0.5;
-        float star = step(0.965, h) * exp(-dot(f2, f2) * 90.0)
-            * (0.5 + 0.5 * sin(t * 2.0 + h * 50.0)) * (0.7 + iHigh * 1.2);
-        neb += cCore * (star * 0.9);
+        float star = step(0.958, h) * exp(-dot(f2, f2) * 76.0)
+            * (0.45 + 0.55 * sin(t * 2.6 + h * 48.0)) * (0.65 + iHigh * 1.15);
+        neb += mixVivid(vividHue, cCore, 0.65) * (star * 0.72);
 
-        neb = float3(1.0) - exp(-neb * 1.9);
+        // Чистота и глубина оттенков без выцветания в пастельную кашу (никакого exp-обесцвечивания)
+        float luma = dot(neb, float3(0.299, 0.587, 0.114));
+        neb = max(mix(float3(luma), neb, 1.32), float3(0.0));
+        float minChan = min(min(neb.r, neb.g), neb.b);
+        float maxChan = max(max(neb.r, neb.g), neb.b);
+        neb = max(neb - float3(minChan * 0.22 * (1.0 - maxChan * 0.55)), float3(0.0));
 
+        float peak = max(max(neb.r, neb.g), neb.b);
+        if (peak > 0.94) {
+            float softPeak = 0.94 + (peak - 0.94) / (1.0 + (peak - 0.94) * 2.4);
+            neb *= softPeak / peak;
+        }
+
+        // Лёгкая защита читаемости верхнего статус-бара и названия трека
         float guardFloor = mix(0.90, 0.78, light);
         float statusGuard = guardFloor + (1.0 - guardFloor) * smoothstep(0.015, 0.095, uv.y);
         float titleGuard = (guardFloor + 0.04) + (0.96 - guardFloor) * smoothstep(0.015, 0.095, abs(uv.y - 0.41));
-        float accentPulse = 1.0 + iAccent * 0.12 + iHigh * 0.05;
+        float accentPulse = 1.0 + iAccent * 0.16 + iHigh * 0.06;
 
         float3 finalRgb = neb * (statusGuard * titleGuard * bottomFade * iIntensity * accentPulse);
+        finalRgb = max(finalRgb, spaceVoid * bottomFade);
         return half4(clamp(finalRgb, 0.0, 1.0), 1.0);
     }
 """
