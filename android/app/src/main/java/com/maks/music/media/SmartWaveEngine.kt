@@ -473,6 +473,363 @@ class SmartWaveEngine(
         return score
     }
 
+    /**
+     * Мгновенная (~1-2 мс, без SQLite и блокировки UI) подборка похожих треков
+     * для очереди сразу после запуска конкретного запрошенного трека.
+     */
+    fun buildQuickSimilarTracks(
+        seedTrack: LocalTrack,
+        allTracks: List<LocalTrack>,
+        limit: Int = 24,
+        excludeTrackIds: Set<String> = emptySet(),
+        languageFilter: String? = null,
+        cachedBlacklistedTracks: Set<String> = emptySet(),
+        cachedBlacklistedArtists: Set<String> = emptySet(),
+    ): List<LocalTrack> {
+        if (allTracks.isEmpty() || limit <= 0) return emptyList()
+        return selectSimilarTracks(
+            seedTrack = seedTrack,
+            allTracks = allTracks,
+            limit = limit,
+            excludeTrackIds = excludeTrackIds,
+            languageFilter = languageFilter,
+            blacklistedTracks = cachedBlacklistedTracks,
+            blacklistedArtists = cachedBlacklistedArtists,
+            tasteMap = tasteMapEngine.peekCached(),
+            artistWeights = emptyMap(),
+            trackStats = emptyMap(),
+            likedIds = emptySet(),
+            likedKeys = emptySet(),
+        )
+    }
+
+    /**
+     * Полная рекомендательная подборка похожих треков (с учётом жанров, соседей жанра,
+     * графа похожих артистов, языка, настроения и истории вкуса) для воспроизведения следом за треком.
+     */
+    fun buildSimilarTracksQueue(
+        seedTrack: LocalTrack,
+        allTracks: List<LocalTrack>,
+        size: Int = 28,
+        excludeTrackIds: Set<String> = emptySet(),
+        languageFilter: String? = null,
+        cachedBlacklistedTracks: Set<String>? = null,
+        cachedBlacklistedArtists: Set<String>? = null,
+    ): List<LocalTrack> {
+        if (allTracks.isEmpty() || size <= 0) return emptyList()
+        val blacklistedTracks = cachedBlacklistedTracks
+            ?: runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
+        val blacklistedArtists = cachedBlacklistedArtists
+            ?: runCatching { memoryDb.getBlacklistedArtists() }.getOrDefault(emptySet())
+        val artistWeights = runCatching { memoryDb.getArtistWeights() }.getOrDefault(emptyMap())
+        val trackStats = runCatching { memoryDb.getTrackPlayStats() }.getOrDefault(emptyMap())
+        val likedIds = runCatching { memoryDb.getLikedTrackIds() }.getOrDefault(emptySet())
+        val likedKeys = runCatching { memoryDb.getLikedTrackKeys() }.getOrDefault(emptySet())
+        val tasteMap = runCatching { tasteMapEngine.getOrBuild(allTracks) }.getOrNull()
+
+        return selectSimilarTracks(
+            seedTrack = seedTrack,
+            allTracks = allTracks,
+            limit = size,
+            excludeTrackIds = excludeTrackIds,
+            languageFilter = languageFilter,
+            blacklistedTracks = blacklistedTracks,
+            blacklistedArtists = blacklistedArtists,
+            tasteMap = tasteMap,
+            artistWeights = artistWeights,
+            trackStats = trackStats,
+            likedIds = likedIds,
+            likedKeys = likedKeys,
+        )
+    }
+
+    private data class SimilarCandidate(
+        val track: LocalTrack,
+        val artistKey: String,
+        val albumKey: String,
+        val primaryBucket: String,
+        val isSameArtist: Boolean,
+        val baseSimilarity: Double,
+    )
+
+    private fun extractRawGenreTokens(rawGenre: String): Set<String> {
+        if (rawGenre.isBlank()) return emptySet()
+        return rawGenre.lowercase()
+            .replace('ё', 'е')
+            .split(',', ';', '/', '|', '&', '+', '-', '_')
+            .map { it.trim() }
+            .filter { it.length >= 3 }
+            .toSet()
+    }
+
+    private fun detectMoodFlags(track: LocalTrack): Triple<Boolean, Boolean, Boolean> {
+        val energetic = matchesMood(track, WaveMood.ENERGETIC, hasExplicitGenre = true)
+        val calm = matchesMood(track, WaveMood.CALM, hasExplicitGenre = true)
+        val heavy = matchesMood(track, WaveMood.HEAVY, hasExplicitGenre = true)
+        return Triple(energetic, calm, heavy)
+    }
+
+    private fun selectSimilarTracks(
+        seedTrack: LocalTrack,
+        allTracks: List<LocalTrack>,
+        limit: Int,
+        excludeTrackIds: Set<String>,
+        languageFilter: String?,
+        blacklistedTracks: Set<String>,
+        blacklistedArtists: Set<String>,
+        tasteMap: TasteMapEngine.TasteMap?,
+        artistWeights: Map<String, Double>,
+        trackStats: Map<String, Pair<Int, Long>>,
+        likedIds: Set<String>,
+        likedKeys: Set<String>,
+    ): List<LocalTrack> {
+        val excludedKeys = HashSet<String>()
+        MusicMemoryDb.trackKey(seedTrack.artist, seedTrack.title).takeIf { it.isNotEmpty() }?.let {
+            excludedKeys += it
+        }
+        for (t in allTracks) {
+            if (t.id in excludeTrackIds) {
+                MusicMemoryDb.trackKey(t.artist, t.title).takeIf { it.isNotEmpty() }?.let {
+                    excludedKeys += it
+                }
+            }
+        }
+
+        val deduped = LinkedHashMap<String, LocalTrack>(allTracks.size)
+        for (t in allTracks) {
+            if (t.id == seedTrack.id || t.id in excludeTrackIds) continue
+            if (t.id in blacklistedTracks) continue
+            val aKey = t.artist.trim().lowercase()
+            if (aKey.isNotEmpty() && aKey in blacklistedArtists) continue
+            if (languageFilter == "russian" && !t.isRussian) continue
+            if (languageFilter == "not-russian" && t.isRussian) continue
+
+            val tKey = MusicMemoryDb.trackKey(t.artist, t.title).ifEmpty { "id::${t.id}" }
+            if (tKey in excludedKeys) continue
+
+            val existing = deduped[tKey]
+            if (existing == null || (existing.genre.isBlank() && t.genre.isNotBlank())) {
+                deduped[tKey] = t
+            }
+        }
+        if (deduped.isEmpty()) return emptyList()
+
+        val seedArtistKey = seedTrack.artist.trim().lowercase()
+        val seedAlbumKey = seedTrack.album.trim().lowercase()
+        val seedBuckets = GenreSimilarity.resolveAllBuckets(seedTrack.genre).ifEmpty {
+            listOfNotNull(GenreSimilarity.resolveBucket("${seedTrack.genre} ${seedTrack.album}"))
+        }
+        val seedPrimary = seedBuckets.firstOrNull()?.canonical.orEmpty()
+        val seedCanonicals = seedBuckets.map { it.canonical }.toSet()
+        val seedNeighbors = seedBuckets.flatMap { it.neighbors }.toSet()
+        val seedRawTokens = extractRawGenreTokens(seedTrack.genre)
+        val seedRelatedArtists = seedArtistKey
+            .takeIf { it.isNotEmpty() }
+            ?.let { tasteMap?.relatedArtists?.get(it) }
+            .orEmpty()
+        val (seedEnergetic, seedCalm, seedHeavy) = detectMoodFlags(seedTrack)
+        val nowMs = System.currentTimeMillis()
+
+        val remaining = ArrayList<SimilarCandidate>(deduped.size)
+        for (cand in deduped.values) {
+            val candArtistKey = cand.artist.trim().lowercase()
+            val candAlbumKey = cand.album.trim().lowercase()
+            val candBuckets = GenreSimilarity.resolveAllBuckets(cand.genre)
+            val candPrimary = candBuckets.firstOrNull()?.canonical.orEmpty()
+            val candCanonicals = candBuckets.map { it.canonical }.toSet()
+            val candRawTokens = extractRawGenreTokens(cand.genre)
+
+            val isSameArtist = seedArtistKey.isNotEmpty() && candArtistKey.isNotEmpty() && (
+                candArtistKey == seedArtistKey ||
+                    (seedArtistKey.length >= 4 && candArtistKey.length >= 4 &&
+                        (candArtistKey.contains(seedArtistKey) || seedArtistKey.contains(candArtistKey)))
+                )
+
+            var score = when {
+                seedCanonicals.isNotEmpty() && candCanonicals.isNotEmpty() -> when {
+                    candPrimary == seedPrimary -> 12.0
+                    candCanonicals.any { it in seedCanonicals } -> 9.0
+                    candPrimary in seedNeighbors || candCanonicals.any { it in seedNeighbors } -> 6.0
+                    else -> 0.25
+                }
+                seedRawTokens.isNotEmpty() && candRawTokens.any { it in seedRawTokens } -> 8.0
+                seedCanonicals.isEmpty() || candCanonicals.isEmpty() -> 1.8
+                else -> 0.45
+            }
+
+            if (isSameArtist) {
+                score += 7.5
+            }
+            val relatedLink = seedRelatedArtists[candArtistKey] ?: 0.0
+            if (relatedLink > 0.0) {
+                score += 7.5 * relatedLink
+            }
+            if (!isSameArtist && seedAlbumKey.isNotEmpty() && candAlbumKey == seedAlbumKey) {
+                score += 4.5
+            }
+
+            if (languageFilter == null) {
+                val instrumentalSeed = seedPrimary in setOf("ambient", "electronic", "jazz")
+                score *= when {
+                    cand.isRussian == seedTrack.isRussian -> 1.45
+                    instrumentalSeed -> 0.90
+                    else -> 0.72
+                }
+            }
+
+            val (candEnergetic, candCalm, candHeavy) = detectMoodFlags(cand)
+            if (seedHeavy && candHeavy) {
+                score *= 1.30
+            } else if (seedHeavy && candCalm && !candHeavy && !candEnergetic) {
+                score *= 0.42
+            } else if (seedCalm && candCalm && !candHeavy) {
+                score *= 1.28
+            } else if (seedCalm && candHeavy && !candCalm) {
+                score *= 0.45
+            } else if (seedEnergetic && candEnergetic) {
+                score *= 1.15
+            }
+
+            val isLiked = isTrackLiked(cand, likedIds, likedKeys)
+            if (isLiked) score *= 1.22
+
+            val bayesianArtist = tasteMap?.artistBayesianAffinity?.get(candArtistKey) ?: 1.0
+            val w = artistWeights[candArtistKey] ?: 0.0
+            score *= (0.94 + w * 0.04).coerceIn(0.78, 1.26)
+            score *= bayesianArtist.coerceIn(0.80, 1.28)
+
+            val tKey = MusicMemoryDb.trackKey(cand.artist, cand.title)
+            val affinity = tasteMap?.trackAffinities?.get(cand.id) ?: tasteMap?.trackAffinities?.get(tKey)
+            if (affinity?.isFatigued == true) {
+                score *= 0.55
+            }
+
+            val lastPlayed = resolveTrackStat(cand, trackStats)?.second ?: 0L
+            if (lastPlayed > 0L) {
+                val hoursAgo = ((nowMs - lastPlayed).coerceAtLeast(0L)) / 3_600_000.0
+                if (hoursAgo < 2.0) score *= 0.55
+            }
+
+            if (candArtistKey.isNotEmpty()) {
+                sessionArtistPenalty[candArtistKey]?.let { score *= it }
+                sessionArtistBoost[candArtistKey]?.let { score *= it.coerceAtMost(1.35) }
+            }
+            if (candPrimary.isNotEmpty() && candPrimary != seedPrimary) {
+                sessionGenrePenalty[candPrimary]?.let { score *= it }
+            }
+
+            remaining += SimilarCandidate(
+                track = cand,
+                artistKey = candArtistKey,
+                albumKey = candAlbumKey,
+                primaryBucket = candPrimary,
+                isSameArtist = isSameArtist,
+                baseSimilarity = score.coerceAtLeast(0.05),
+            )
+        }
+
+        val result = ArrayList<LocalTrack>(limit.coerceAtMost(remaining.size))
+        val recentArtists = ArrayDeque<String>()
+        val recentAlbums = ArrayDeque<String>()
+        if (seedArtistKey.isNotEmpty()) recentArtists.addLast(seedArtistKey)
+        if (seedAlbumKey.isNotEmpty()) recentAlbums.addLast(seedAlbumKey)
+
+        var sameSeedArtistPicked = 0
+        var prevArtistNeighbors: Map<String, Double> = seedRelatedArtists
+
+        while (result.size < limit && remaining.isNotEmpty()) {
+            val hasOtherArtistsLeft = remaining.any { !it.isSameArtist }
+            val adjustedScores = DoubleArray(remaining.size)
+            var bestScore = 0.0
+
+            for (i in remaining.indices) {
+                val c = remaining[i]
+                var s = c.baseSimilarity
+
+                if (c.isSameArtist && sameSeedArtistPicked >= 3 && hasOtherArtistsLeft) {
+                    s *= 0.05
+                }
+
+                if (c.artistKey.isNotEmpty() && c.artistKey in recentArtists) {
+                    val distFromEnd = recentArtists.reversed().indexOf(c.artistKey)
+                    s *= when (distFromEnd) {
+                        0 -> 0.06
+                        1 -> 0.18
+                        2 -> 0.42
+                        3 -> 0.68
+                        else -> 0.85
+                    }
+                }
+
+                if (c.albumKey.isNotEmpty() && c.albumKey in recentAlbums) {
+                    val albDist = recentAlbums.reversed().indexOf(c.albumKey)
+                    if (albDist <= 1) s *= 0.50 else s *= 0.78
+                }
+
+                if (c.artistKey.isNotEmpty() && prevArtistNeighbors.isNotEmpty()) {
+                    val link = prevArtistNeighbors[c.artistKey] ?: 0.0
+                    if (link > 0.0) s *= (1.0 + link * 0.25)
+                }
+
+                val jitter = 0.92 + random.nextDouble() * 0.16
+                s *= jitter
+                adjustedScores[i] = s
+                if (s > bestScore) bestScore = s
+            }
+
+            // Выбираем только среди сильнейших кандидатов (не ниже 60% от лидера),
+            // чтобы нерелевантные жанры никогда не вытеснили похожие треки.
+            val threshold = bestScore * 0.60
+            var topSum = 0.0
+            val topIndices = ArrayList<Int>(6)
+            for (i in adjustedScores.indices) {
+                if (adjustedScores[i] >= threshold) {
+                    topIndices += i
+                    topSum += adjustedScores[i]
+                }
+            }
+
+            val pickedIdx = if (topIndices.size <= 1 || topSum <= 0.0) {
+                adjustedScores.indices.maxByOrNull { adjustedScores[it] } ?: 0
+            } else {
+                var r = random.nextDouble() * topSum
+                var chosen = topIndices.last()
+                for (idx in topIndices) {
+                    r -= adjustedScores[idx]
+                    if (r <= 0.0) {
+                        chosen = idx
+                        break
+                    }
+                }
+                chosen
+            }
+
+            val picked = remaining[pickedIdx]
+            result += picked.track
+            if (picked.isSameArtist) sameSeedArtistPicked++
+
+            val lastIdx = remaining.lastIndex
+            if (pickedIdx != lastIdx) {
+                remaining[pickedIdx] = remaining[lastIdx]
+            }
+            remaining.removeAt(lastIdx)
+
+            if (picked.artistKey.isNotEmpty()) {
+                recentArtists.addLast(picked.artistKey)
+                while (recentArtists.size > 5) recentArtists.removeFirst()
+                prevArtistNeighbors = tasteMap?.relatedArtists?.get(picked.artistKey).orEmpty()
+            } else {
+                prevArtistNeighbors = emptyMap()
+            }
+            if (picked.albumKey.isNotEmpty()) {
+                recentAlbums.addLast(picked.albumKey)
+                while (recentAlbums.size > 3) recentAlbums.removeFirst()
+            }
+        }
+
+        return result
+    }
+
     private fun prepareCandidate(
         track: LocalTrack,
         settings: WaveSettings,

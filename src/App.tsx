@@ -25,6 +25,7 @@ import {
   BUNDLED_GENRE_ALIAS_COUNT,
   DEMO_LOCAL_LIBRARY,
   LocalTrackItem,
+  buildSimilarTracksQueue,
   genreDisplayLabel,
   matchGenreTracks,
   matchMoodTracks,
@@ -443,7 +444,18 @@ export function App() {
                 t.artist.toLowerCase().includes(res.entityValue!.toLowerCase()),
             );
             if (matched.length > 0) {
-              startQueue(matched, res.entityValue);
+              const tail =
+                matched.length < 6
+                  ? buildSimilarTracksQueue(matched[0], library, {
+                      excludeIds: new Set(matched.map((t) => t.id)),
+                      blacklistedIds,
+                      blacklistedArtists,
+                      likedIds,
+                      artistWeights,
+                      language: res.language,
+                    })
+                  : [];
+              startQueue([...matched, ...tail], res.entityValue);
               eventKey = 'PLAY_ARTIST';
               slots = { artist: res.entityValue };
             } else {
@@ -480,7 +492,15 @@ export function App() {
               (t) => !blacklistedIds.has(t.id),
             );
             if (matched.length > 0) {
-              startQueue(matched, matched[0].title);
+              const similarTail = buildSimilarTracksQueue(matched[0], library, {
+                excludeIds: new Set(matched.map((t) => t.id)),
+                blacklistedIds,
+                blacklistedArtists,
+                likedIds,
+                artistWeights,
+                language: res.language,
+              });
+              startQueue([...matched, ...similarTail], matched[0].title);
               eventKey = res.entityType === 'track' ? 'PLAY_TRACK' : 'PLAY_SEARCH_FOUND';
               slots = { artist: matched[0].artist, title: matched[0].title };
             } else {
@@ -608,7 +628,14 @@ export function App() {
             (t) => !blacklistedIds.has(t.id),
           );
           if (matched.length > 0) {
-            startQueue(matched, matched[0].title);
+            const similarTail = buildSimilarTracksQueue(matched[0], library, {
+              excludeIds: new Set(matched.map((t) => t.id)),
+              blacklistedIds,
+              blacklistedArtists,
+              likedIds,
+              artistWeights,
+            });
+            startQueue([...matched, ...similarTail], matched[0].title);
             eventKey = 'PLAY_SEARCH_FOUND';
             slots = { artist: matched[0].artist, title: matched[0].title };
           } else {
@@ -624,6 +651,8 @@ export function App() {
     [
       library,
       blacklistedIds,
+      blacklistedArtists,
+      artistWeights,
       likedIds,
       currentTrack,
       volumePct,
@@ -1682,7 +1711,19 @@ export function App() {
                     <div
                       key={track.id}
                       onClick={() => {
-                        startQueue(filteredLibrary, libraryFilter === 'liked' ? 'Мои лайки' : 'Медиатека', idx);
+                        if (libraryFilter !== 'liked' && filteredLibrary.length <= 3 && library.length > filteredLibrary.length) {
+                          const head = [track, ...filteredLibrary.filter((t) => t.id !== track.id)];
+                          const similarTail = buildSimilarTracksQueue(track, library, {
+                            excludeIds: new Set(head.map((t) => t.id)),
+                            blacklistedIds,
+                            blacklistedArtists,
+                            likedIds,
+                            artistWeights,
+                          });
+                          startQueue([...head, ...similarTail], track.title, 0);
+                        } else {
+                          startQueue(filteredLibrary, libraryFilter === 'liked' ? 'Мои лайки' : 'Медиатека', idx);
+                        }
                         setActiveTab('player');
                       }}
                       className="flex items-center gap-3 py-3 px-2 rounded-xl hover:bg-white/[0.03] transition-colors cursor-pointer"

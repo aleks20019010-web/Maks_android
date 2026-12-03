@@ -135,6 +135,8 @@ class LocalMusicController(
 
     @Volatile
     private var consecutivePlaybackErrors: Int = 0
+    @Volatile
+    private var similarQueueSessionSeq: Long = 0L
     private var yandexSyncJob: Job? = null
     private var trackMetaJob: Job? = null
 
@@ -725,6 +727,7 @@ class LocalMusicController(
         }
 
         // Мгновенно обновляем состояние UI на главном потоке (< 1 мс), чтобы анимации и 3D-колесо не зависали ни на кадр
+        similarQueueSessionSeq++
         waveEngine.resetSessionFeedback()
         waveEngine.coordinator.startNewWave(settings)
         currentWaveSettings = settings
@@ -843,7 +846,18 @@ class LocalMusicController(
             if (list.isEmpty()) return false
             isWaveMode = false
             yandexBridge.resetWaveSession()
-            startQueue(list, artist)
+            if (list.size < 8 && cached.size > list.size) {
+                enqueueWithSimilarTracks(
+                    exactMatches = list,
+                    pool = cached,
+                    modeLabel = artist,
+                    language = null,
+                    pinFirstTrack = false,
+                )
+            } else {
+                similarQueueSessionSeq++
+                startQueue(list, artist)
+            }
             return true
         }
         if (hasCompletedInitialScan) return false
@@ -857,7 +871,18 @@ class LocalMusicController(
                 withContext(Dispatchers.Main) {
                     isWaveMode = false
                     yandexBridge.resetWaveSession()
-                    startQueue(list, artist)
+                    if (list.size < 8 && pool.size > list.size) {
+                        enqueueWithSimilarTracks(
+                            exactMatches = list,
+                            pool = pool,
+                            modeLabel = artist,
+                            language = null,
+                            pinFirstTrack = false,
+                        )
+                    } else {
+                        similarQueueSessionSeq++
+                        startQueue(list, artist)
+                    }
                 }
             }
         }
@@ -877,6 +902,7 @@ class LocalMusicController(
             languageFilter = effectiveLang,
             genreFilter = cleanGenre,
         )
+        similarQueueSessionSeq++
         isWaveMode = false
         yandexBridge.resetWaveSession()
         val label = "Жанр · ${com.maks.music.core.router.MusicRouter.genreDisplayLabel(genre, language).replaceFirstChar { it.uppercase() }}"
@@ -918,6 +944,7 @@ class LocalMusicController(
         if (matched.isEmpty() && !waveEngine.hasAnyLocalMatchFast(cached, moodSettings, cachedBlacklistedTrackIds, cachedBlacklistedArtists)) {
             return false
         }
+        similarQueueSessionSeq++
         isWaveMode = false
         yandexBridge.resetWaveSession()
 
@@ -949,11 +976,142 @@ class LocalMusicController(
         if (list.isEmpty()) return null
         isWaveMode = false
         yandexBridge.resetWaveSession()
-        startQueue(list, "Поиск · $query")
+        enqueueWithSimilarTracks(
+            exactMatches = list,
+            pool = cached,
+            modeLabel = "Поиск · $query",
+            language = language,
+            pinFirstTrack = true,
+        )
         return list.first()
     }
 
+    private fun enqueueWithSimilarTracks(
+        exactMatches: List<LocalTrack>,
+        pool: List<LocalTrack>,
+        modeLabel: String,
+        language: String?,
+        pinFirstTrack: Boolean,
+    ) {
+        val seed = exactMatches.first()
+        val exactIds = exactMatches.map { it.id }.toSet()
+        val quickSimilar = waveEngine.buildQuickSimilarTracks(
+            seedTrack = seed,
+            allTracks = pool,
+            limit = 24,
+            excludeTrackIds = exactIds,
+            languageFilter = language,
+            cachedBlacklistedTracks = cachedBlacklistedTrackIds,
+            cachedBlacklistedArtists = cachedBlacklistedArtists,
+        )
+        val initialQueue = exactMatches + quickSimilar
+        val sessionId = ++similarQueueSessionSeq
+        startQueue(initialQueue, modeLabel, pinFirstTrack = pinFirstTrack)
+
+        waveBuildJob?.cancel()
+        waveBuildJob = scope.launch(Dispatchers.IO) {
+            val fullPool = scanner.allTracks().ifEmpty { pool }
+            val blacklistedIds = runCatching { memoryDb.getBlacklistedTrackIds() }
+                .getOrDefault(cachedBlacklistedTrackIds)
+            val blacklistedArtists = runCatching { memoryDb.getBlacklistedArtists() }
+                .getOrDefault(cachedBlacklistedArtists)
+
+            val refinedSimilar = runCatching {
+                waveEngine.buildSimilarTracksQueue(
+                    seedTrack = seed,
+                    allTracks = fullPool,
+                    size = 28,
+                    excludeTrackIds = exactIds,
+                    languageFilter = language,
+                    cachedBlacklistedTracks = blacklistedIds,
+                    cachedBlacklistedArtists = blacklistedArtists,
+                )
+            }.getOrDefault(quickSimilar)
+
+            withContext(Dispatchers.Main) {
+                if (isWaveMode || similarQueueSessionSeq != sessionId) return@withContext
+                if (refinedSimilar.isNotEmpty()) {
+                    val keepCount = (currentIndex + 1).coerceAtLeast(exactMatches.size).coerceAtMost(queue.size)
+                    val head = queue.take(keepCount)
+                    val headIds = head.map { it.id }.toSet()
+                    val headKeys = head.map { MusicMemoryDb.trackKey(it.artist, it.title) }.toSet()
+                    val tailFiltered = refinedSimilar.filter { cand ->
+                        cand.id !in headIds && MusicMemoryDb.trackKey(cand.artist, cand.title) !in headKeys
+                    }
+                    val merged = head + tailFiltered
+                    originalQueue = merged
+                    queue = if (_uiState.value.isShuffle && keepCount < merged.size) {
+                        head + tailFiltered.shuffled()
+                    } else {
+                        merged
+                    }
+                    _uiState.update { it.copy(queue = queue) }
+                }
+            }
+
+            if (refinedSimilar.size < 10 && yandexClient.isConfigured() && !yandexClient.isTemporarilyDown()) {
+                val yaTrackId = resolveYandexTrackId(seed)
+                val fallbackGenre = seed.genre.ifBlank { null }
+                val stationId = if (!yaTrackId.isNullOrBlank()) {
+                    "track:$yaTrackId"
+                } else {
+                    GenreSimilarity.yandexStationChain(
+                        targetGenreRaw = fallbackGenre,
+                        languageFilter = language ?: if (seed.isRussian) "russian" else null,
+                    ).firstOrNull() ?: "user:onyourwave"
+                }
+                val radioSettings = WaveSettings(
+                    character = WaveCharacter.ALL,
+                    mood = WaveMood.ANY,
+                    languageFilter = language,
+                    genreFilter = if (yaTrackId.isNullOrBlank()) fallbackGenre else null,
+                )
+                repeat(5) {
+                    if (isWaveMode || similarQueueSessionSeq != sessionId) return@launch
+                    val extra = runCatching {
+                        yandexBridge.fetchNextWaveTrack(
+                            defaultStationId = stationId,
+                            languageFilter = language,
+                            genreFilter = radioSettings.genreFilter,
+                            settings = radioSettings,
+                            localTracks = fullPool,
+                            blacklistedIds = blacklistedIds,
+                        )
+                    }.getOrNull() ?: return@repeat
+
+                    withContext(Dispatchers.Main) {
+                        if (isWaveMode || similarQueueSessionSeq != sessionId) return@withContext
+                        val curIds = queue.map { it.id }.toSet()
+                        val curKeys = queue.map { MusicMemoryDb.trackKey(it.artist, it.title) }.toSet()
+                        val extraKey = MusicMemoryDb.trackKey(extra.artist, extra.title)
+                        if (extra.id !in curIds && extraKey !in curKeys) {
+                            val updated = queue + extra
+                            queue = updated
+                            originalQueue = updated
+                            _uiState.update { it.copy(queue = queue) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun resolveYandexTrackId(track: LocalTrack): String? {
+        if (track.id.startsWith("ya_")) {
+            val raw = track.id.removePrefix("ya_")
+            if (raw.isNotBlank() && raw.all { it.isDigit() }) return raw
+        }
+        val bracketId = Regex("""\[(\d+)]""").find(track.displayName)?.groupValues?.getOrNull(1)
+        if (!bracketId.isNullOrBlank()) return bracketId
+        val q = listOf(track.artist, track.title).filter { it.isNotBlank() }.joinToString(" ")
+        if (q.isBlank()) return null
+        return runCatching {
+            yandexClient.searchTracks(q, limit = 1).firstOrNull()?.id
+        }.getOrNull()
+    }
+
     fun playFavoritesShuffled(): Boolean {
+        similarQueueSessionSeq++
         isWaveMode = false
         yandexBridge.resetWaveSession()
 
@@ -1028,6 +1186,7 @@ class LocalMusicController(
     fun isTrackBlacklisted(trackId: String): Boolean = trackId in cachedBlacklistedTrackIds
 
     fun playLikedEntry(entry: MusicMemoryDb.LikedSeedEntry): Boolean {
+        similarQueueSessionSeq++
         isWaveMode = false
         yandexBridge.resetWaveSession()
 
@@ -1109,16 +1268,37 @@ class LocalMusicController(
 
     fun playFromLibrary(tracks: List<LocalTrack>, startIndex: Int, label: String = "Медиатека") {
         if (tracks.isEmpty()) return
+        similarQueueSessionSeq++
         val safeIdx = startIndex.coerceIn(0, tracks.lastIndex)
-        originalQueue = tracks
-        if (_uiState.value.isShuffle) {
+        val fullPool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+        val isFavoritesLabel = label == "Мне нравится" || label == "Мои лайки" || label == "Избранное"
+        val effectiveTracks = if (!isFavoritesLabel && tracks.size <= 3 && fullPool.size > tracks.size) {
             val chosen = tracks[safeIdx]
-            val rest = tracks.filterIndexed { i, _ -> i != safeIdx }.shuffled()
+            val restOfList = tracks.filterIndexed { idx, _ -> idx != safeIdx }
+            val reorderedHead = listOf(chosen) + restOfList
+            val similarTail = waveEngine.buildQuickSimilarTracks(
+                seedTrack = chosen,
+                allTracks = fullPool,
+                limit = 24,
+                excludeTrackIds = reorderedHead.map { it.id }.toSet(),
+                languageFilter = null,
+                cachedBlacklistedTracks = cachedBlacklistedTrackIds,
+                cachedBlacklistedArtists = cachedBlacklistedArtists,
+            )
+            reorderedHead + similarTail
+        } else {
+            tracks
+        }
+        val effectiveIdx = if (effectiveTracks !== tracks) 0 else safeIdx
+        originalQueue = effectiveTracks
+        if (_uiState.value.isShuffle) {
+            val chosen = effectiveTracks[effectiveIdx]
+            val rest = effectiveTracks.filterIndexed { i, _ -> i != effectiveIdx }.shuffled()
             queue = listOf(chosen) + rest
             currentIndex = 0
         } else {
-            queue = tracks
-            currentIndex = safeIdx
+            queue = effectiveTracks
+            currentIndex = effectiveIdx
         }
         _uiState.update {
             it.copy(
@@ -1308,6 +1488,7 @@ class LocalMusicController(
     }
 
     fun stop() {
+        similarQueueSessionSeq++
         waveBuildJob?.cancel()
         likedActionJob?.cancel()
         trackMetaJob?.cancel()
@@ -1502,9 +1683,22 @@ class LocalMusicController(
 
     fun currentTrack(): LocalTrack? = queue.getOrNull(currentIndex)
 
-    private fun startQueue(newQueue: List<LocalTrack>, modeLabel: String, useFadeIn: Boolean = false) {
+    private fun startQueue(
+        newQueue: List<LocalTrack>,
+        modeLabel: String,
+        useFadeIn: Boolean = false,
+        pinFirstTrack: Boolean = false,
+    ) {
         originalQueue = newQueue
-        queue = if (_uiState.value.isShuffle) newQueue.shuffled() else newQueue
+        queue = if (_uiState.value.isShuffle) {
+            if (pinFirstTrack && newQueue.size > 1) {
+                listOf(newQueue.first()) + newQueue.drop(1).shuffled()
+            } else {
+                newQueue.shuffled()
+            }
+        } else {
+            newQueue
+        }
         currentIndex = 0
         _uiState.update {
             it.copy(

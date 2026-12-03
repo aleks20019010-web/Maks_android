@@ -736,6 +736,235 @@ export function searchLibraryTracks(
   return scored.sort((a, b) => b.score - a.score).map((x) => x.track);
 }
 
+const SIMILAR_GENRE_BUCKETS: Array<{
+  canonical: string;
+  tokens: string[];
+  neighbors: string[];
+}> = [
+  {
+    canonical: 'metal',
+    tokens: ['metal', 'classicmetal', 'heavy', 'numetal', 'thrash', 'death', 'black', 'power', 'metalcore', 'hardcore', 'industrial', 'метал'],
+    neighbors: ['rock'],
+  },
+  {
+    canonical: 'rock',
+    tokens: ['rock', 'rusrock', 'punk', 'postpunk', 'postrock', 'alternative', 'grunge', 'folkrock', 'ska', 'рок'],
+    neighbors: ['metal', 'indie'],
+  },
+  {
+    canonical: 'indie',
+    tokens: ['indie', 'folk', 'acoustic', 'shoegaze', 'инди'],
+    neighbors: ['rock'],
+  },
+  {
+    canonical: 'electronic',
+    tokens: ['electronic', 'electronics', 'electro', 'edm', 'dance', 'house', 'techno', 'trance', 'dnb', 'dubstep', 'synthwave', 'phonk'],
+    neighbors: ['pop'],
+  },
+  {
+    canonical: 'pop',
+    tokens: ['pop', 'ruspop', 'rusestrada', 'estrada', 'disco', 'поп'],
+    neighbors: ['electronic'],
+  },
+  {
+    canonical: 'rap',
+    tokens: ['rap', 'rusrap', 'hip-hop', 'hip', 'trap', 'drill', 'рэп'],
+    neighbors: [],
+  },
+  {
+    canonical: 'jazz',
+    tokens: ['jazz', 'blues', 'lofi', 'джаз', 'блюз'],
+    neighbors: ['ambient'],
+  },
+  {
+    canonical: 'ambient',
+    tokens: ['classical', 'ambient', 'neoclassical', 'piano', 'instrumental', 'chill'],
+    neighbors: ['jazz'],
+  },
+  {
+    canonical: 'shanson',
+    tokens: ['shanson', 'chanson', 'шансон'],
+    neighbors: [],
+  },
+];
+
+function resolveGenreBucketsForSimilar(rawGenre: string): string[] {
+  const clean = rawGenre.toLowerCase().replace(/ё/g, 'е').trim();
+  if (!clean) return [];
+  const words = clean.split(/[\s,;/|&+_-]+/).filter(Boolean);
+  const found: string[] = [];
+  for (const word of words) {
+    for (const bucket of SIMILAR_GENRE_BUCKETS) {
+      if (bucket.tokens.includes(word) && !found.includes(bucket.canonical)) {
+        found.push(bucket.canonical);
+      }
+    }
+  }
+  return found;
+}
+
+export interface SimilarQueueOptions {
+  excludeIds?: Set<string>;
+  blacklistedIds?: Set<string>;
+  blacklistedArtists?: Set<string>;
+  likedIds?: Set<string>;
+  artistWeights?: Record<string, number>;
+  language?: 'russian' | 'not-russian';
+  limit?: number;
+}
+
+export function buildSimilarTracksQueue(
+  seedTrack: LocalTrackItem,
+  library: LocalTrackItem[],
+  options: SimilarQueueOptions = {},
+): LocalTrackItem[] {
+  const limit = options.limit ?? 24;
+  if (library.length === 0 || limit <= 0) return [];
+
+  const excludeIds = options.excludeIds ?? new Set<string>();
+  const blacklistedIds = options.blacklistedIds ?? new Set<string>();
+  const blacklistedArtists = options.blacklistedArtists ?? new Set<string>();
+  const likedIds = options.likedIds ?? new Set<string>();
+  const artistWeights = options.artistWeights ?? {};
+
+  const excludedKeys = new Set<string>([
+    `${seedTrack.artist.toLowerCase()}::${seedTrack.title.toLowerCase()}`,
+  ]);
+  for (const t of library) {
+    if (excludeIds.has(t.id)) {
+      excludedKeys.add(`${t.artist.toLowerCase()}::${t.title.toLowerCase()}`);
+    }
+  }
+
+  const deduped = new Map<string, LocalTrackItem>();
+  for (const t of library) {
+    if (t.id === seedTrack.id || excludeIds.has(t.id)) continue;
+    if (blacklistedIds.has(t.id)) continue;
+    const artistKey = t.artist.toLowerCase().trim();
+    if (artistKey && blacklistedArtists.has(artistKey)) continue;
+    if (options.language === 'russian' && !t.isRussian) continue;
+    if (options.language === 'not-russian' && t.isRussian) continue;
+    const tKey = `${artistKey}::${t.title.toLowerCase().trim()}`;
+    if (excludedKeys.has(tKey)) continue;
+    if (!deduped.has(tKey)) deduped.set(tKey, t);
+  }
+  if (deduped.size === 0) return [];
+
+  const seedArtist = seedTrack.artist.toLowerCase().trim();
+  const seedBuckets = resolveGenreBucketsForSimilar(seedTrack.genre);
+  const seedPrimary = seedBuckets[0] ?? '';
+  const seedNeighbors = new Set<string>();
+  for (const b of seedBuckets) {
+    const def = SIMILAR_GENRE_BUCKETS.find((x) => x.canonical === b);
+    def?.neighbors.forEach((n) => seedNeighbors.add(n));
+  }
+
+  interface Candidate {
+    track: LocalTrackItem;
+    artistKey: string;
+    isSameArtist: boolean;
+    baseScore: number;
+  }
+
+  const remaining: Candidate[] = [];
+  for (const cand of deduped.values()) {
+    const candArtist = cand.artist.toLowerCase().trim();
+    const candBuckets = resolveGenreBucketsForSimilar(cand.genre);
+    const candPrimary = candBuckets[0] ?? '';
+
+    const isSameArtist =
+      Boolean(seedArtist && candArtist) &&
+      (candArtist === seedArtist ||
+        (seedArtist.length >= 4 &&
+          candArtist.length >= 4 &&
+          (candArtist.includes(seedArtist) || seedArtist.includes(candArtist))));
+
+    let score = 1.8;
+    if (seedBuckets.length > 0 && candBuckets.length > 0) {
+      if (candPrimary === seedPrimary) {
+        score = 12.0;
+      } else if (candBuckets.some((b) => seedBuckets.includes(b))) {
+        score = 9.0;
+      } else if (seedNeighbors.has(candPrimary) || candBuckets.some((b) => seedNeighbors.has(b))) {
+        score = 6.0;
+      } else {
+        score = 0.25;
+      }
+    }
+
+    if (isSameArtist) score += 7.5;
+    if (seedTrack.album && cand.album && !isSameArtist && seedTrack.album.toLowerCase() === cand.album.toLowerCase()) {
+      score += 4.0;
+    }
+
+    if (!options.language) {
+      const instrumentalSeed = seedPrimary === 'ambient' || seedPrimary === 'electronic' || seedPrimary === 'jazz';
+      score *= cand.isRussian === seedTrack.isRussian ? 1.45 : instrumentalSeed ? 0.9 : 0.72;
+    }
+
+    if (seedTrack.synthMood && cand.synthMood) {
+      if (seedTrack.synthMood === cand.synthMood) {
+        score *= 1.28;
+      } else if (
+        (seedTrack.synthMood === 'rock' && cand.synthMood === 'calm') ||
+        (seedTrack.synthMood === 'calm' && (cand.synthMood === 'rock' || cand.synthMood === 'dark'))
+      ) {
+        score *= 0.45;
+      }
+    }
+
+    if (likedIds.has(cand.id)) score *= 1.22;
+    const w = artistWeights[candArtist] ?? 0;
+    score *= Math.max(0.78, Math.min(1.26, 1.0 + w * 0.06));
+
+    remaining.push({
+      track: cand,
+      artistKey: candArtist,
+      isSameArtist,
+      baseScore: Math.max(0.05, score),
+    });
+  }
+
+  const result: LocalTrackItem[] = [];
+  const recentArtists: string[] = seedArtist ? [seedArtist] : [];
+  let sameSeedArtistPicked = 0;
+
+  while (result.length < limit && remaining.length > 0) {
+    const hasOtherArtists = remaining.some((c) => !c.isSameArtist);
+    let bestIdx = 0;
+    let bestScore = -1;
+
+    for (let i = 0; i < remaining.length; i++) {
+      const c = remaining[i];
+      let s = c.baseScore;
+      if (c.isSameArtist && sameSeedArtistPicked >= 3 && hasOtherArtists) {
+        s *= 0.05;
+      }
+      if (c.artistKey) {
+        const revIdx = [...recentArtists].reverse().indexOf(c.artistKey);
+        if (revIdx === 0) s *= 0.08;
+        else if (revIdx === 1) s *= 0.22;
+        else if (revIdx === 2) s *= 0.48;
+      }
+      s *= 0.94 + Math.random() * 0.12;
+      if (s > bestScore) {
+        bestScore = s;
+        bestIdx = i;
+      }
+    }
+
+    const [picked] = remaining.splice(bestIdx, 1);
+    result.push(picked.track);
+    if (picked.isSameArtist) sameSeedArtistPicked++;
+    if (picked.artistKey) {
+      recentArtists.push(picked.artistKey);
+      if (recentArtists.length > 5) recentArtists.shift();
+    }
+  }
+
+  return result;
+}
+
 const DEFAULT_FALLBACKS: Record<string, string> = {
   WAKE: 'Слушаю',
   WAKE_SHORT: 'Да?',
