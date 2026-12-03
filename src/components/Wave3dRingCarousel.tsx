@@ -313,9 +313,7 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
   const dragStartRef = useRef<{
     x: number;
     startPos: number;
-    lastX: number;
-    lastTime: number;
-    velocity: number;
+    samples: Array<{ x: number; t: number }>;
   } | null>(null);
   const movedRef = useRef<boolean>(false);
   const rafRef = useRef<number | null>(null);
@@ -366,12 +364,11 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     stopInertia();
+    const now = performance.now();
     dragStartRef.current = {
       x: e.clientX,
       startPos: wheelPosRef.current,
-      lastX: e.clientX,
-      lastTime: performance.now(),
-      velocity: 0,
+      samples: [{ x: e.clientX, t: now }],
     };
     movedRef.current = false;
   };
@@ -380,8 +377,6 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
     if (!dragStartRef.current) return;
     const now = performance.now();
     const dx = e.clientX - dragStartRef.current.x;
-    const stepDx = e.clientX - dragStartRef.current.lastX;
-    const dt = Math.max(8, now - dragStartRef.current.lastTime);
     if (Math.abs(dx) > 6) {
       if (!movedRef.current) {
         movedRef.current = true;
@@ -392,10 +387,11 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
         }
       }
     }
-    const instantVel = (-stepDx / 54) / (dt / 1000);
-    dragStartRef.current.velocity = dragStartRef.current.velocity * 0.35 + instantVel * 0.65;
-    dragStartRef.current.lastX = e.clientX;
-    dragStartRef.current.lastTime = now;
+    const samples = dragStartRef.current.samples;
+    samples.push({ x: e.clientX, t: now });
+    while (samples.length > 2 && now - samples[0].t > 105) {
+      samples.shift();
+    }
     if (movedRef.current) {
       updateWheelPos(dragStartRef.current.startPos - dx / 54);
     }
@@ -403,24 +399,40 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
 
   const handlePointerUp = () => {
     if (!dragStartRef.current) return;
-    const vel = Math.max(-36, Math.min(36, dragStartRef.current.velocity));
+    const now = performance.now();
+    const samples = dragStartRef.current.samples.filter((s) => now - s.t <= 105);
     dragStartRef.current = null;
     if (!movedRef.current) return;
+
+    let rawSlotVel = 0;
+    if (samples.length >= 2) {
+      const first = samples[0];
+      const last = samples[samples.length - 1];
+      const dtSec = Math.max(0.016, (last.t - first.t) / 1000);
+      rawSlotVel = -((last.x - first.x) / 54) / dtSec;
+    }
+
+    const absRaw = Math.abs(rawSlotVel);
+    const boostedAbs =
+      absRaw <= 3.2
+        ? absRaw
+        : 3.2 + (absRaw - 3.2) * 1.85 + Math.pow((absRaw - 3.2) * 0.14, 1.35);
+    const vel = Math.max(-56, Math.min(56, rawSlotVel >= 0 ? boostedAbs : -boostedAbs));
 
     // Свободное инерционное вращение БЕЗ автозапуска музыки при остановке
     stopInertia();
     let currentVel = vel;
     let lastTime = performance.now();
-    const friction = 0.94;
+    const friction = 0.978;
 
-    const inertiaTick = (now: number) => {
-      const dt = Math.min(0.05, (now - lastTime) / 1000);
-      lastTime = now;
+    const inertiaTick = (tickNow: number) => {
+      const dt = Math.min(0.05, (tickNow - lastTime) / 1000);
+      lastTime = tickNow;
       currentVel *= Math.pow(friction, dt * 60);
       const nextPos = wheelPosRef.current + currentVel * dt;
       updateWheelPos(nextPos);
 
-      if (Math.abs(currentVel) > 0.35) {
+      if (Math.abs(currentVel) > 0.22) {
         rafRef.current = requestAnimationFrame(inertiaTick);
       } else {
         rafRef.current = null;
@@ -428,7 +440,7 @@ export function Wave3dRingCarousel({ onSelectCommand }: Props) {
       }
     };
 
-    if (Math.abs(currentVel) > 0.5) {
+    if (Math.abs(currentVel) > 0.65) {
       rafRef.current = requestAnimationFrame(inertiaTick);
     } else {
       animateToSlot(Math.round(wheelPosRef.current), false);

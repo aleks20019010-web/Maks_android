@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import com.maks.music.media.WaveCharacter
 import com.maks.music.media.WaveMood
 import com.maks.music.media.WaveSettings
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
@@ -411,11 +412,12 @@ internal fun Wave3dCarouselScene(
     // Непрерывная позиция колеса в единицах карточек (0f = первая карточка "Это поп!" строго по центру)
     val wheelPos = remember { Animatable(0f) }
     var lastTickSlot by remember { mutableIntStateOf(0) }
+    val activeMotionJob = remember { arrayOfNulls<Job>(1) }
 
     // Синхронизируем положение колеса при внешнем изменении настроек волны (например, из шторки настроек или голосом)
     LaunchedEffect(currentSettings) {
         val targetIdx = cards.indexOfFirst { it.settings == currentSettings }
-        if (targetIdx >= 0 && !wheelPos.isRunning) {
+        if (targetIdx >= 0 && !wheelPos.isRunning && activeMotionJob[0]?.isActive != true) {
             val currentMod = ((wheelPos.value % totalCards) + totalCards) % totalCards
             var delta = targetIdx - currentMod
             if (delta > totalCards / 2f) delta -= totalCards
@@ -446,7 +448,8 @@ internal fun Wave3dCarouselScene(
         lastTickSlot = clickedSlot.virtualSlot
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         latestOnSelect(clickedSlot.spec.settings)
-        scope.launch {
+        activeMotionJob[0]?.cancel()
+        activeMotionJob[0] = scope.launch {
             if (abs(wheelPos.value - targetSlot) > 0.01f) {
                 wheelPos.animateTo(
                     targetValue = targetSlot,
@@ -529,32 +532,80 @@ internal fun Wave3dCarouselScene(
                 .fillMaxSize()
                 .pointerInput(totalCards) {
                     val velocityTracker = VelocityTracker()
+                    val sampleCap = 10
+                    val sampleTimes = LongArray(sampleCap)
+                    val sampleDeltas = FloatArray(sampleCap)
+                    var sampleCount = 0
+                    var sampleHead = 0
+                    var lastDragTimeMs = 0L
+
                     detectHorizontalDragGestures(
                         onDragStart = {
                             velocityTracker.resetTracking()
-                            scope.launch { wheelPos.stop() }
+                            sampleCount = 0
+                            sampleHead = 0
+                            lastDragTimeMs = 0L
+                            activeMotionJob[0]?.cancel()
+                            activeMotionJob[0] = scope.launch { wheelPos.stop() }
                         },
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
-                            velocityTracker.addPosition(change.uptimeMillis, change.position)
-                            val sensitivity = 64.dp.toPx().coerceAtLeast(1f)
+                            val nowMs = change.uptimeMillis
+                            velocityTracker.addPosition(nowMs, change.position)
+                            sampleTimes[sampleHead] = nowMs
+                            sampleDeltas[sampleHead] = dragAmount
+                            sampleHead = (sampleHead + 1) % sampleCap
+                            if (sampleCount < sampleCap) sampleCount++
+                            lastDragTimeMs = nowMs
+
+                            val sensitivity = 56.dp.toPx().coerceAtLeast(1f)
                             val nextVal = wheelPos.value - (dragAmount / sensitivity)
                             val nextSlot = nextVal.roundToInt()
                             if (nextSlot != lastTickSlot) {
                                 lastTickSlot = nextSlot
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
-                            scope.launch {
+                            activeMotionJob[0]?.cancel()
+                            activeMotionJob[0] = scope.launch {
                                 wheelPos.snapTo(nextVal)
                             }
                         },
                         onDragEnd = {
-                            val vx = velocityTracker.calculateVelocity().x
-                            val sensitivity = 64.dp.toPx().coerceAtLeast(1f)
-                            val slotVelocity = (-vx / sensitivity).coerceIn(-38f, 38f)
-                            scope.launch {
-                                if (abs(slotVelocity) > 0.7f) {
-                                    val decay = exponentialDecay<Float>(frictionMultiplier = 0.90f)
+                            val trackerVx = velocityTracker.calculateVelocity().x
+                            var windowDeltaPx = 0f
+                            var earliestTimeMs = lastDragTimeMs
+                            for (i in 0 until sampleCount) {
+                                val t = sampleTimes[i]
+                                if (lastDragTimeMs - t <= 95L) {
+                                    windowDeltaPx += sampleDeltas[i]
+                                    if (t < earliestTimeMs) earliestTimeMs = t
+                                }
+                            }
+                            val spanSec = ((lastDragTimeMs - earliestTimeMs).coerceAtLeast(16L)) / 1000f
+                            val windowVx = if (sampleCount > 1 && lastDragTimeMs > 0L) windowDeltaPx / spanSec else 0f
+                            val effectiveVx = when {
+                                abs(windowVx) > abs(trackerVx) && (trackerVx == 0f || windowVx * trackerVx >= 0f) -> windowVx
+                                else -> trackerVx
+                            }.coerceIn(-3600f, 3600f)
+
+                            val sensitivity = 56.dp.toPx().coerceAtLeast(1f)
+                            val rawSlotVel = -effectiveVx / sensitivity
+                            val absRaw = abs(rawSlotVel)
+                            // Мягкая прокрутка 1-2 карточек сохраняет точность, а резкий свайп разгоняет колесо с сильной инерцией
+                            val boostedAbs = if (absRaw <= 3.2f) {
+                                absRaw
+                            } else {
+                                3.2f + (absRaw - 3.2f) * 1.85f + ((absRaw - 3.2f) * 0.14f).pow(1.35f)
+                            }
+                            val slotVelocity = (if (rawSlotVel >= 0f) boostedAbs else -boostedAbs).coerceIn(-56f, 56f)
+
+                            activeMotionJob[0]?.cancel()
+                            activeMotionJob[0] = scope.launch {
+                                if (abs(slotVelocity) > 0.65f) {
+                                    val decay = exponentialDecay<Float>(
+                                        frictionMultiplier = 0.24f,
+                                        absVelocityThreshold = 0.22f,
+                                    )
                                     wheelPos.animateDecay(slotVelocity, decay) {
                                         val tick = value.roundToInt()
                                         if (tick != lastTickSlot) {
@@ -567,19 +618,20 @@ internal fun Wave3dCarouselScene(
                                 wheelPos.animateTo(
                                     targetValue = snappedSlot,
                                     animationSpec = spring(
-                                        dampingRatio = 0.82f,
+                                        dampingRatio = 0.84f,
                                         stiffness = Spring.StiffnessLow,
                                     ),
                                 )
                             }
                         },
                         onDragCancel = {
-                            scope.launch {
+                            activeMotionJob[0]?.cancel()
+                            activeMotionJob[0] = scope.launch {
                                 val snappedSlot = wheelPos.value.roundToInt().toFloat()
                                 wheelPos.animateTo(
                                     targetValue = snappedSlot,
                                     animationSpec = spring(
-                                        dampingRatio = 0.82f,
+                                        dampingRatio = 0.84f,
                                         stiffness = Spring.StiffnessLow,
                                     ),
                                 )

@@ -134,10 +134,10 @@ private val FallbackCosmicPalette = AmbientPalette(
 
 /**
  * AGSL GPU-шейдер органической объёмной космической туманности (Android 13+):
- * - 3 независимых ярких неоновых поля (c1, c2, c3) с domain-warped fBm шумом и нормализованной амплитудой,
- *   исключающих выцветание в блеклую пастель или смешивание в грязь;
- * - глубокие тёмные просветы космоса для сочного контраста;
- * - мягкие светящиеся внутренние энергетические прожилки внутри облаков;
+ * - C∞-гладкие аналитические волновые поля без решёточных ячеек floor(p), полностью исключающие
+ *   появление ломаных линий, полигональных углов и резких границ;
+ * - плавное взаимное перетекание и смешивание оттенков в местах соприкосновения разных цветов;
+ * - глубокие тёмные космические просветы для высокого контраста и сочности даже на светлых обложках;
  * - когерентное инерционное течение и многополосная реакция на бас / середину / высокие / акценты.
  */
 private const val COSMIC_LIGHTNING_NETWORK_AGSL = """
@@ -154,56 +154,42 @@ private const val COSMIC_LIGHTNING_NETWORK_AGSL = """
     uniform float3 c3;
     uniform float3 cCore;
 
-    float hash31(float3 p) {
-        p = fract(p * float3(127.1, 311.7, 74.7));
-        p += dot(p, p.yzx + 34.53);
-        return fract((p.x + p.y) * p.z);
+    // C∞-непрерывная плавная волновая функция без углов и кубической сетки
+    float smoothWave(float3 p) {
+        float a = sin(p.x * 1.15 + 0.62 * cos(p.y * 0.94 - p.z * 0.72));
+        float b = cos(p.y * 1.12 - 0.58 * sin(p.x * 0.88 + p.z * 0.81));
+        float c = sin((p.x * 0.74 + p.y * 0.67) + 0.52 * cos(p.z * 1.08 - p.x * 0.61));
+        return 0.5 + 0.16667 * (a + b + c);
     }
 
-    float noise3d(float3 p) {
-        float3 i = floor(p);
-        float3 f = fract(p);
-        float3 u = f * f * (3.0 - 2.0 * f);
-
-        float n000 = hash31(i + float3(0.0, 0.0, 0.0));
-        float n100 = hash31(i + float3(1.0, 0.0, 0.0));
-        float n010 = hash31(i + float3(0.0, 1.0, 0.0));
-        float n110 = hash31(i + float3(1.0, 1.0, 0.0));
-        float n001 = hash31(i + float3(0.0, 0.0, 1.0));
-        float n101 = hash31(i + float3(1.0, 0.0, 1.0));
-        float n011 = hash31(i + float3(0.0, 1.0, 1.0));
-        float n111 = hash31(i + float3(1.0, 1.0, 1.0));
-
-        float nx00 = mix(n000, n100, u.x);
-        float nx10 = mix(n010, n110, u.x);
-        float nx01 = mix(n001, n101, u.x);
-        float nx11 = mix(n011, n111, u.x);
-
-        float nxy0 = mix(nx00, nx10, u.y);
-        float nxy1 = mix(nx01, nx11, u.y);
-
-        return mix(nxy0, nxy1, u.z);
-    }
-
-    float fbm3d(float3 p) {
+    // Многослойная изогнутая турбулентность с поворотом под несоизмеримыми углами
+    float curvedFbm(float3 p) {
         float v = 0.0;
-        float a = 0.585;
-        for (int i = 0; i < 3; i++) {
-            v += a * noise3d(p);
-            p = float3(
-                p.x * 1.56 - p.y * 1.12 + 1.37,
-                p.x * 1.12 + p.y * 1.56 - 0.89,
-                p.z * 1.42 + 2.13
-            );
-            a *= 0.48;
+        float amp = 0.52;
+        float3 q = p;
+        for (int i = 0; i < 4; i++) {
+            v += amp * smoothWave(q);
+            float nx = q.x * 1.48 - q.y * 1.11 + 1.42;
+            float ny = q.x * 1.11 + q.y * 1.48 - 0.97;
+            float nz = q.z * 1.29 + 0.34 * sin(q.x * 0.75) + 1.85;
+            q = float3(nx, ny, nz);
+            amp *= 0.49;
         }
         return clamp(v, 0.0, 1.0);
     }
 
-    float2 domainWarp(float2 q, float zTime, float warpStrength) {
-        float wx = fbm3d(float3(q * 1.05 + float2(1.7, 3.2), zTime)) - 0.5;
-        float wy = fbm3d(float3(q * 1.05 + float2(5.4, -2.1), zTime + 4.8)) - 0.5;
-        return q + float2(wx, wy) * warpStrength;
+    // Плавное вихревое искривление потока (S-образные органические рукава без заломов)
+    float2 curvedDomainWarp(float2 p, float zTime, float warpAmt) {
+        float wx = sin(p.y * 1.38 + zTime * 0.74 + 0.85 * cos(p.x * 1.12 - zTime * 0.45));
+        float wy = cos(p.x * 1.32 - zTime * 0.66 + 0.85 * sin(p.y * 1.18 + zTime * 0.52));
+        float2 curl1 = float2(wx, wy);
+
+        float2 r = float2(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80);
+        float wx2 = cos(r.y * 2.25 - zTime * 0.92 + 0.55 * sin(r.x * 1.75));
+        float wy2 = sin(r.x * 2.18 + zTime * 0.86 + 0.55 * cos(r.y * 1.82));
+        float2 curl2 = float2(wx2 * 0.44, wy2 * 0.44);
+
+        return p + (curl1 + curl2) * (warpAmt * 0.42);
     }
 
     half4 main(float2 fragCoord) {
@@ -211,81 +197,104 @@ private const val COSMIC_LIGHTNING_NETWORK_AGSL = """
         float2 uv = fragCoord / res;
         float aspect = res.x / res.y;
 
-        // Область обложки трека (центр энергетического притяжения)
+        // Центр энергетического поля вокруг обложки трека
         float2 coverOrigin = float2(0.50, 0.225);
         float2 p = float2((uv.x - coverOrigin.x) * aspect, uv.y - coverOrigin.y);
         float dist = length(p);
 
-        float morphT = iTime * 0.20;
-        float warpAmt = 0.98 + iMid * 0.36;
+        float morphT = iTime * 0.24;
+        float warpAmt = 1.05 + iMid * 0.38;
         float breathScale = 1.0 - iBass * 0.09;
 
-        // Поле 1 (Primary c1): насыщенные неоновые облака
-        float2 w1 = domainWarp(p * (1.28 * breathScale) + iFlow * 0.55, morphT * 0.55 + 1.1, warpAmt);
-        float f1 = fbm3d(float3(w1 + iFlow * 0.18, morphT * 0.48 + 0.6));
-        float mask1 = smoothstep(0.39, 0.68, f1);
-        float glow1 = smoothstep(0.28, 0.62, f1) * 0.42;
+        // Тёмные космические разломы (сохраняют глубину космоса и контраст даже на светлых обложках)
+        float2 voidWarp = curvedDomainWarp(p * 1.02 + iFlow * 0.30, morphT * 0.42 + 2.1, warpAmt * 0.85);
+        float voidField = curvedFbm(float3(voidWarp, morphT * 0.36 + 1.4));
+        float cosmosContrast = smoothstep(0.24, 0.72, voidField);
 
-        // Поле 2 (Secondary c2): независимое контрастное неоновое облако со своей фазой
+        // Поле 1 (Primary c1): изогнутые плазменные потоки
+        float2 w1 = curvedDomainWarp(p * (1.18 * breathScale) + iFlow * 0.52, morphT * 0.58 + 0.8, warpAmt);
+        float f1 = curvedFbm(float3(w1 + iFlow * 0.16, morphT * 0.48 + 0.4));
+        float wMask1 = smoothstep(0.32, 0.76, f1) * (0.42 + 0.58 * cosmosContrast);
+
+        // Поле 2 (Secondary c2): встречная волна со сдвинутой фазой и углом
         float2 rotP2 = float2(p.x * 0.78 - p.y * 0.62, p.x * 0.62 + p.y * 0.78);
-        float2 w2 = domainWarp(rotP2 * 1.46 - iFlow * 0.78 + float2(2.6, -1.7), morphT * 0.68 + 5.2, warpAmt * 1.08);
-        float f2 = fbm3d(float3(w2 - iFlow * 0.22, morphT * 0.58 + 3.4));
-        float mask2 = smoothstep(0.41, 0.70, f2);
-        float glow2 = smoothstep(0.30, 0.64, f2) * 0.38;
+        float2 w2 = curvedDomainWarp(rotP2 * 1.28 - iFlow * 0.70 + float2(2.1, -1.5), morphT * 0.66 + 4.9, warpAmt * 1.06);
+        float f2 = curvedFbm(float3(w2 - iFlow * 0.18, morphT * 0.54 + 3.1));
+        float wMask2 = smoothstep(0.34, 0.77, f2) * (0.42 + 0.58 * cosmosContrast);
 
-        // Поле 3 (Tertiary c3): глубокий цветной слой туманности
+        // Поле 3 (Tertiary c3 — контрастный глубинный слой: тёмный на светлых обложках / сочный на тёмных)
         float2 rotP3 = float2(p.x * 0.88 + p.y * 0.47, -p.x * 0.47 + p.y * 0.88);
-        float2 w3 = domainWarp(rotP3 * 1.14 + iFlow * 0.36 + float2(-2.3, 2.9), morphT * 0.44 + 8.7, warpAmt * 0.86);
-        float f3 = fbm3d(float3(w3 + iFlow * 0.12, morphT * 0.40 + 6.9));
-        float mask3 = smoothstep(0.38, 0.69, f3);
+        float2 w3 = curvedDomainWarp(rotP3 * 1.04 + iFlow * 0.34 + float2(-2.0, 2.5), morphT * 0.44 + 7.8, warpAmt * 0.88);
+        float f3 = curvedFbm(float3(w3 + iFlow * 0.11, morphT * 0.38 + 6.2));
+        float wMask3 = smoothstep(0.26, 0.74, f3);
 
-        // Насыщенное screen-сложение поверх глубокого чёрно-синего космоса
-        float3 spaceVoid = float3(0.006, 0.005, 0.016);
-        float3 col1 = c1 * (pow(mask1, 1.15) * 0.92 + glow1 * 0.54);
-        float3 col2 = c2 * (pow(mask2, 1.15) * 0.86 + glow2 * 0.48);
-        float3 col3 = c3 * (pow(mask3, 1.18) * 0.78);
+        // Мягкое взаимное смешивание оттенков на стыках облаков (без резких швов и ступенек)
+        float overlap12 = smoothstep(0.08, 0.55, wMask1 * wMask2);
+        float overlap13 = smoothstep(0.08, 0.55, wMask1 * wMask3);
+        float overlap23 = smoothstep(0.08, 0.55, wMask2 * wMask3);
 
-        float3 nebula = spaceVoid;
-        nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col3, 0.0, 0.96));
-        nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col1, 0.0, 0.96));
-        nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col2, 0.0, 0.96));
+        float3 softC1 = mix(c1, mix(c2, c3, 0.35), overlap12 * 0.34 + overlap13 * 0.24);
+        float3 softC2 = mix(c2, mix(c1, c3, 0.35), overlap12 * 0.34 + overlap23 * 0.24);
+        float3 softC3 = mix(c3, mix(c1, c2, 0.50), (overlap13 + overlap23) * 0.22);
 
-        // Мягкое неоновое сияние вокруг обложки трека
-        float coverAura = exp(-dist * (2.05 - iBass * 0.35));
-        float3 auraTint = mix(c1, c2, smoothstep(-0.35, 0.35, p.x));
-        nebula += auraTint * (coverAura * (0.34 + iBass * 0.16 + iAccent * 0.24));
+        float weightSum = wMask1 + wMask2 + wMask3 * 0.85 + 0.001;
+        float3 blendedHue = (softC1 * wMask1 + softC2 * wMask2 + softC3 * (wMask3 * 0.85)) / weightSum;
 
-        // Деликатные светящиеся внутренние прожилки внутри газовых облаков
-        float2 veinWarp = domainWarp(p * 1.55 + iFlow * 0.88, morphT * 0.76 + 11.4, 1.38 + iMid * 0.30);
-        float veinScalar = fbm3d(float3(veinWarp, morphT * 0.62 + 2.8));
-        float cloudPresence = clamp(max(mask1, mask2) * 1.15 + mask3 * 0.55, 0.0, 1.0);
-        float veinLife = smoothstep(0.32, 0.68, noise3d(float3(p * 1.05 + iFlow * 0.35, morphT * 0.45 + 9.2)));
-        float veinCore = exp(-abs(veinScalar - 0.51) * 16.0) * cloudPresence * veinLife;
-        float veinHalo = exp(-abs(veinScalar - 0.51) * 6.0) * cloudPresence * veinLife;
+        // Общая плотность туманности с сохранением тёмных глубин космоса вокруг
+        float maxCloud = max(wMask1, wMask2);
+        float gasDensity = clamp(maxCloud * 0.82 + (wMask1 * 0.38 + wMask2 * 0.34 + wMask3 * 0.28) * 0.62, 0.0, 1.0);
+        float smoothDensity = pow(smoothstep(0.08, 0.94, gasDensity), 1.08);
 
-        float3 veinColor = mix(mix(c1, c2, mask2 / max(mask1 + mask2, 0.001)), cCore, 0.38);
-        float veinBoost = 0.42 + iHigh * 0.24 + iAccent * 0.34;
-        nebula += veinColor * (veinCore * veinBoost + veinHalo * veinBoost * 0.48);
+        // Насыщенная основа поверх глубокого чёрно-индигового космоса
+        float3 spaceVoid = float3(0.010, 0.008, 0.026);
+        float3 depthTone = c3 * (pow(wMask3, 1.25) * 0.44);
+        float3 nebula = spaceVoid + depthTone * (0.45 + 0.55 * (1.0 - maxCloud));
+        nebula = mix(nebula, blendedHue * (0.76 + 0.32 * smoothDensity) + depthTone * 0.24, smoothDensity * 0.90);
 
-        // Тонкое мерцание звёздной пыли
-        float dustNoise = noise3d(float3(p * 16.0 + iFlow * 1.4, morphT * 1.1));
-        float dustMask = smoothstep(0.84, 0.985, dustNoise) * cloudPresence * (0.18 + iHigh * 0.46);
-        nebula += mix(cCore, c1, 0.35) * dustMask;
+        // Мягкое сияние вокруг обложки трека с градиентным переливом
+        float coverAura = exp(-dist * (2.35 - iBass * 0.34));
+        float3 auraTint = mix(softC1, softC2, smoothstep(-0.45, 0.45, p.x));
+        nebula += auraTint * (coverAura * (0.28 + iBass * 0.14 + iAccent * 0.20));
 
-        // Усиление цветовой чистоты (vibrance), чтобы облака оставались сочными и неоновыми
+        // Плавные изогнутые внутренние энергетические волокна без острых изломов
+        float2 veinWarp = curvedDomainWarp(p * 1.42 + iFlow * 0.72, morphT * 0.70 + 9.4, 1.26 + iMid * 0.28);
+        float veinScalar = curvedFbm(float3(veinWarp, morphT * 0.56 + 2.4));
+        float veinLife = smoothstep(0.28, 0.74, smoothWave(float3(p * 0.95 + iFlow * 0.32, morphT * 0.42 + 8.1)));
+        float veinZone = clamp(maxCloud * 1.1 + wMask3 * 0.35, 0.0, 1.0) * veinLife;
+        float veinDiff = veinScalar - 0.50;
+        float veinCore = exp(-(veinDiff * veinDiff) * 210.0) * veinZone;
+        float veinHalo = exp(-(veinDiff * veinDiff) * 34.0) * veinZone;
+
+        float3 veinColor = mix(blendedHue, cCore, 0.32);
+        float veinBoost = 0.38 + iHigh * 0.22 + iAccent * 0.30;
+        nebula += veinColor * (veinCore * veinBoost + veinHalo * veinBoost * 0.46);
+
+        // Тонкое плавное мерцание космической пыли без резкой пиксельной сетки
+        float dustWave = smoothWave(float3(p * 11.5 + iFlow * 1.1, morphT * 0.85))
+                       * smoothWave(float3(p * 17.3 - iFlow * 0.9, morphT * 1.05 + 3.1));
+        float dustMask = smoothstep(0.62, 0.94, dustWave) * veinZone * (0.14 + iHigh * 0.36);
+        nebula += mix(cCore, softC1, 0.30) * dustMask;
+
+        // Мягкое сохранение чистой насыщенности без пересвета в плоский белый/жёлтый
         float luma = dot(nebula, float3(0.299, 0.587, 0.114));
-        nebula = max(mix(float3(luma), nebula, 1.32), float3(0.0));
+        nebula = max(mix(float3(luma), nebula, 1.22), float3(0.0));
+        float peak = max(max(nebula.r, nebula.g), nebula.b);
+        if (peak > 0.82) {
+            float softPeak = 0.82 + (peak - 0.82) / (1.0 + (peak - 0.82) * 2.4);
+            nebula *= softPeak / peak;
+        }
 
-        // Защита читаемости текста названия трека/исполнителя
-        float titleBandDist = abs(uv.y - 0.395);
-        float titleGuard = 0.78 + 0.22 * smoothstep(0.018, 0.085, titleBandDist);
+        // Защита читаемости статус-бара (верх) и названия трека/времени (середина)
+        float statusGuard = 0.72 + 0.28 * smoothstep(0.02, 0.13, uv.y);
+        float titleBandDist = abs(uv.y - 0.41);
+        float titleGuard = 0.68 + 0.32 * smoothstep(0.025, 0.125, titleBandDist);
 
         // Плавный переход нижней части экрана в глубокий чёрный цвет
-        float bottomFade = smoothstep(0.95, 0.58, uv.y);
-        float accentPulse = 1.0 + iAccent * 0.24 + iHigh * 0.10;
+        float bottomFade = smoothstep(0.95, 0.57, uv.y);
+        float accentPulse = 1.0 + iAccent * 0.20 + iHigh * 0.08;
 
-        float3 finalRgb = nebula * (titleGuard * bottomFade * iIntensity * accentPulse);
-        finalRgb = max(finalRgb, float3(0.003, 0.003, 0.008) * bottomFade);
+        float3 finalRgb = nebula * (statusGuard * titleGuard * bottomFade * iIntensity * accentPulse);
+        finalRgb = max(finalRgb, float3(0.005, 0.004, 0.014) * bottomFade);
 
         return half4(clamp(finalRgb, 0.0, 1.0), 1.0);
     }
@@ -305,17 +314,30 @@ private fun circularHueDistanceDeg(h1: Float, h2: Float): Float {
 
 /**
  * Очищает оттенок обложки для космической туманности:
- * сохраняет подлинный цветовой характер, убирает мутность и приподнимает насыщенность.
+ * сохраняет подлинный цветовой характер, убирает мутность и приподнимает насыщенность,
+ * не допуская выбеливания светлых жёлтых и розовых тонов.
  */
-private fun purifyNebulaHsv(hueDeg: Float, rawSat: Float, rawVal: Float): FloatArray {
+private fun purifyNebulaHsv(hueDeg: Float, rawSat: Float, rawVal: Float, maxVal: Float = 0.92f): FloatArray {
     var h = ((hueDeg % 360f) + 360f) % 360f
     // Отводим любые грязные коричнево-болотные оттенки в чистый неоновый янтарь или изумруд
-    if (h in 38f..74f && rawSat < 0.78f) {
+    if (h in 38f..74f && rawSat < 0.76f) {
         h = if (h < 54f) 32f else 138f
     }
-    val cleanSat = (rawSat * 1.25f).coerceIn(0.90f, 1.0f)
-    val cleanVal = (rawVal * 1.15f).coerceIn(0.94f, 1.0f)
+    val cleanSat = (rawSat * 1.24f).coerceIn(0.86f, 1.0f)
+    val cleanVal = (rawVal * 1.06f).coerceIn(0.74f, maxVal)
     return floatArrayOf(h, cleanSat, cleanVal)
+}
+
+/**
+ * Подбирает глубокий тёмный контрастный цвет (если обложка светлая) или яркий светящийся акцент (если обложка тёмная).
+ */
+private fun pickContrastCompanionHue(dominantHue: Float): Float {
+    val h = ((dominantHue % 360f) + 360f) % 360f
+    return when {
+        h < 78f || h >= 310f -> 236f // тёплые жёлтые/оранжевые/розовые/красные -> глубокий сапфирово-индиговый контраст
+        h < 185f -> 278f             // зелёные/бирюзовые -> глубокий космический аметист
+        else -> 322f                 // синие/фиолетовые -> глубокий неоновый маджента-акцент
+    }
 }
 
 /**
@@ -354,6 +376,7 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
             var totalPixels = 0
             var totalValSum = 0f
             var brightPixelCount = 0
+            var highLightPixelCount = 0
             var totalChromaticWeight = 0f
             var faintCosH = 0f
             var faintSinH = 0f
@@ -377,6 +400,7 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
                     totalPixels++
                     totalValSum += v
                     if (v > 0.30f) brightPixelCount++
+                    if (v > 0.68f) highLightPixelCount++
 
                     if (s > 0.05f && v > 0.08f) {
                         val fw = s * v
@@ -404,8 +428,10 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
 
             val avgVal = totalValSum / totalPixels
             val brightRatio = brightPixelCount.toFloat() / totalPixels.toFloat()
+            val highLightRatio = highLightPixelCount.toFloat() / totalPixels.toFloat()
             val isDarkOrMutedCover =
-                (avgVal < 0.21f && brightRatio < 0.11f) || totalChromaticWeight < (totalPixels * 0.018f)
+                (avgVal < 0.24f && brightRatio < 0.15f) || totalChromaticWeight < (totalPixels * 0.018f)
+            val isLightCover = avgVal > 0.48f || highLightRatio > 0.28f
 
             if (isDarkOrMutedCover) {
                 val baseCoolHue = if (faintWeight > 0.22f) {
@@ -414,12 +440,14 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
                 } else {
                     228f
                 }
+                val accentHue = pickContrastCompanionHue(baseCoolHue)
                 return@runCatching AmbientPalette(
-                    primary = hsvToComposeColor(baseCoolHue, 0.86f, 0.92f),
-                    secondary = hsvToComposeColor(baseCoolHue + 36f, 0.90f, 0.88f),
-                    tertiary = hsvToComposeColor(baseCoolHue - 38f, 0.84f, 0.84f),
-                    coreHighlight = hsvToComposeColor(baseCoolHue, 0.24f, 0.98f),
-                    brightnessScale = 0.96f,
+                    // Для тёмных обложек подмешиваем яркие светящиеся акценты на тёмной основе
+                    primary = hsvToComposeColor(baseCoolHue, 0.90f, 0.96f),
+                    secondary = hsvToComposeColor(accentHue, 0.92f, 0.94f),
+                    tertiary = hsvToComposeColor((baseCoolHue + 28f) % 360f, 0.88f, 0.42f),
+                    coreHighlight = hsvToComposeColor(baseCoolHue, 0.24f, 1.0f),
+                    brightnessScale = 0.98f,
                 )
             }
 
@@ -435,19 +463,20 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
 
             if (rankedBuckets.isEmpty()) return@runCatching fallback
 
+            val maxColorVal = if (isLightCover) 0.82f else 0.96f
             fun extractCleanBucketHsv(b: Int): FloatArray {
                 val w = bucketWeight[b].coerceAtLeast(1e-4f)
                 val rawHue = (atan2(bucketSinH[b], bucketCosH[b]) * (180.0 / PI)).toFloat()
                 val rawSat = bucketSatSum[b] / w
                 val rawVal = bucketValSum[b] / w
-                return purifyNebulaHsv(rawHue, rawSat, rawVal)
+                return purifyNebulaHsv(rawHue, rawSat, rawVal, maxVal = maxColorVal)
             }
 
             val domBucket = rankedBuckets.first()
             val hsv1 = extractCleanBucketHsv(domBucket)
             val h1 = hsv1[0]
             val s1 = hsv1[1]
-            val v1 = hsv1[2]
+            val v1 = if (isLightCover) hsv1[2].coerceAtMost(0.82f) else hsv1[2]
 
             val secondBucket = rankedBuckets.drop(1).firstOrNull { b ->
                 val candHsv = extractCleanBucketHsv(b)
@@ -457,12 +486,14 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
             }
 
             val hsv2 = if (secondBucket != null) {
-                extractCleanBucketHsv(secondBucket)
+                extractCleanBucketHsv(secondBucket).also {
+                    if (isLightCover) it[2] = it[2].coerceAtMost(0.78f)
+                }
             } else {
                 floatArrayOf(
-                    (h1 + 36f) % 360f,
-                    0.94f,
-                    0.96f,
+                    (h1 + if (isLightCover) -34f + 360f else 38f) % 360f,
+                    0.92f,
+                    if (isLightCover) 0.74f else 0.94f,
                 )
             }
 
@@ -475,29 +506,40 @@ private fun extractAmbientPalette(coverArt: Bitmap?, modeLabel: String): Ambient
                 dist1 >= 26f && dist2 >= 26f && share >= 0.050f
             }
 
-            val hsv3 = if (thirdBucket != null) {
+            // Контрастная балансировка: для светлых обложек c3 принудительно углубляется в тёмный контрастный тон,
+            // для тёмных — наоборот добавляет светящийся контрастный акцент.
+            val hsv3 = if (isLightCover) {
+                val darkContrastHue = if (thirdBucket != null) {
+                    val h3 = extractCleanBucketHsv(thirdBucket)[0]
+                    if (circularHueDistanceDeg(h1, h3) >= 75f) h3 else pickContrastCompanionHue(h1)
+                } else {
+                    pickContrastCompanionHue(h1)
+                }
+                floatArrayOf(darkContrastHue, 0.88f, 0.30f)
+            } else if (thirdBucket != null) {
                 extractCleanBucketHsv(thirdBucket).also {
-                    it[1] = it[1].coerceIn(0.88f, 1.0f)
-                    it[2] = it[2].coerceIn(0.90f, 1.0f)
+                    it[1] = it[1].coerceIn(0.86f, 1.0f)
+                    it[2] = it[2].coerceIn(0.38f, 0.72f)
                 }
             } else {
                 floatArrayOf(
-                    (h1 - 40f + 360f) % 360f,
-                    0.92f,
-                    0.92f,
+                    pickContrastCompanionHue(h1),
+                    0.90f,
+                    if (avgVal < 0.34f) 0.84f else 0.44f,
                 )
             }
 
             val brightnessScale = when {
-                avgVal < 0.26f -> 1.00f
-                else -> 1.06f
+                isLightCover -> 0.82f
+                avgVal < 0.30f -> 1.02f
+                else -> 0.94f
             }
 
             AmbientPalette(
                 primary = hsvToComposeColor(h1, s1, v1),
                 secondary = hsvToComposeColor(hsv2[0], hsv2[1], hsv2[2]),
                 tertiary = hsvToComposeColor(hsv3[0], hsv3[1], hsv3[2]),
-                coreHighlight = hsvToComposeColor(h1, (s1 * 0.28f).coerceIn(0.14f, 0.36f), 1.0f),
+                coreHighlight = hsvToComposeColor(h1, (s1 * 0.28f).coerceIn(0.16f, 0.36f), 0.98f),
                 brightnessScale = brightnessScale,
             )
         } finally {
@@ -673,15 +715,16 @@ private fun buildSmoothSplinePath(
 }
 
 private fun computeUiReadabilityAttenuation(yNorm: Float): Float {
+    val statusGuard = 0.72f + 0.28f * ((yNorm - 0.02f) / 0.11f).coerceIn(0f, 1f)
     val bottomFade = (1f - ((yNorm - 0.54f) / 0.38f).coerceIn(0f, 1f)).pow(1.45f)
-    val titleDist = abs(yNorm - 0.395f)
-    val titleGuard = if (titleDist < 0.068f) {
-        val t = (titleDist / 0.068f).coerceIn(0f, 1f)
+    val titleDist = abs(yNorm - 0.41f)
+    val titleGuard = if (titleDist < 0.095f) {
+        val t = (titleDist / 0.095f).coerceIn(0f, 1f)
         0.64f + 0.36f * (t * t * (3f - 2f * t))
     } else {
         1f
     }
-    return (bottomFade * titleGuard).coerceIn(0f, 1f)
+    return (statusGuard * bottomFade * titleGuard).coerceIn(0f, 1f)
 }
 
 /**
@@ -949,7 +992,7 @@ private fun LiveMeshGradientBackground(
         animationSpec = tween(1100),
         label = "nebula_intensity",
     )
-    val effectiveIntensity = (playIntensity * brightnessScale).coerceIn(0.78f, 1.18f)
+    val effectiveIntensity = (playIntensity * brightnessScale).coerceIn(0.68f, 1.18f)
 
     // Полностью останавливаем цикл при сворачивании приложения
     val lifecycleOwner = LocalLifecycleOwner.current

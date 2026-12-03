@@ -7,6 +7,7 @@ export interface CoverEnergyPalette {
   secondary: [number, number, number];
   tertiary: [number, number, number];
   coreHighlight: [number, number, number];
+  brightnessScale?: number;
 }
 
 interface CosmicLightningBackgroundProps {
@@ -167,26 +168,35 @@ function circularHueDistanceDeg(h1: number, h2: number): number {
 }
 
 /**
- * Purifies cover hues into vivid cosmic gas tones while preserving hue identity
- * and keeping distinct colors separated instead of blending into gray/olive mud.
+ * Purifies cover hues into vivid cosmic gas tones while preserving hue identity,
+ * keeping distinct colors separated and preventing bright covers from washing out.
  */
 function purifyNebulaColor(
   rgb: [number, number, number],
-  minSat = 0.92,
-  targetLightness = 0.51
+  minSat = 0.86,
+  targetLightness = 0.50,
+  maxLightness = 0.56
 ): [number, number, number] {
   const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
   let cleanHue = (h + 360) % 360;
-  if (cleanHue >= 38 && cleanHue <= 74 && s < 0.78) {
+  if (cleanHue >= 38 && cleanHue <= 74 && s < 0.76) {
     cleanHue = cleanHue < 54 ? 30 : 138;
   }
   const cleanSat = Math.max(minSat, Math.min(1.0, s * 1.24));
-  const cleanLight = Math.max(0.46, Math.min(0.56, l * 0.30 + targetLightness * 0.70));
+  const cleanLight = Math.max(0.40, Math.min(maxLightness, l * 0.28 + targetLightness * 0.72));
   return hslToRgb(cleanHue, cleanSat, cleanLight);
 }
 
+function pickContrastCompanionHue(dominantHue: number): number {
+  const h = ((dominantHue % 360) + 360) % 360;
+  if (h < 78 || h >= 310) return 236; // warm yellow/orange/pink/red -> deep sapphire-indigo contrast
+  if (h < 185) return 278;             // green/mint/cyan -> deep cosmic amethyst
+  return 322;                          // blue/violet -> vibrant magenta-rose accent
+}
+
 /**
- * Extracts 2-3 pure distinct colors from a cover image URL using 24 fine 15° hue sectors.
+ * Extracts 2-3 pure distinct colors from a cover image using 24 fine 15° hue sectors
+ * with light/dark contrast balancing (mixing dark tones for light covers and bright accents for dark covers).
  */
 function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPalette): CoverEnergyPalette {
   try {
@@ -210,7 +220,11 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
     let totalPixels = 0;
     let totalLight = 0;
     let brightPixels = 0;
+    let highLightPixels = 0;
     let totalChromatic = 0;
+    let faintCos = 0;
+    let faintSin = 0;
+    let faintWeight = 0;
 
     for (let y = 0; y < size; y++) {
       const ny = y / (size - 1) - 0.5;
@@ -220,15 +234,23 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
         if (data[idx + 3] < 40) continue;
 
         const [h, s, l] = rgbToHsl(data[idx], data[idx + 1], data[idx + 2]);
+        const hRad = (h * Math.PI) / 180;
         totalPixels++;
         totalLight += l;
         if (l > 0.30) brightPixels++;
+        if (l > 0.68) highLightPixels++;
+
+        if (s > 0.05 && l > 0.08) {
+          const fw = s * l;
+          faintCos += Math.cos(hRad) * fw;
+          faintSin += Math.sin(hRad) * fw;
+          faintWeight += fw;
+        }
 
         if (l > 0.12 && l < 0.94 && s > 0.16) {
           const centerWeight = Math.max(0.6, Math.min(1.18, 1.18 - Math.hypot(nx, ny)));
           const w = Math.pow(s, 1.35) * Math.pow(l, 0.75) * centerWeight;
           const b = Math.min(bucketCount - 1, Math.max(0, Math.floor(h / 15)));
-          const hRad = (h * Math.PI) / 180;
           weightSum[b] += w;
           cosSum[b] += Math.cos(hRad) * w;
           sinSum[b] += Math.sin(hRad) * w;
@@ -239,13 +261,26 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
       }
     }
 
-    if (totalPixels === 0 || (totalLight / totalPixels < 0.18 && brightPixels / totalPixels < 0.11) || totalChromatic < totalPixels * 0.018) {
+    if (totalPixels === 0) return fallback;
+
+    const avgLight = totalLight / totalPixels;
+    const brightRatio = brightPixels / totalPixels;
+    const highLightRatio = highLightPixels / totalPixels;
+    const isDarkCover = (avgLight < 0.22 && brightRatio < 0.15) || totalChromatic < totalPixels * 0.018;
+    const isLightCover = avgLight > 0.50 || highLightRatio > 0.28;
+
+    if (isDarkCover) {
+      const baseHue = faintWeight > 0.22
+        ? (((Math.atan2(faintSin, faintCos) * 180) / Math.PI) + 360) % 360
+        : 228;
+      const accentHue = pickContrastCompanionHue(baseHue);
       return {
         id: 'dark-cover',
-        primary: [32, 118, 255],
-        secondary: [152, 34, 255],
-        tertiary: [0, 206, 232],
-        coreHighlight: [222, 236, 255],
+        primary: hslToRgb(baseHue, 0.92, 0.56),
+        secondary: hslToRgb(accentHue, 0.94, 0.55),
+        tertiary: hslToRgb((baseHue + 28) % 360, 0.88, 0.24),
+        coreHighlight: hslToRgb(baseHue, 0.40, 0.88),
+        brightnessScale: 0.98,
       };
     }
 
@@ -258,8 +293,8 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
     const bucketToRgb = (b: number): [number, number, number] => {
       const w = Math.max(1e-4, weightSum[b]);
       const hDeg = (((Math.atan2(sinSum[b], cosSum[b]) * 180) / Math.PI) + 360) % 360;
-      const s = Math.max(0.76, Math.min(0.96, satSum[b] / w));
-      const l = Math.max(0.48, Math.min(0.66, lightSum[b] / w));
+      const s = Math.max(0.76, Math.min(0.98, satSum[b] / w));
+      const l = Math.max(0.42, Math.min(0.60, lightSum[b] / w));
       return hslToRgb(hDeg, s, l);
     };
 
@@ -267,7 +302,9 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
 
     const dom = ranked[0];
     const h1 = bucketHue(dom);
-    const c1 = purifyNebulaColor(bucketToRgb(dom), 0.80, 0.58);
+    const maxL = isLightCover ? 0.49 : 0.56;
+    const targetL = isLightCover ? 0.45 : 0.53;
+    const c1 = purifyNebulaColor(bucketToRgb(dom), 0.86, targetL, maxL);
 
     const second = ranked.slice(1).find((b) => {
       const d = circularHueDistanceDeg(h1, bucketHue(b));
@@ -275,10 +312,10 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
       return (d >= 28 && share >= 0.085) || (d >= 50 && share >= 0.055);
     });
 
-    const h2 = second !== undefined ? bucketHue(second) : (h1 + 34) % 360;
+    const h2 = second !== undefined ? bucketHue(second) : (h1 + (isLightCover ? 326 : 36)) % 360;
     const c2 = second !== undefined
-      ? purifyNebulaColor(bucketToRgb(second), 0.78, 0.56)
-      : hslToRgb(h2, 0.86, 0.56);
+      ? purifyNebulaColor(bucketToRgb(second), 0.84, isLightCover ? 0.43 : 0.52, isLightCover ? 0.48 : 0.55)
+      : hslToRgb(h2, 0.90, isLightCover ? 0.43 : 0.52);
 
     const third = ranked.slice(1).find((b) => {
       if (b === second) return false;
@@ -287,16 +324,24 @@ function extractPaletteFromImage(img: HTMLImageElement, fallback: CoverEnergyPal
       return circularHueDistanceDeg(h1, hb) >= 26 && circularHueDistanceDeg(h2, hb) >= 26 && share >= 0.05;
     });
 
-    const c3 = third !== undefined
-      ? purifyNebulaColor(bucketToRgb(third), 0.74, 0.52)
-      : hslToRgb((h1 - 38 + 360) % 360, 0.80, 0.50);
+    let c3: [number, number, number];
+    if (isLightCover) {
+      const thirdHue = third !== undefined ? bucketHue(third) : pickContrastCompanionHue(h1);
+      const contrastHue = circularHueDistanceDeg(h1, thirdHue) >= 75 ? thirdHue : pickContrastCompanionHue(h1);
+      c3 = hslToRgb(contrastHue, 0.88, 0.20);
+    } else if (third !== undefined) {
+      c3 = purifyNebulaColor(bucketToRgb(third), 0.84, 0.34, 0.44);
+    } else {
+      c3 = hslToRgb(pickContrastCompanionHue(h1), 0.88, avgLight < 0.34 ? 0.46 : 0.28);
+    }
 
     return {
       id: 'extracted-cover',
       primary: c1,
       secondary: c2,
       tertiary: c3,
-      coreHighlight: lerpRgb(c1, [255, 255, 255], 0.72),
+      coreHighlight: lerpRgb(c1, [255, 255, 255], 0.68),
+      brightnessScale: isLightCover ? 0.82 : 0.94,
     };
   } catch {
     return fallback;
@@ -330,56 +375,40 @@ const FRAGMENT_SHADER_SRC = `
   uniform vec3 u_c3;
   uniform vec3 u_cCore;
 
-  float hash31(vec3 p) {
-    p = fract(p * vec3(127.1, 311.7, 74.7));
-    p += dot(p, p.yzx + 34.53);
-    return fract((p.x + p.y) * p.z);
+  // C-infinity smooth analytic wave interference (zero floor() lattice lines or polygon corners)
+  float smoothWave(vec3 p) {
+    float a = sin(p.x * 1.15 + 0.62 * cos(p.y * 0.94 - p.z * 0.72));
+    float b = cos(p.y * 1.12 - 0.58 * sin(p.x * 0.88 + p.z * 0.81));
+    float c = sin((p.x * 0.74 + p.y * 0.67) + 0.52 * cos(p.z * 1.08 - p.x * 0.61));
+    return 0.5 + 0.16667 * (a + b + c);
   }
 
-  float noise3d(vec3 p) {
-    vec3 i = floor(p);
-    vec3 f = fract(p);
-    vec3 u = f * f * (3.0 - 2.0 * f);
-
-    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
-    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
-    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
-    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
-    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
-    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
-    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
-    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
-
-    float nx00 = mix(n000, n100, u.x);
-    float nx10 = mix(n010, n110, u.x);
-    float nx01 = mix(n001, n101, u.x);
-    float nx11 = mix(n011, n111, u.x);
-
-    float nxy0 = mix(nx00, nx10, u.y);
-    float nxy1 = mix(nx01, nx11, u.y);
-
-    return mix(nxy0, nxy1, u.z);
-  }
-
-  float fbm3d(vec3 p) {
+  float curvedFbm(vec3 p) {
     float v = 0.0;
-    float a = 0.585;
-    for (int i = 0; i < 3; i++) {
-      v += a * noise3d(p);
-      p = vec3(
-        p.x * 1.56 - p.y * 1.12 + 1.37,
-        p.x * 1.12 + p.y * 1.56 - 0.89,
-        p.z * 1.42 + 2.13
-      );
-      a *= 0.48;
+    float amp = 0.52;
+    vec3 q = p;
+    for (int i = 0; i < 4; i++) {
+      v += amp * smoothWave(q);
+      float nx = q.x * 1.48 - q.y * 1.11 + 1.42;
+      float ny = q.x * 1.11 + q.y * 1.48 - 0.97;
+      float nz = q.z * 1.29 + 0.34 * sin(q.x * 0.75) + 1.85;
+      q = vec3(nx, ny, nz);
+      amp *= 0.49;
     }
     return clamp(v, 0.0, 1.0);
   }
 
-  vec2 domainWarp(vec2 q, float zTime, float warpStrength) {
-    float wx = fbm3d(vec3(q * 1.05 + vec2(1.7, 3.2), zTime)) - 0.5;
-    float wy = fbm3d(vec3(q * 1.05 + vec2(5.4, -2.1), zTime + 4.8)) - 0.5;
-    return q + vec2(wx, wy) * warpStrength;
+  vec2 curvedDomainWarp(vec2 p, float zTime, float warpAmt) {
+    float wx = sin(p.y * 1.38 + zTime * 0.74 + 0.85 * cos(p.x * 1.12 - zTime * 0.45));
+    float wy = cos(p.x * 1.32 - zTime * 0.66 + 0.85 * sin(p.y * 1.18 + zTime * 0.52));
+    vec2 curl1 = vec2(wx, wy);
+
+    vec2 r = vec2(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80);
+    float wx2 = cos(r.y * 2.25 - zTime * 0.92 + 0.55 * sin(r.x * 1.75));
+    float wy2 = sin(r.x * 2.18 + zTime * 0.86 + 0.55 * cos(r.y * 1.82));
+    vec2 curl2 = vec2(wx2 * 0.44, wy2 * 0.44);
+
+    return p + (curl1 + curl2) * (warpAmt * 0.42);
   }
 
   void main() {
@@ -392,74 +421,95 @@ const FRAGMENT_SHADER_SRC = `
     vec2 p = vec2((uv.x - coverOrigin.x) * aspect, uv.y - coverOrigin.y);
     float dist = length(p);
 
-    float morphT = u_time * 0.20;
-    float warpAmt = 0.98 + u_mid * 0.36;
+    float morphT = u_time * 0.24;
+    float warpAmt = 1.05 + u_mid * 0.38;
     float breathScale = 1.0 - u_bass * 0.09;
 
+    // Dark cosmic rifts preserving depth & contrast even for bright covers
+    vec2 voidWarp = curvedDomainWarp(p * 1.02 + u_flow * 0.30, morphT * 0.42 + 2.1, warpAmt * 0.85);
+    float voidField = curvedFbm(vec3(voidWarp, morphT * 0.36 + 1.4));
+    float cosmosContrast = smoothstep(0.24, 0.72, voidField);
+
     // Field 1 (Primary)
-    vec2 w1 = domainWarp(p * (1.26 * breathScale) + u_flow * 0.55, morphT * 0.55 + 1.1, warpAmt);
-    float f1 = fbm3d(vec3(w1 + u_flow * 0.18, morphT * 0.48 + 0.6));
-    float mask1 = smoothstep(0.39, 0.68, f1);
-    float glow1 = smoothstep(0.28, 0.62, f1) * 0.44;
+    vec2 w1 = curvedDomainWarp(p * (1.18 * breathScale) + u_flow * 0.52, morphT * 0.58 + 0.8, warpAmt);
+    float f1 = curvedFbm(vec3(w1 + u_flow * 0.16, morphT * 0.48 + 0.4));
+    float wMask1 = smoothstep(0.32, 0.76, f1) * (0.42 + 0.58 * cosmosContrast);
 
     // Field 2 (Secondary - independent phase & rotation)
     vec2 rotP2 = vec2(p.x * 0.78 - p.y * 0.62, p.x * 0.62 + p.y * 0.78);
-    vec2 w2 = domainWarp(rotP2 * 1.46 - u_flow * 0.78 + vec2(2.6, -1.7), morphT * 0.68 + 5.2, warpAmt * 1.08);
-    float f2 = fbm3d(vec3(w2 - u_flow * 0.22, morphT * 0.58 + 3.4));
-    float mask2 = smoothstep(0.41, 0.70, f2);
-    float glow2 = smoothstep(0.30, 0.64, f2) * 0.40;
+    vec2 w2 = curvedDomainWarp(rotP2 * 1.28 - u_flow * 0.70 + vec2(2.1, -1.5), morphT * 0.66 + 4.9, warpAmt * 1.06);
+    float f2 = curvedFbm(vec3(w2 - u_flow * 0.18, morphT * 0.54 + 3.1));
+    float wMask2 = smoothstep(0.34, 0.77, f2) * (0.42 + 0.58 * cosmosContrast);
 
-    // Field 3 (Tertiary - deep parallax layer)
+    // Field 3 (Tertiary - deep contrasting depth layer)
     vec2 rotP3 = vec2(p.x * 0.88 + p.y * 0.47, -p.x * 0.47 + p.y * 0.88);
-    vec2 w3 = domainWarp(rotP3 * 1.12 + u_flow * 0.36 + vec2(-2.3, 2.9), morphT * 0.44 + 8.7, warpAmt * 0.86);
-    float f3 = fbm3d(vec3(w3 + u_flow * 0.12, morphT * 0.40 + 6.9));
-    float mask3 = smoothstep(0.38, 0.69, f3);
+    vec2 w3 = curvedDomainWarp(rotP3 * 1.04 + u_flow * 0.34 + vec2(-2.0, 2.5), morphT * 0.44 + 7.8, warpAmt * 0.88);
+    float f3 = curvedFbm(vec3(w3 + u_flow * 0.11, morphT * 0.38 + 6.2));
+    float wMask3 = smoothstep(0.26, 0.74, f3);
 
-    // Vivid neon screen blend over obsidian dark space
-    vec3 spaceVoid = vec3(0.008, 0.006, 0.020);
-    vec3 col1 = u_c1 * (pow(mask1, 1.15) * 0.94 + glow1 * 0.56);
-    vec3 col2 = u_c2 * (pow(mask2, 1.15) * 0.88 + glow2 * 0.50);
-    vec3 col3 = u_c3 * (pow(mask3, 1.18) * 0.80);
+    // Smooth inter-color blending where clouds meet (zero broken edges)
+    float overlap12 = smoothstep(0.08, 0.55, wMask1 * wMask2);
+    float overlap13 = smoothstep(0.08, 0.55, wMask1 * wMask3);
+    float overlap23 = smoothstep(0.08, 0.55, wMask2 * wMask3);
 
-    vec3 nebula = spaceVoid;
-    nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col3, 0.0, 0.96));
-    nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col1, 0.0, 0.96));
-    nebula = 1.0 - (1.0 - nebula) * (1.0 - clamp(col2, 0.0, 0.96));
+    vec3 softC1 = mix(u_c1, mix(u_c2, u_c3, 0.35), overlap12 * 0.34 + overlap13 * 0.24);
+    vec3 softC2 = mix(u_c2, mix(u_c1, u_c3, 0.35), overlap12 * 0.34 + overlap23 * 0.24);
+    vec3 softC3 = mix(u_c3, mix(u_c1, u_c2, 0.50), (overlap13 + overlap23) * 0.22);
+
+    float weightSum = wMask1 + wMask2 + wMask3 * 0.85 + 0.001;
+    vec3 blendedHue = (softC1 * wMask1 + softC2 * wMask2 + softC3 * (wMask3 * 0.85)) / weightSum;
+
+    float maxCloud = max(wMask1, wMask2);
+    float gasDensity = clamp(maxCloud * 0.82 + (wMask1 * 0.38 + wMask2 * 0.34 + wMask3 * 0.28) * 0.62, 0.0, 1.0);
+    float smoothDensity = pow(smoothstep(0.08, 0.94, gasDensity), 1.08);
+
+    vec3 spaceVoid = vec3(0.010, 0.008, 0.026);
+    vec3 depthTone = u_c3 * (pow(wMask3, 1.25) * 0.44);
+    vec3 nebula = spaceVoid + depthTone * (0.45 + 0.55 * (1.0 - maxCloud));
+    nebula = mix(nebula, blendedHue * (0.76 + 0.32 * smoothDensity) + depthTone * 0.24, smoothDensity * 0.90);
 
     // Luminous cover aura
-    float coverAura = exp(-dist * (2.02 - u_bass * 0.35));
-    vec3 auraTint = mix(u_c1, u_c2, smoothstep(-0.35, 0.35, p.x));
-    nebula += auraTint * (coverAura * (0.34 + u_bass * 0.16 + u_accent * 0.24));
+    float coverAura = exp(-dist * (2.35 - u_bass * 0.34));
+    vec3 auraTint = mix(softC1, softC2, smoothstep(-0.45, 0.45, p.x));
+    nebula += auraTint * (coverAura * (0.28 + u_bass * 0.14 + u_accent * 0.20));
 
-    // Soft glowing internal plasma veins strictly inside cloud masses
-    vec2 veinWarp = domainWarp(p * 1.55 + u_flow * 0.88, morphT * 0.76 + 11.4, 1.38 + u_mid * 0.30);
-    float veinScalar = fbm3d(vec3(veinWarp, morphT * 0.62 + 2.8));
-    float cloudPresence = clamp(max(mask1, mask2) * 1.15 + mask3 * 0.55, 0.0, 1.0);
-    float veinLife = smoothstep(0.32, 0.68, noise3d(vec3(p * 1.05 + u_flow * 0.35, morphT * 0.45 + 9.2)));
-    float veinCore = exp(-abs(veinScalar - 0.51) * 16.0) * cloudPresence * veinLife;
-    float veinHalo = exp(-abs(veinScalar - 0.51) * 6.0) * cloudPresence * veinLife;
+    // Smooth curved internal plasma filaments inside cloud masses
+    vec2 veinWarp = curvedDomainWarp(p * 1.42 + u_flow * 0.72, morphT * 0.70 + 9.4, 1.26 + u_mid * 0.28);
+    float veinScalar = curvedFbm(vec3(veinWarp, morphT * 0.56 + 2.4));
+    float veinLife = smoothstep(0.28, 0.74, smoothWave(vec3(p * 0.95 + u_flow * 0.32, morphT * 0.42 + 8.1)));
+    float veinZone = clamp(maxCloud * 1.1 + wMask3 * 0.35, 0.0, 1.0) * veinLife;
+    float veinDiff = veinScalar - 0.50;
+    float veinCore = exp(-(veinDiff * veinDiff) * 210.0) * veinZone;
+    float veinHalo = exp(-(veinDiff * veinDiff) * 34.0) * veinZone;
 
-    vec3 veinColor = mix(mix(u_c1, u_c2, mask2 / max(mask1 + mask2, 0.001)), u_cCore, 0.38);
-    float veinBoost = 0.44 + u_high * 0.24 + u_accent * 0.36;
-    nebula += veinColor * (veinCore * veinBoost + veinHalo * veinBoost * 0.48);
+    vec3 veinColor = mix(blendedHue, u_cCore, 0.32);
+    float veinBoost = 0.38 + u_high * 0.22 + u_accent * 0.30;
+    nebula += veinColor * (veinCore * veinBoost + veinHalo * veinBoost * 0.46);
 
     // Fine nebula stardust shimmer
-    float dustNoise = noise3d(vec3(p * 16.0 + u_flow * 1.4, morphT * 1.1));
-    float dustMask = smoothstep(0.84, 0.985, dustNoise) * cloudPresence * (0.18 + u_high * 0.46);
-    nebula += mix(u_cCore, u_c1, 0.35) * dustMask;
+    float dustWave = smoothWave(vec3(p * 11.5 + u_flow * 1.1, morphT * 0.85))
+                   * smoothWave(vec3(p * 17.3 - u_flow * 0.9, morphT * 1.05 + 3.1));
+    float dustMask = smoothstep(0.62, 0.94, dustWave) * veinZone * (0.14 + u_high * 0.36);
+    nebula += mix(u_cCore, softC1, 0.30) * dustMask;
 
-    // Vibrance boost keeps neon hues pure and punchy
+    // Vibrance + soft shoulder highlight compression so colors stay punchy without washing out
     float luma = dot(nebula, vec3(0.299, 0.587, 0.114));
-    nebula = max(mix(vec3(luma), nebula, 1.32), vec3(0.0));
+    nebula = max(mix(vec3(luma), nebula, 1.22), vec3(0.0));
+    float peak = max(max(nebula.r, nebula.g), nebula.b);
+    if (peak > 0.82) {
+      float softPeak = 0.82 + (peak - 0.82) / (1.0 + (peak - 0.82) * 2.4);
+      nebula *= softPeak / peak;
+    }
 
-    // Readability protection behind track title (~0.43) & smooth bottom darkening
+    // Status bar & track title/time readability protection + bottom fade
+    float statusGuard = 0.72 + 0.28 * smoothstep(0.02, 0.13, uv.y);
     float titleBandDist = abs(uv.y - 0.43);
-    float titleGuard = 0.80 + 0.20 * smoothstep(0.02, 0.09, titleBandDist);
-    float bottomFade = smoothstep(0.96, 0.60, uv.y);
-    float accentPulse = 1.0 + u_accent * 0.24 + u_high * 0.10;
+    float titleGuard = 0.68 + 0.32 * smoothstep(0.025, 0.125, titleBandDist);
+    float bottomFade = smoothstep(0.96, 0.59, uv.y);
+    float accentPulse = 1.0 + u_accent * 0.20 + u_high * 0.08;
 
-    vec3 finalRgb = nebula * (titleGuard * bottomFade * u_intensity * accentPulse);
-    finalRgb = max(finalRgb, vec3(0.004, 0.004, 0.012) * (0.35 + 0.65 * bottomFade));
+    vec3 finalRgb = nebula * (statusGuard * titleGuard * bottomFade * u_intensity * accentPulse);
+    finalRgb = max(finalRgb, vec3(0.005, 0.004, 0.014) * (0.35 + 0.65 * bottomFade));
 
     gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0), 1.0);
   }
@@ -526,10 +576,11 @@ export const CosmicLightningBackground: React.FC<CosmicLightningBackgroundProps>
   getAudioBandsRef.current = getAudioBands;
 
   const initialResolved = resolveCoverPalette(trackId, genre, artist, palette);
-  const initialP1 = purifyNebulaColor(initialResolved.primary, 0.80, 0.58);
-  const initialP2 = purifyNebulaColor(initialResolved.secondary, 0.78, 0.56);
-  const initialP3 = purifyNebulaColor(initialResolved.tertiary, 0.74, 0.52);
-  const initialCore = lerpRgb(initialP1, [255, 255, 255], 0.72);
+  const initialP1 = purifyNebulaColor(initialResolved.primary, 0.84, 0.53, 0.56);
+  const initialP2 = purifyNebulaColor(initialResolved.secondary, 0.82, 0.51, 0.55);
+  const initialP3 = purifyNebulaColor(initialResolved.tertiary, 0.78, 0.38, 0.46);
+  const initialCore = lerpRgb(initialP1, [255, 255, 255], 0.68);
+  const targetBrightnessScaleRef = useRef<number>(initialResolved.brightnessScale ?? 0.94);
 
   const currentColorsRef = useRef({
     primary: [...initialP1] as [number, number, number],
@@ -547,19 +598,20 @@ export const CosmicLightningBackground: React.FC<CosmicLightningBackgroundProps>
 
   useEffect(() => {
     const resolved = resolveCoverPalette(trackId, genre, artist, palette);
-    const applyPalette = (p: CoverEnergyPalette) => {
-      const p1 = purifyNebulaColor(p.primary, 0.80, 0.58);
-      const p2 = purifyNebulaColor(p.secondary, 0.78, 0.56);
-      const p3 = purifyNebulaColor(p.tertiary, 0.74, 0.52);
+    const applyPalette = (p: CoverEnergyPalette, alreadyPurified: boolean) => {
+      const p1 = alreadyPurified ? p.primary : purifyNebulaColor(p.primary, 0.84, 0.53, 0.56);
+      const p2 = alreadyPurified ? p.secondary : purifyNebulaColor(p.secondary, 0.82, 0.51, 0.55);
+      const p3 = alreadyPurified ? p.tertiary : purifyNebulaColor(p.tertiary, 0.78, 0.38, 0.46);
+      targetBrightnessScaleRef.current = p.brightnessScale ?? 0.94;
       targetColorsRef.current = {
         primary: p1,
         secondary: p2,
         tertiary: p3,
-        coreHighlight: lerpRgb(p1, [255, 255, 255], 0.72),
+        coreHighlight: lerpRgb(p1, [255, 255, 255], 0.68),
       };
     };
 
-    applyPalette(resolved);
+    applyPalette(resolved, false);
 
     if (coverUrl && !palette) {
       let cancelled = false;
@@ -567,7 +619,7 @@ export const CosmicLightningBackground: React.FC<CosmicLightningBackgroundProps>
       img.crossOrigin = 'anonymous';
       img.onload = () => {
         if (!cancelled) {
-          applyPalette(extractPaletteFromImage(img, resolved));
+          applyPalette(extractPaletteFromImage(img, resolved), true);
         }
       };
       img.src = coverUrl;
@@ -673,7 +725,7 @@ export const CosmicLightningBackground: React.FC<CosmicLightningBackgroundProps>
       const dt = Math.min(0.05, Math.max(0.001, rawDtMs / 1000));
       const playing = isPlayingRef.current;
 
-      const targetIntensity = playing ? 1.06 : 0.88;
+      const targetIntensity = (playing ? 1.04 : 0.86) * targetBrightnessScaleRef.current;
       smoothPlayIntensity += (targetIntensity - smoothPlayIntensity) * Math.min(1, dt * 2.2);
 
       const bands: AudioBands = playing
