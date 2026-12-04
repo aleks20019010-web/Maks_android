@@ -431,7 +431,11 @@ internal fun NowPlayingTab(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = if (!hasAudioPermission) "Нет доступа к музыке" else "Треки не найдены",
+                            text = when {
+                                !hasAudioPermission -> "Нет доступа к музыке"
+                                player.isScanning -> "Сканирую медиатеку..."
+                                else -> "Треки не найдены"
+                            },
                             color = MaksColors.TextSecondary,
                             fontSize = 12.sp,
                             maxLines = 1,

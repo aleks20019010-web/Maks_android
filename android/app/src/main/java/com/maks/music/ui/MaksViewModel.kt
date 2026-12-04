@@ -42,6 +42,10 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun ensureLibraryLoadedOnResume() {
+        app.musicController.ensureLibraryLoadedOnResume()
+    }
+
     fun addMusicFolder(treeUri: Uri) {
         viewModelScope.launch {
             val added = withContext(Dispatchers.IO) {

@@ -1,17 +1,21 @@
 package com.maks.music.media
 
+import android.Manifest
 import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.LruCache
 import android.util.Size
+import androidx.core.content.ContextCompat
 import com.maks.music.core.AssetProvider
 import com.maks.music.core.Phonetic
 import com.maks.music.core.nlu.LocalCatalogLookup
@@ -35,6 +39,7 @@ class LocalLibraryScanner(
     private val genreCachePrefs = context.getSharedPreferences(GENRE_CACHE_PREFS, Context.MODE_PRIVATE)
     private val settingsPrefs = context.getSharedPreferences("maks_settings", Context.MODE_PRIVATE)
     private val indexWriteLock = Any()
+    private val snapshotLock = Any()
     private val scanLock = Any()
     private val foldersLock = Any()
     private val coverDecodeSemaphore = Semaphore(2)
@@ -99,6 +104,100 @@ class LocalLibraryScanner(
         prefs.getStringSet(KEY_FOLDERS, emptySet())?.toSet() ?: emptySet()
     }
 
+    fun hasCustomFolders(): Boolean = collectCustomFolders().isNotEmpty()
+
+    private fun collectCustomFolders(): Set<String> {
+        val folders = LinkedHashSet<String>()
+        folders.addAll(savedFolderUris())
+        val yandexDir = settingsPrefs.getString("yandex_download_dir_uri", "").orEmpty().trim()
+        if (yandexDir.isNotBlank()) {
+            folders.add(yandexDir)
+        }
+        return folders
+    }
+
+    private fun hasAudioReadPermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun loadCachedSnapshot(): List<LocalTrack> {
+        val current = tracks
+        if (current.isNotEmpty()) return current
+
+        val loaded = synchronized(snapshotLock) {
+            val file = File(context.filesDir, SNAPSHOT_FILE_NAME)
+            if (!file.exists() || !file.isFile || file.length() <= 2L) {
+                return@synchronized emptyList()
+            }
+            runCatching {
+                val arr = JSONArray(file.readText(Charsets.UTF_8))
+                val parsed = ArrayList<LocalTrack>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val uriStr = obj.optString("uri").trim()
+                    if (id.isEmpty() || uriStr.isEmpty()) continue
+                    val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
+                    parsed += LocalTrack(
+                        id = id,
+                        contentUri = uri,
+                        artist = obj.optString("artist", ""),
+                        title = obj.optString("title", "Без названия"),
+                        album = obj.optString("album", ""),
+                        genre = obj.optString("genre", ""),
+                        durationMs = obj.optLong("durationMs", 0L),
+                        albumId = obj.optLong("albumId", 0L),
+                        displayName = obj.optString("displayName", ""),
+                    )
+                }
+                parsed
+            }.getOrDefault(emptyList())
+        }
+        if (loaded.isEmpty()) return tracks
+
+        synchronized(scanLock) {
+            if (tracks.isEmpty()) {
+                rebuildIndexes(loaded)
+            }
+            return tracks
+        }
+    }
+
+    private fun saveCachedSnapshot(sourceTracks: List<LocalTrack>) {
+        synchronized(snapshotLock) {
+            runCatching {
+                val arr = JSONArray()
+                for (t in sourceTracks) {
+                    val obj = JSONObject().apply {
+                        put("id", t.id)
+                        put("uri", t.contentUri.toString())
+                        put("artist", t.artist)
+                        put("title", t.title)
+                        put("album", t.album)
+                        put("genre", t.genre)
+                        put("durationMs", t.durationMs)
+                        put("albumId", t.albumId)
+                        put("displayName", t.displayName)
+                    }
+                    arr.put(obj)
+                }
+                val payload = arr.toString()
+                val target = File(context.filesDir, SNAPSHOT_FILE_NAME)
+                val tmp = File(context.filesDir, "$SNAPSHOT_FILE_NAME.tmp")
+                tmp.writeText(payload, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(payload, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
     fun addMusicFolder(treeUri: Uri): Boolean {
         val validTree = runCatching { DocumentsContract.isTreeUri(treeUri) }.getOrDefault(false)
         if (!validTree) return false
@@ -115,20 +214,83 @@ class LocalLibraryScanner(
         settingsPrefs.getInt("ignore_short_tracks_sec", 30)
             .coerceAtLeast(0) * 1000L
 
-    fun scan(exportIndex: Boolean = false): List<LocalTrack> = synchronized(scanLock) {
+    private fun buildProgressiveCopy(source: List<LocalTrack>): List<LocalTrack> {
+        val copy = source.toMutableList()
+        propagateKnownArtistAndAlbumGenres(copy)
+        copy.sortWith(compareBy<LocalTrack>({ it.artist.lowercase() }, { it.title.lowercase() }, { it.id }))
+        return copy
+    }
+
+    fun scan(
+        exportIndex: Boolean = false,
+        onPartialResults: ((List<LocalTrack>) -> Unit)? = null,
+    ): List<LocalTrack> = synchronized(scanLock) {
+        val previousTracks = tracks
         missingThumbIds.clear()
         coverCache.evictAll()
         val result = mutableListOf<LocalTrack>()
         val seenKeys = HashSet<String>()
         val seenTrackIds = HashSet<String>()
         val indexGenres = loadIndexGenreMap()
+        val genreCacheSnapshot = buildMap<String, String> {
+            runCatching {
+                for ((k, v) in genreCachePrefs.all) {
+                    val str = v as? String ?: continue
+                    if (str.isNotBlank() && str != NO_GENRE_SENTINEL) {
+                        put(k, str)
+                    }
+                }
+            }
+        }
 
-        scanMediaStore(result, seenKeys, seenTrackIds, indexGenres)
-        scanCustomFoldersFast(result, seenKeys, seenTrackIds, indexGenres)
+        val mediaStoreOk = scanMediaStore(result, seenKeys, seenTrackIds, indexGenres, genreCacheSnapshot)
+        val customFolders = collectCustomFolders()
+
+        var lastPartialCount = result.size
+        var lastPartialPublishedAtMs = SystemClock.elapsedRealtime()
+        if (result.isNotEmpty() && customFolders.isNotEmpty() && onPartialResults != null) {
+            val partial = buildProgressiveCopy(result)
+            rebuildIndexes(partial)
+            onPartialResults(partial)
+        }
+
+        val safOutcome = scanCustomFoldersFast(
+            folders = customFolders,
+            result = result,
+            seenKeys = seenKeys,
+            seenTrackIds = seenTrackIds,
+            indexGenres = indexGenres,
+            genreCache = genreCacheSnapshot,
+            onProgressBatch = if (onPartialResults != null) {
+                {
+                    val now = SystemClock.elapsedRealtime()
+                    if (result.size - lastPartialCount >= 120 ||
+                        (result.size > lastPartialCount && now - lastPartialPublishedAtMs >= 1_200L)
+                    ) {
+                        lastPartialCount = result.size
+                        lastPartialPublishedAtMs = now
+                        val partial = buildProgressiveCopy(result)
+                        rebuildIndexes(partial)
+                        onPartialResults(partial)
+                    }
+                }
+            } else null,
+        )
+
+        val hasAudioPerm = hasAudioReadPermission()
+        val transientFailure =
+            (!mediaStoreOk && hasAudioPerm) ||
+            (customFolders.isNotEmpty() && safOutcome.hadAnyRootFailure)
+        if (result.isEmpty() && previousTracks.isNotEmpty() &&
+            (transientFailure || (!hasAudioPerm && customFolders.isEmpty()))
+        ) {
+            return@synchronized previousTracks
+        }
 
         propagateKnownArtistAndAlbumGenres(result)
         result.sortWith(compareBy<LocalTrack>({ it.artist.lowercase() }, { it.title.lowercase() }, { it.id }))
         rebuildIndexes(result)
+        saveCachedSnapshot(result)
         if (exportIndex) {
             writeIndexFile(result)
         }
@@ -225,6 +387,7 @@ class LocalLibraryScanner(
         displayName: String,
         size: Long,
         indexGenres: Map<String, String>,
+        genreCache: Map<String, String>,
         folderHints: List<String>,
     ): String {
         val bracketId = extractBracketId(displayName)
@@ -235,13 +398,13 @@ class LocalLibraryScanner(
             val atKey = "at:${normalizeYo(artist.lowercase())}|${normalizeYo(title.lowercase())}"
             indexGenres[atKey]?.takeIf { it.isNotBlank() }?.let { return it }
         }
-        val cachedById = genreCachePrefs.getString(trackId, null)
+        val cachedById = genreCache[trackId]
         if (!cachedById.isNullOrBlank() && cachedById != NO_GENRE_SENTINEL) {
             return cachedById
         }
         if (displayName.isNotBlank() && size > 0L) {
             val sigKey = "sig:${displayName.lowercase()}|$size"
-            val cachedBySig = genreCachePrefs.getString(sigKey, null)
+            val cachedBySig = genreCache[sigKey]
             if (!cachedBySig.isNullOrBlank() && cachedBySig != NO_GENRE_SENTINEL) {
                 return cachedBySig
             }
@@ -255,6 +418,7 @@ class LocalLibraryScanner(
 
     private fun loadLegacyMediaStoreGenreMap(): Map<Long, String> {
         val map = HashMap<Long, String>()
+        val deadlineMs = SystemClock.elapsedRealtime() + 1_500L
         runCatching {
             val genresUri = MediaStore.Audio.Genres.EXTERNAL_CONTENT_URI
             val genres = mutableListOf<Pair<Long, String>>()
@@ -268,7 +432,7 @@ class LocalLibraryScanner(
                 val idIdx = c.getColumnIndex(MediaStore.Audio.Genres._ID)
                 val nameIdx = c.getColumnIndex(MediaStore.Audio.Genres.NAME)
                 if (idIdx >= 0 && nameIdx >= 0) {
-                    while (c.moveToNext()) {
+                    while (c.moveToNext() && genres.size < 60) {
                         val gid = c.getLong(idIdx)
                         val gname = EmbeddedCoverParser.normalizeGenreTag(c.getString(nameIdx))
                         if (gname.isNotBlank()) genres += gid to gname
@@ -276,6 +440,7 @@ class LocalLibraryScanner(
                 }
             }
             for ((gid, gname) in genres) {
+                if (SystemClock.elapsedRealtime() >= deadlineMs) break
                 runCatching {
                     val membersUri = MediaStore.Audio.Genres.Members.getContentUri("external", gid)
                     context.contentResolver.query(
@@ -354,6 +519,7 @@ class LocalLibraryScanner(
             synchronized(scanLock) {
                 if (tracks.size == finalCopy.size) {
                     rebuildIndexes(finalCopy)
+                    saveCachedSnapshot(finalCopy)
                 }
             }
             onBatchUpdated?.invoke(finalCopy)
@@ -461,12 +627,18 @@ class LocalLibraryScanner(
         return digest.joinToString("") { "%02x".format(it) }
     }
 
+    private data class SafScanOutcome(
+        val hadAnyRootFailure: Boolean,
+        val visitedAnyRoot: Boolean,
+    )
+
     private fun scanMediaStore(
         result: MutableList<LocalTrack>,
         seenKeys: MutableSet<String>,
         seenTrackIds: MutableSet<String>,
         indexGenres: Map<String, String>,
-    ) {
+        genreCache: Map<String, String>,
+    ): Boolean {
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         } else {
@@ -497,15 +669,23 @@ class LocalLibraryScanner(
             }
         }.toTypedArray()
 
+        val relPathOnlyProjection = baseProjection.toMutableList().apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Audio.Media.RELATIVE_PATH)
+            }
+        }.toTypedArray()
+
         val sortOrder = "${MediaStore.Audio.Media.ARTIST} ASC, ${MediaStore.Audio.Media.TITLE} ASC"
         val cursor = runCatching {
             context.contentResolver.query(collection, fullProjection, null, null, sortOrder)
         }.getOrNull() ?: runCatching {
-            // Фолбэк для прошивок (MIUI/EMUI/OneUI), где колонка GENRE или RELATIVE_PATH вызывает IllegalArgumentException
+            // Фолбэк для прошивок (MIUI/EMUI/OneUI), где колонка GENRE вызывает IllegalArgumentException, но RELATIVE_PATH доступна
+            context.contentResolver.query(collection, relPathOnlyProjection, null, null, sortOrder)
+        }.getOrNull() ?: runCatching {
             context.contentResolver.query(collection, baseProjection, null, null, null)
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return false
 
-        runCatching {
+        return runCatching {
             cursor.use { c ->
                 val idCol = c.getColumnIndex(MediaStore.Audio.Media._ID)
                 val artistCol = c.getColumnIndex(MediaStore.Audio.Media.ARTIST)
@@ -526,9 +706,9 @@ class LocalLibraryScanner(
                     c.getColumnIndex(MediaStore.Audio.Media.GENRE)
                 } else -1
 
-                if (idCol < 0) return@use
+                if (idCol < 0) return@use false
 
-                val legacyGenreMap = if (genreCol < 0) loadLegacyMediaStoreGenreMap() else emptyMap()
+                val legacyGenreMap = if (genreCol < 0 && c.count > 0) loadLegacyMediaStoreGenreMap() else emptyMap()
                 val minDur = minDurationMs()
 
                 while (c.moveToNext()) {
@@ -571,6 +751,7 @@ class LocalLibraryScanner(
                                 displayName = displayName,
                                 size = size,
                                 indexGenres = indexGenres,
+                                genreCache = genreCache,
                                 folderHints = relFolders,
                             )
                         }
@@ -600,29 +781,29 @@ class LocalLibraryScanner(
                         )
                     }
                 }
+                true
             }
-        }
+        }.getOrDefault(false)
     }
 
     private fun scanCustomFoldersFast(
+        folders: Set<String>,
         result: MutableList<LocalTrack>,
         seenKeys: MutableSet<String>,
         seenTrackIds: MutableSet<String>,
         indexGenres: Map<String, String>,
-    ) {
-        val folders = LinkedHashSet<String>()
-        folders.addAll(savedFolderUris())
-        val yandexDir = settingsPrefs.getString("yandex_download_dir_uri", "").orEmpty().trim()
-        if (yandexDir.isNotBlank()) {
-            folders.add(yandexDir)
-        }
-        if (folders.isEmpty()) return
+        genreCache: Map<String, String>,
+        onProgressBatch: (() -> Unit)? = null,
+    ): SafScanOutcome {
+        if (folders.isEmpty()) return SafScanOutcome(hadAnyRootFailure = false, visitedAnyRoot = false)
 
         val visitedDirIds = HashSet<String>()
+        var hadAnyRootFailure = false
+        var visitedAnyRoot = false
         for (treeUriStr in folders) {
-            runCatching {
+            val ok = runCatching {
                 val treeUri = Uri.parse(treeUriStr)
-                if (!DocumentsContract.isTreeUri(treeUri)) return@runCatching
+                if (!DocumentsContract.isTreeUri(treeUri)) return@runCatching false
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
                 scanDocumentFolderFastRecursive(
                     treeUri = treeUri,
@@ -635,9 +816,13 @@ class LocalLibraryScanner(
                     seenTrackIds = seenTrackIds,
                     visitedDirIds = visitedDirIds,
                     indexGenres = indexGenres,
+                    genreCache = genreCache,
+                    onProgressBatch = onProgressBatch,
                 )
-            }
+            }.getOrDefault(false)
+            if (ok) visitedAnyRoot = true else hadAnyRootFailure = true
         }
+        return SafScanOutcome(hadAnyRootFailure = hadAnyRootFailure, visitedAnyRoot = visitedAnyRoot)
     }
 
     private fun scanDocumentFolderFastRecursive(
@@ -651,10 +836,12 @@ class LocalLibraryScanner(
         seenTrackIds: MutableSet<String>,
         visitedDirIds: MutableSet<String>,
         indexGenres: Map<String, String>,
-    ) {
-        if (depth > 6 || result.size >= MAX_TRACKS) return
+        genreCache: Map<String, String>,
+        onProgressBatch: (() -> Unit)?,
+    ): Boolean {
+        if (depth > 6 || result.size >= MAX_TRACKS) return true
         val dirKey = "${treeUri.authority}|$parentDocId"
-        if (!visitedDirIds.add(dirKey)) return
+        if (!visitedDirIds.add(dirKey)) return true
 
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
@@ -668,22 +855,23 @@ class LocalLibraryScanner(
         // вложенные CursorWindow (предотвращает CursorWindowAllocationException / краш SAF)
         val subDirs = mutableListOf<Pair<String, String>>()
 
-        runCatching {
-            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                if (idCol < 0) return@use
+        val querySucceeded = runCatching {
+            val cursor = context.contentResolver.query(childrenUri, projection, null, null, null) ?: return@runCatching false
+            cursor.use { c ->
+                val idCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                if (idCol < 0) return@use false
 
-                while (cursor.moveToNext()) {
+                while (c.moveToNext()) {
                     if (result.size >= MAX_TRACKS) break
                     runCatching {
-                        val docId = if (!cursor.isNull(idCol)) cursor.getString(idCol) else null
+                        val docId = if (!c.isNull(idCol)) c.getString(idCol) else null
                         if (docId.isNullOrBlank()) return@runCatching
-                        val name = if (nameCol >= 0 && !cursor.isNull(nameCol)) cursor.getString(nameCol).orEmpty() else ""
-                        val mime = if (mimeCol >= 0 && !cursor.isNull(mimeCol)) cursor.getString(mimeCol).orEmpty() else ""
-                        val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
+                        val name = if (nameCol >= 0 && !c.isNull(nameCol)) c.getString(nameCol).orEmpty() else ""
+                        val mime = if (mimeCol >= 0 && !c.isNull(mimeCol)) c.getString(mimeCol).orEmpty() else ""
+                        val size = if (sizeCol >= 0 && !c.isNull(sizeCol)) c.getLong(sizeCol) else 0L
 
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                             if (name.isNotBlank() && !name.startsWith(".")) {
@@ -729,6 +917,7 @@ class LocalLibraryScanner(
                             displayName = name,
                             size = size,
                             indexGenres = indexGenres,
+                            genreCache = genreCache,
                             folderHints = listOfNotNull(
                                 parentFolderName.takeIf { it.isNotBlank() },
                                 grandParentFolderName.takeIf { it.isNotBlank() },
@@ -748,8 +937,11 @@ class LocalLibraryScanner(
                         )
                     }
                 }
+                true
             }
-        }
+        }.getOrDefault(false)
+
+        onProgressBatch?.invoke()
 
         for ((subDocId, subName) in subDirs) {
             if (result.size >= MAX_TRACKS) break
@@ -764,8 +956,11 @@ class LocalLibraryScanner(
                 seenTrackIds = seenTrackIds,
                 visitedDirIds = visitedDirIds,
                 indexGenres = indexGenres,
+                genreCache = genreCache,
+                onProgressBatch = onProgressBatch,
             )
         }
+        return querySucceeded
     }
 
     private fun resolveArtistAndTitle(rawArtist: String, rawTitle: String, displayName: String): Pair<String, String> {
@@ -802,6 +997,7 @@ class LocalLibraryScanner(
         const val NO_GENRE_SENTINEL = "__no_genre__"
         const val KEY_FOLDERS = "saf_folder_uris"
         const val INDEX_FILE_NAME = "local_index.json"
+        const val SNAPSHOT_FILE_NAME = "library_snapshot_v1.json"
         const val MAX_TRACKS = 8000
         const val MAX_COVER_BYTES = 12 * 1024 * 1024
         val BRACKET_ID_SUFFIX_REGEX = Regex("""\s*\[[0-9a-zA-Z_-]{3,24}\]\s*$""")

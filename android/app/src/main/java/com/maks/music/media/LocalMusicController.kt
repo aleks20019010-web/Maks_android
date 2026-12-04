@@ -17,9 +17,11 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.maks.music.core.memory.AppraisalPolicy
 import com.maks.music.core.memory.MusicMemoryDb
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -137,6 +139,8 @@ class LocalMusicController(
     private var consecutivePlaybackErrors: Int = 0
     @Volatile
     private var similarQueueSessionSeq: Long = 0L
+    @Volatile
+    private var lastResumeEnsureScanMs: Long = 0L
     private var yandexSyncJob: Job? = null
     private var trackMetaJob: Job? = null
 
@@ -193,14 +197,17 @@ class LocalMusicController(
             runCatching { memoryDb.seedInitialLikesIfNeeded() }
             cachedBlacklistedTrackIds = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
             cachedBlacklistedArtists = runCatching { memoryDb.getBlacklistedArtists() }.getOrDefault(emptySet())
+            val preloaded = preloadSnapshotIfNeeded()
             val updated = loadCombinedLikedEntries()
-            val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val pool = preloaded.ifEmpty { scanner.allTracks() }.ifEmpty { _uiState.value.allTracks }
             val matchedIds = computeMatchedLikedIds(pool, updated)
             withContext(Dispatchers.Main) {
                 val cur = currentTrack()
                 val curLiked = cur != null && (cur.id in matchedIds || isTrackInLikedEntries(cur, updated))
                 _uiState.update {
                     it.copy(
+                        libraryCount = if (it.allTracks.isEmpty() && pool.isNotEmpty()) pool.size else it.libraryCount,
+                        allTracks = if (it.allTracks.isEmpty() && pool.isNotEmpty()) pool else it.allTracks,
                         likedEntries = updated,
                         likedTrackIds = it.likedTrackIds + matchedIds,
                         isCurrentLiked = it.isCurrentLiked || curLiked,
@@ -209,6 +216,45 @@ class LocalMusicController(
                 if (curLiked) onLikeStateChanged?.invoke(true)
             }
         }
+    }
+
+    private suspend fun preloadSnapshotIfNeeded(): List<LocalTrack> {
+        val current = scanner.allTracks()
+        if (current.isNotEmpty()) {
+            if (_uiState.value.allTracks.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    _uiState.update { state ->
+                        if (state.allTracks.isEmpty()) {
+                            state.copy(libraryCount = current.size, allTracks = current)
+                        } else {
+                            state
+                        }
+                    }
+                }
+            }
+            return current
+        }
+
+        val cached = runCatching { scanner.loadCachedSnapshot() }.getOrDefault(emptyList())
+        if (cached.isNotEmpty()) {
+            val entries = loadCombinedLikedEntries()
+            val matchedLikedIds = computeMatchedLikedIds(cached, entries)
+            withContext(Dispatchers.Main) {
+                _uiState.update { state ->
+                    if (state.allTracks.isEmpty()) {
+                        state.copy(
+                            libraryCount = cached.size,
+                            allTracks = cached,
+                            likedTrackIds = state.likedTrackIds + matchedLikedIds,
+                            likedEntries = if (state.likedEntries.isEmpty()) entries else state.likedEntries,
+                        )
+                    } else {
+                        state
+                    }
+                }
+            }
+        }
+        return cached
     }
 
     private fun loadCombinedLikedEntries(): List<MusicMemoryDb.LikedSeedEntry> {
@@ -379,10 +425,16 @@ class LocalMusicController(
             val fromState = _uiState.value.allTracks
             if (fromState.isNotEmpty()) return fromState
 
+            val fromSnapshot = preloadSnapshotIfNeeded()
+            if (fromSnapshot.isNotEmpty()) return fromSnapshot
+
             if (hasCompletedInitialScan) return emptyList()
         }
 
-        val scanned = runCatching { scanner.scan() }.getOrDefault(emptyList())
+        val scanned = runCatching { scanner.scan() }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            scanner.allTracks()
+        }
         hasCompletedInitialScan = true
         if (scanned.isNotEmpty()) {
             withContext(Dispatchers.Main) {
@@ -437,6 +489,18 @@ class LocalMusicController(
         }
     }
 
+    fun ensureLibraryLoadedOnResume() {
+        val state = _uiState.value
+        if (state.isScanning) return
+        if (state.allTracks.isNotEmpty() && scanner.allTracks().isNotEmpty()) return
+        val now = System.currentTimeMillis()
+        if (now - lastResumeEnsureScanMs < 4_000L) return
+        lastResumeEnsureScanMs = now
+        scope.launch {
+            runCatching { refreshLibrary(forceRescan = true) }
+        }
+    }
+
     suspend fun refreshLibrary(forceRescan: Boolean = false): Int {
         val jobToAwait: Job = synchronized(refreshLock) {
             val active = refreshJob
@@ -448,6 +512,7 @@ class LocalMusicController(
             } else {
                 pendingRescan = false
                 val newJob = scope.launch(Dispatchers.IO) {
+                    preloadSnapshotIfNeeded()
                     withContext(Dispatchers.Main) {
                         _uiState.update { it.copy(isScanning = true) }
                     }
@@ -458,7 +523,29 @@ class LocalMusicController(
                             runCatching { memoryDb.seedInitialLikesIfNeeded() }
                             cachedBlacklistedTrackIds = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
                             cachedBlacklistedArtists = runCatching { memoryDb.getBlacklistedArtists() }.getOrDefault(emptySet())
-                            val list = runCatching { scanner.scan() }.getOrDefault(scanner.allTracks())
+                            val list = runCatching {
+                                scanner.scan(
+                                    onPartialResults = { partial ->
+                                        if (partial.isNotEmpty()) {
+                                            scope.launch(Dispatchers.Main) {
+                                                _uiState.update { state ->
+                                                    if (state.allTracks.isEmpty() || partial.size >= state.allTracks.size) {
+                                                        state.copy(
+                                                            libraryCount = partial.size,
+                                                            allTracks = partial,
+                                                        )
+                                                    } else {
+                                                        state
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                            }.getOrElse { err ->
+                                if (err is CancellationException) throw err
+                                scanner.allTracks()
+                            }
                             hasCompletedInitialScan = true
                             val entries = loadCombinedLikedEntries()
                             val matchedLikedIds = computeMatchedLikedIds(list, entries)
@@ -511,7 +598,7 @@ class LocalMusicController(
                             }
                         }
                     } finally {
-                        withContext(Dispatchers.Main) {
+                        withContext(NonCancellable + Dispatchers.Main) {
                             _uiState.update { it.copy(isScanning = false) }
                         }
                     }

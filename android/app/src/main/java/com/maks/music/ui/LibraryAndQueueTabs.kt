@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -399,43 +400,63 @@ internal fun LibraryTab(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.padding(24.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.LibraryMusic,
-                        contentDescription = null,
-                        tint = MaksColors.TextMuted,
-                        modifier = Modifier.size(44.dp),
-                    )
-                    Text(
-                        text = if (!hasAudioPermission) "Нет доступа к аудиофайлам" else "Аудиофайлы пока не найдены",
-                        color = MaksColors.TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = if (!hasAudioPermission) {
-                            "Выдайте разрешение на чтение аудио или укажите папку с музыкой вручную."
-                        } else {
-                            "Выберите папку с MP3 / FLAC на телефоне или нажмите обновить."
-                        },
-                        color = MaksColors.TextMuted,
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    if (!hasAudioPermission) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(MaksColors.VioletAccent)
-                                .clickable { onRequestAudioPermission() }
-                                .padding(horizontal = 20.dp, vertical = 11.dp),
-                        ) {
-                            Text(
-                                text = "Разрешить доступ к музыке",
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                    if (player.isScanning) {
+                        CircularProgressIndicator(
+                            color = accent,
+                            strokeWidth = 3.dp,
+                            modifier = Modifier.size(40.dp),
+                        )
+                        Text(
+                            text = "Сканируем медиатеку...",
+                            color = MaksColors.TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Ищем аудиофайлы и обновляем индекс треков.",
+                            color = MaksColors.TextMuted,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.LibraryMusic,
+                            contentDescription = null,
+                            tint = MaksColors.TextMuted,
+                            modifier = Modifier.size(44.dp),
+                        )
+                        Text(
+                            text = if (!hasAudioPermission) "Нет доступа к аудиофайлам" else "Аудиофайлы пока не найдены",
+                            color = MaksColors.TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (!hasAudioPermission) {
+                                "Выдайте разрешение на чтение аудио или укажите папку с музыкой вручную."
+                            } else {
+                                "Выберите папку с MP3 / FLAC на телефоне или нажмите обновить."
+                            },
+                            color = MaksColors.TextMuted,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        if (!hasAudioPermission) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(MaksColors.VioletAccent)
+                                    .clickable { onRequestAudioPermission() }
+                                    .padding(horizontal = 20.dp, vertical = 11.dp),
+                            ) {
+                                Text(
+                                    text = "Разрешить доступ к музыке",
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
                     Box(

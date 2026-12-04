@@ -119,6 +119,8 @@ class MainActivity : ComponentActivity() {
         hasAudioPermission = nowGranted
         if (changedToGranted) {
             viewModel.refreshLibrary()
+        } else {
+            viewModel.ensureLibraryLoadedOnResume()
         }
     }
 
