@@ -237,7 +237,7 @@ class TasteMapEngine(
         for (t in tracks) {
             val tKey = MusicMemoryDb.trackKey(t.artist, t.title)
             val isLiked = t.id in likedIds || "ya_${t.id}" in likedIds || (tKey.isNotEmpty() && tKey in likedKeys)
-            val stat = statsById[t.id]
+            val stat = statsById[t.id] ?: tKey.takeIf { it.isNotEmpty() }?.let { statsById[it] }
             val plays = stat?.first ?: 0
             val lastPlay = stat?.second ?: 0L
             val hoursSincePlay = if (lastPlay > 0L) ((now - lastPlay).coerceAtLeast(0L)) / 3_600_000.0 else 999.0
@@ -258,8 +258,9 @@ class TasteMapEngine(
                 (plays24h >= 3 && hoursSincePlay < 22.0) ||
                 (plays >= 5 && hoursSincePlay < 16.0)
 
-            // Забытый фаворит (rediscovery): любимый или высокий рейтинг, но не играл > 5 дней
-            val isForgottenFav = (isLiked || score >= 2.0 || completionRate >= 0.78 && plays >= 2) &&
+            // Забытый фаворит (rediscovery): реально прослушанный ранее любимый или высоко оценённый трек, не игравший > 5 дней
+            val isForgottenFav = plays > 0 && lastPlay > 0L &&
+                (isLiked || score >= 2.0 || (completionRate >= 0.78 && plays >= 2)) &&
                 hoursSincePlay >= 120.0
 
             if (isForgottenFav) {

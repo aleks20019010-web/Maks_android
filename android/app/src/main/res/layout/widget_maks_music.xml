@@ -1,132 +1,265 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/widget_root"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/widget_bg"
-    android:gravity="center_vertical"
-    android:orientation="horizontal"
-    android:paddingStart="12dp"
-    android:paddingTop="12dp"
-    android:paddingEnd="12dp"
-    android:paddingBottom="12dp">
+    android:clipToOutline="true">
 
+    <!-- Динамический размытый фон из обложки текущего трека -->
     <ImageView
-        android:id="@+id/widget_cover"
-        android:layout_width="86dp"
-        android:layout_height="86dp"
-        android:contentDescription="@string/widget_cd_open_app"
+        android:id="@+id/widget_backdrop"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no"
         android:scaleType="centerCrop"
-        android:src="@drawable/widget_cover_placeholder" />
+        android:visibility="gone" />
 
+    <!-- Двухрядная сбалансированная компоновка: заполняет всю высоту, без обрезаний на 3–5 колонках -->
     <LinearLayout
-        android:layout_width="0dp"
-        android:layout_height="wrap_content"
-        android:layout_marginStart="14dp"
-        android:layout_weight="1"
-        android:gravity="center_vertical"
-        android:orientation="vertical">
+        android:id="@+id/widget_root"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:paddingStart="14dp"
+        android:paddingTop="13dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="13dp">
 
-        <LinearLayout
-            android:id="@+id/widget_info_area"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical">
-
-            <TextView
-                android:id="@+id/widget_mode"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:ellipsize="end"
-                android:includeFontPadding="false"
-                android:letterSpacing="0.06"
-                android:maxLines="1"
-                android:text="@string/widget_default_mode"
-                android:textAllCaps="true"
-                android:textColor="#C084FC"
-                android:textSize="10sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/widget_title"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="3dp"
-                android:ellipsize="end"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:text="@string/app_name"
-                android:textColor="#FFFFFF"
-                android:textSize="15sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/widget_artist"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:ellipsize="end"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:text="@string/widget_default_subtitle"
-                android:textColor="#B8B3CC"
-                android:textSize="12sp" />
-        </LinearLayout>
-
+        <!-- Верхний ряд: обложка + бейдж режима, название и исполнитель во всю оставшуюся ширину -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <ImageButton
-                android:id="@+id/widget_btn_prev"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:background="@drawable/widget_btn_subtle"
-                android:contentDescription="@string/widget_cd_prev"
-                android:padding="7dp"
-                android:scaleType="fitCenter"
-                android:src="@drawable/ic_widget_prev" />
+            <ImageView
+                android:id="@+id/widget_cover"
+                android:layout_width="64dp"
+                android:layout_height="64dp"
+                android:contentDescription="@string/widget_cd_open_app"
+                android:scaleType="centerCrop"
+                android:src="@drawable/widget_cover_placeholder" />
 
-            <ImageButton
-                android:id="@+id/widget_btn_play_pause"
-                android:layout_width="44dp"
-                android:layout_height="44dp"
-                android:layout_marginStart="10dp"
-                android:layout_marginEnd="10dp"
-                android:background="@drawable/widget_play_btn_bg"
-                android:contentDescription="@string/widget_cd_play_pause"
-                android:padding="10dp"
-                android:scaleType="fitCenter"
-                android:src="@drawable/ic_widget_play" />
+            <LinearLayout
+                android:id="@+id/widget_info_area"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="13dp"
+                android:layout_weight="1"
+                android:gravity="center_vertical"
+                android:orientation="vertical">
 
-            <ImageButton
-                android:id="@+id/widget_btn_next"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:background="@drawable/widget_btn_subtle"
-                android:contentDescription="@string/widget_cd_next"
-                android:padding="7dp"
-                android:scaleType="fitCenter"
-                android:src="@drawable/ic_widget_next" />
+                <TextView
+                    android:id="@+id/widget_mode"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/widget_mode_badge"
+                    android:ellipsize="end"
+                    android:includeFontPadding="false"
+                    android:letterSpacing="0.06"
+                    android:maxLines="1"
+                    android:paddingStart="8dp"
+                    android:paddingTop="3dp"
+                    android:paddingEnd="8dp"
+                    android:paddingBottom="3dp"
+                    android:text="@string/widget_default_mode"
+                    android:textAllCaps="true"
+                    android:textColor="#E2D4FF"
+                    android:textSize="9.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/widget_title"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="5dp"
+                    android:ellipsize="end"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:shadowColor="#66000000"
+                    android:shadowDy="1"
+                    android:shadowRadius="2"
+                    android:text="@string/app_name"
+                    android:textColor="#FFFFFF"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/widget_artist"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:text="@string/widget_default_subtitle"
+                    android:textColor="#D4D0E6"
+                    android:textSize="12.5sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Гибкий отступ сверху от полосы прогресса -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:importantForAccessibility="no" />
+
+        <!-- Тонкая полоса прогресса с таймкодами -->
+        <LinearLayout
+            android:id="@+id/widget_progress_row"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
             <TextView
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1"
-                android:importantForAccessibility="no" />
+                android:id="@+id/widget_time_elapsed"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:fontFeatureSettings="tnum"
+                android:includeFontPadding="false"
+                android:minWidth="28dp"
+                android:text="0:00"
+                android:textColor="#CCFFFFFF"
+                android:textSize="10sp" />
 
-            <ImageButton
-                android:id="@+id/widget_btn_like"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:background="@drawable/widget_btn_subtle"
-                android:contentDescription="@string/widget_cd_like"
-                android:padding="8dp"
-                android:scaleType="fitCenter"
-                android:src="@drawable/ic_widget_heart_outline" />
+            <ProgressBar
+                android:id="@+id/widget_progress"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="0dp"
+                android:layout_height="4dp"
+                android:layout_weight="1"
+                android:indeterminate="false"
+                android:max="1000"
+                android:progress="0"
+                android:progressDrawable="@drawable/widget_progress_drawable" />
+
+            <TextView
+                android:id="@+id/widget_time_total"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:fontFeatureSettings="tnum"
+                android:gravity="end"
+                android:includeFontPadding="false"
+                android:minWidth="28dp"
+                android:text="0:00"
+                android:textColor="#99FFFFFF"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <!-- Гибкий отступ снизу от полосы прогресса -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:importantForAccessibility="no" />
+
+        <!-- Нижний симметричный ряд управления: Play/Pause строго по центру, равные отступы на любой ширине -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <FrameLayout
+                android:id="@+id/widget_btn_dislike_wrap"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1">
+
+                <ImageButton
+                    android:id="@+id/widget_btn_dislike"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/widget_btn_ghost"
+                    android:contentDescription="@string/widget_cd_dislike"
+                    android:padding="9dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_widget_dislike" />
+            </FrameLayout>
+
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1">
+
+                <ImageButton
+                    android:id="@+id/widget_btn_prev"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/widget_btn_subtle"
+                    android:contentDescription="@string/widget_cd_prev"
+                    android:padding="8dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_widget_prev" />
+            </FrameLayout>
+
+            <FrameLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:layout_marginEnd="4dp">
+
+                <ImageButton
+                    android:id="@+id/widget_btn_play_pause"
+                    android:layout_width="64dp"
+                    android:layout_height="44dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/widget_play_btn_bg"
+                    android:contentDescription="@string/widget_cd_play_pause"
+                    android:padding="10dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_widget_play" />
+            </FrameLayout>
+
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1">
+
+                <ImageButton
+                    android:id="@+id/widget_btn_next"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/widget_btn_subtle"
+                    android:contentDescription="@string/widget_cd_next"
+                    android:padding="8dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_widget_next" />
+            </FrameLayout>
+
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1">
+
+                <ImageButton
+                    android:id="@+id/widget_btn_like"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/widget_btn_ghost"
+                    android:contentDescription="@string/widget_cd_like"
+                    android:padding="8dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_widget_heart_outline" />
+            </FrameLayout>
         </LinearLayout>
     </LinearLayout>
-</LinearLayout>
+
+    <!-- Стеклянный блик и тонкая контурная рамка поверх размытого фона -->
+    <ImageView
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/widget_border_overlay"
+        android:importantForAccessibility="no" />
+</FrameLayout>

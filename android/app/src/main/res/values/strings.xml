@@ -9,4 +9,5 @@
     <string name="widget_cd_play_pause">Воспроизведение или пауза</string>
     <string name="widget_cd_next">Следующий трек</string>
     <string name="widget_cd_like">Нравится</string>
+    <string name="widget_cd_dislike">Не нравится</string>
 </resources>

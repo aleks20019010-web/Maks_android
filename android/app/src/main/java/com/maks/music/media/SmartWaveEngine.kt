@@ -859,7 +859,7 @@ class SmartWaveEngine(
 
         // Базовый скор сочетает долгосрочный вес, байесовскую конверсию дослушиваний и привычку по времени суток
         var score = (exp((w * 0.22).coerceIn(-1.4, 1.9)) * bayesianArtist) + (habit * 0.16).coerceAtMost(1.5)
-        if (isLiked) score *= 1.42
+        if (isLiked && settings.character != WaveCharacter.FORGOTTEN) score *= 1.42
 
         if (affinity != null) {
             val affinityFactor = (1.0 + affinity.score * 0.14).coerceIn(0.38, 2.05)
@@ -939,10 +939,16 @@ class SmartWaveEngine(
         val scoreCore = base * (if (isLiked) 1.55 else 1.0) * (if (bayesianArtist >= 1.15) 1.30 else 0.92)
         val scoreFlow = base * (if (isRisingGem) 1.25 else 1.0)
         val scoreRediscovery = base * when {
-            isForgottenFavorite -> 2.50
-            playCount > 0 && hoursAgo > 120.0 -> 2.25
-            (isLiked || playCount > 0) && hoursAgo > 48.0 -> 1.85
-            lastPlayed == 0L -> 1.35
+            settings.character == WaveCharacter.FORGOTTEN -> when {
+                playCount > 0 && lastPlayed > 0L && hoursAgo >= 120.0 -> if (isLiked) 1.55 else 2.25
+                playCount > 0 && lastPlayed > 0L && hoursAgo >= 48.0 -> if (isLiked) 1.25 else 1.85
+                lastPlayed == 0L -> if (isLiked) 0.45 else 1.55
+                else -> 0.45
+            }
+            isForgottenFavorite -> 2.30
+            playCount > 0 && lastPlayed > 0L && hoursAgo > 120.0 -> 2.15
+            playCount > 0 && lastPlayed > 0L && hoursAgo > 48.0 -> 1.75
+            lastPlayed == 0L -> 1.25
             else -> 0.55
         }
         val scoreExploration = base * when {
@@ -1183,28 +1189,29 @@ class SmartWaveEngine(
             WaveCharacter.ALL -> pool
             WaveCharacter.FAVORITES -> pool.filter { t -> isTrackLiked(t, likedIds, likedKeys) }
             WaveCharacter.FORGOTTEN -> {
-                // Tier 1: треки из истории или лайков, которые реально слушали раньше и не включали >= 5 дней (или >= 2 дней)
+                // Tier 1: треки, которые реально слушали ранее (plays > 0) и не включали >= 5 дней (или >= 2 дней).
+                // Важно: никогда не игравшие лайкнутые треки (lastTs == 0) не должны запирать Tier 1 и превращать волну в «Любимое».
                 val tier1FiveDays = pool.filter { t ->
                     val stat = resolveTrackStat(t, trackStats)
                     val plays = stat?.first ?: 0
                     val lastTs = stat?.second ?: 0L
-                    (plays > 0 && lastTs in 1 until fiveDaysAgo) ||
-                        (isTrackLiked(t, likedIds, likedKeys) && (lastTs == 0L || lastTs < fiveDaysAgo))
+                    plays > 0 && lastTs in 1 until fiveDaysAgo
                 }
-                val tier1TwoDays = if (tier1FiveDays.size >= 5) {
+                val tier1TwoDays = if (tier1FiveDays.size >= 8) {
                     tier1FiveDays
                 } else {
                     pool.filter { t ->
                         val stat = resolveTrackStat(t, trackStats)
                         val plays = stat?.first ?: 0
                         val lastTs = stat?.second ?: 0L
-                        (plays > 0 && lastTs in 1 until twoDaysAgo) ||
-                            (isTrackLiked(t, likedIds, likedKeys) && (lastTs == 0L || lastTs < twoDaysAgo))
+                        plays > 0 && lastTs in 1 until twoDaysAgo
                     }
                 }
-                // Tier 2: если в БД приложения ещё мало старой истории по этому жанру, берём все треки этого жанра/языка
-                // из медиатеки, которые НЕ включались за последние 48 часов (давно лежащие на телефоне треки)
-                if (tier1TwoDays.size >= 8) {
+                // Если в Tier 1 достаточно разнообразных треков (включая не только избранное) — используем их.
+                // Иначе расширяем пул на все треки медиатеки, не звучавшие >= 48 часов (или >= 6 часов в мягком фоллбэке).
+                val tier1NonLikedCount = tier1TwoDays.count { !isTrackLiked(it, likedIds, likedKeys) }
+                val hasNonLikedInPool = pool.any { !isTrackLiked(it, likedIds, likedKeys) }
+                if (tier1TwoDays.size >= 12 && (tier1NonLikedCount >= 4 || !hasNonLikedInPool)) {
                     tier1TwoDays
                 } else {
                     val notPlayed48h = pool.filter { t ->
