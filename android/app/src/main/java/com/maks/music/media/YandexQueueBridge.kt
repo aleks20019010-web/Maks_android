@@ -165,21 +165,37 @@ class YandexQueueBridge(
     private fun isYandexWaveTrack(track: LocalTrack): Boolean =
         track.id.startsWith(YA_PREFIX) || track.displayName.startsWith(YA_LOCAL_MARKER)
 
+    suspend fun searchTrackMetas(
+        query: String,
+        limit: Int = 15,
+    ): List<YandexTrackMeta> {
+        if (query.isBlank() || !client.isConfigured() || client.isTemporarilyDown() || !client.isNetworkAllowed()) {
+            return emptyList()
+        }
+        return client.searchTracks(query.trim(), limit = limit)
+    }
+
+    suspend fun resolveMetaToTrack(
+        meta: YandexTrackMeta,
+        localTracks: List<LocalTrack>,
+    ): LocalTrack? = resolveMetaToLocalTrack(meta, localTracks, markAsWaveLocal = false)
+
     suspend fun searchAndDownloadTracks(
         query: String,
         localTracks: List<LocalTrack>,
         limit: Int = PREFETCH_AHEAD,
+        maxDownloads: Int = 1,
     ): List<LocalTrack> {
-        if (!client.isConfigured() || client.isTemporarilyDown()) return emptyList()
-        val metas = client.searchTracks(query, limit = limit)
+        val metas = searchTrackMetas(query, limit = limit)
         if (metas.isEmpty()) return emptyList()
 
+        val targetCount = maxDownloads.coerceAtLeast(1)
         val result = mutableListOf<LocalTrack>()
         for (meta in metas) {
             val resolved = resolveMetaToLocalTrack(meta, localTracks, markAsWaveLocal = false)
             if (resolved != null) {
                 result.add(resolved)
-                if (result.size >= 1) break
+                if (result.size >= targetCount) break
             }
         }
         return result

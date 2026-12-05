@@ -237,4 +237,29 @@ class MusicCoreTest {
         assertFalse(com.maks.music.media.LocalTrack.detectRussian("Motorhead", "Ace of Spades", "metal", "Motorhead - Ace of Spades.mp3"))
         assertFalse(com.maks.music.media.LocalTrack.detectRussian("Metallica", "Nothing Else Matters", "rock metal", "Metallica - Nothing Else Matters.mp3"))
     }
+
+    @Test
+    fun `bare queries without play trigger resolve known entities and direct text search`() {
+        val kish = pipeline.process("Король и Шут")
+        assertEquals(DecisionAction.EXECUTE, kish.action)
+        assertEquals("play_artist", kish.command.action)
+        assertEquals("Король и Шут", kish.command.entity?.value)
+
+        val gorshok = pipeline.process("Горшка")
+        assertEquals(DecisionAction.EXECUTE, gorshok.action)
+        assertEquals("play_artist", gorshok.command.action)
+        assertEquals("Король и Шут", gorshok.command.entity?.value)
+
+        val genre = pipeline.process("рок")
+        assertEquals(DecisionAction.EXECUTE, genre.action)
+        assertEquals("play_genre", genre.command.action)
+
+        val voiceUnknown = pipeline.process("Неизвестный Горизонт", allowBareSearch = false)
+        assertEquals(DecisionAction.FALLBACK, voiceUnknown.action)
+
+        val textUnknown = pipeline.process("Неизвестный Горизонт", allowBareSearch = true)
+        assertEquals(DecisionAction.EXECUTE, textUnknown.action)
+        assertEquals("play_search", textUnknown.command.action)
+        assertEquals("неизвестный горизонт", textUnknown.command.entity?.value)
+    }
 }

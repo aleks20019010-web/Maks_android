@@ -44,6 +44,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -65,6 +66,9 @@ import androidx.compose.ui.unit.sp
 import com.maks.music.core.memory.MusicMemoryDb
 import com.maks.music.media.LocalTrack
 import com.maks.music.media.PlayerUiState
+import com.maks.music.media.YandexTrackMeta
+import kotlinx.coroutines.delay
+import java.util.Locale
 
 private enum class LibraryFilter(val label: String) {
     ALL("Все"),
@@ -249,22 +253,62 @@ internal fun LibraryTab(
     onPlayArtist: (String) -> Unit,
     onPlayTrack: (List<LocalTrack>, Int, String) -> Unit,
     onToggleLikeTrack: (LocalTrack) -> Unit,
+    yandexConnected: Boolean = false,
+    onSearchYandex: suspend (String) -> List<YandexTrackMeta> = { emptyList() },
+    onPlayYandexTrack: (YandexTrackMeta, List<YandexTrackMeta>, String, (Boolean) -> Unit) -> Unit = { _, _, _, done -> done(false) },
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(LibraryFilter.ALL) }
+    var yandexResults by remember { mutableStateOf<List<YandexTrackMeta>>(emptyList()) }
+    var yandexLoading by remember { mutableStateOf(false) }
+    var yandexSearchedQuery by remember { mutableStateOf("") }
+    var manualYandexQuery by remember { mutableStateOf("") }
+    var loadingYandexTrackId by remember { mutableStateOf<String?>(null) }
 
-    val filteredTracks = remember(player.allTracks, player.likedTrackIds, searchQuery, filter) {
+    val trimmedQuery = searchQuery.trim()
+
+    val filteredTracks = remember(player.allTracks, player.likedTrackIds, trimmedQuery, filter) {
         val base = when (filter) {
             LibraryFilter.LIKED -> player.allTracks.filter { it.id in player.likedTrackIds }
             else -> player.allTracks
         }
-        val q = searchQuery.trim().lowercase()
+        val q = trimmedQuery.lowercase().replace('ё', 'е')
         if (q.isEmpty()) base
         else base.filter {
-            it.title.lowercase().contains(q) ||
-                it.artist.lowercase().contains(q) ||
-                it.album.lowercase().contains(q)
+            it.title.lowercase().replace('ё', 'е').contains(q) ||
+                it.artist.lowercase().replace('ё', 'е').contains(q) ||
+                it.album.lowercase().replace('ё', 'е').contains(q)
         }
+    }
+
+    val shouldAutoSearchYandex = yandexConnected && trimmedQuery.length >= 2 && filteredTracks.isEmpty()
+    val shouldShowYandexFooterResults = yandexConnected && trimmedQuery.length >= 2 && manualYandexQuery == trimmedQuery
+
+    LaunchedEffect(trimmedQuery, yandexConnected, shouldAutoSearchYandex, manualYandexQuery) {
+        if (!yandexConnected || trimmedQuery.length < 2) {
+            yandexResults = emptyList()
+            yandexSearchedQuery = ""
+            yandexLoading = false
+            return@LaunchedEffect
+        }
+        val isManual = manualYandexQuery == trimmedQuery
+        if (!shouldAutoSearchYandex && !isManual) {
+            if (yandexSearchedQuery != trimmedQuery) {
+                yandexResults = emptyList()
+                yandexSearchedQuery = ""
+            }
+            yandexLoading = false
+            return@LaunchedEffect
+        }
+        if (yandexSearchedQuery == trimmedQuery && !yandexLoading) return@LaunchedEffect
+        if (!isManual) {
+            delay(420L)
+        }
+        yandexLoading = true
+        val res = runCatching { onSearchYandex(trimmedQuery) }.getOrDefault(emptyList())
+        yandexResults = res
+        yandexSearchedQuery = trimmedQuery
+        yandexLoading = false
     }
 
     val artistsGrouped = remember(filteredTracks) {
@@ -389,7 +433,7 @@ internal fun LibraryTab(
             }
         }
 
-        if (player.allTracks.isEmpty()) {
+        if (player.allTracks.isEmpty() && !(yandexConnected && trimmedQuery.length >= 2)) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -477,7 +521,7 @@ internal fun LibraryTab(
                     }
                 }
             }
-        } else if (filter == LibraryFilter.ARTISTS) {
+        } else if (filter == LibraryFilter.ARTISTS && (artistsGrouped.isNotEmpty() || trimmedQuery.isEmpty())) {
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -527,6 +571,58 @@ internal fun LibraryTab(
                     }
                 }
             }
+        } else if (filteredTracks.isEmpty() && trimmedQuery.isNotEmpty()) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(bottom = 12.dp),
+            ) {
+                item {
+                    YandexSearchSectionHeader(
+                        title = if (yandexConnected) "Поиск в Яндекс Музыке" else "Ничего не найдено",
+                        subtitle = if (yandexConnected) {
+                            "В локальной медиатеке нет «$trimmedQuery»"
+                        } else {
+                            "По запросу «$trimmedQuery» нет треков на устройстве"
+                        },
+                        isLoading = yandexLoading,
+                    )
+                }
+                if (yandexConnected && !yandexLoading && yandexSearchedQuery == trimmedQuery && yandexResults.isEmpty()) {
+                    item {
+                        Text(
+                            text = "В Яндекс Музыке по запросу «$trimmedQuery» тоже ничего не нашлось.",
+                            color = MaksColors.TextMuted,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp),
+                        )
+                    }
+                } else if (yandexConnected && trimmedQuery.length < 2) {
+                    item {
+                        Text(
+                            text = "Введите минимум 2 символа для поиска в Яндекс Музыке.",
+                            color = MaksColors.TextMuted,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                        )
+                    }
+                } else if (yandexConnected) {
+                    itemsIndexed(yandexResults, key = { _, m -> "ya_res_${m.id}" }) { _, meta ->
+                        YandexSearchResultRow(
+                            meta = meta,
+                            isDownloading = loadingYandexTrackId == meta.id,
+                            accent = accent,
+                            onClick = {
+                                if (loadingYandexTrackId != null) return@YandexSearchResultRow
+                                loadingYandexTrackId = meta.id
+                                onPlayYandexTrack(meta, yandexResults, trimmedQuery) {
+                                    loadingYandexTrackId = null
+                                }
+                            },
+                        )
+                    }
+                }
+            }
         } else {
             LazyColumn(
                 modifier = Modifier.weight(1f),
@@ -550,8 +646,198 @@ internal fun LibraryTab(
                         onToggleLike = { onToggleLikeTrack(track) },
                     )
                 }
+
+                if (yandexConnected && trimmedQuery.length >= 2) {
+                    if (!shouldShowYandexFooterResults) {
+                        item(key = "ya_footer_btn") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 10.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(MaksColors.SpaceSurface)
+                                    .border(1.dp, MaksColors.CyanAccent.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                                    .clickable { manualYandexQuery = trimmedQuery }
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    tint = MaksColors.CyanAccent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Искать «$trimmedQuery» в Яндекс Музыке",
+                                    color = MaksColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    } else {
+                        item(key = "ya_footer_header") {
+                            Spacer(Modifier.height(10.dp))
+                            YandexSearchSectionHeader(
+                                title = "Яндекс Музыка",
+                                subtitle = "Результаты по запросу «$trimmedQuery»",
+                                isLoading = yandexLoading,
+                            )
+                        }
+                        if (!yandexLoading && yandexSearchedQuery == trimmedQuery && yandexResults.isEmpty()) {
+                            item(key = "ya_footer_empty") {
+                                Text(
+                                    text = "Ничего дополнительного не нашлось.",
+                                    color = MaksColors.TextMuted,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                                )
+                            }
+                        } else {
+                            itemsIndexed(yandexResults, key = { _, m -> "ya_foot_${m.id}" }) { _, meta ->
+                                YandexSearchResultRow(
+                                    meta = meta,
+                                    isDownloading = loadingYandexTrackId == meta.id,
+                                    accent = accent,
+                                    onClick = {
+                                        if (loadingYandexTrackId != null) return@YandexSearchResultRow
+                                        loadingYandexTrackId = meta.id
+                                        onPlayYandexTrack(meta, yandexResults, trimmedQuery) {
+                                            loadingYandexTrackId = null
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun YandexSearchSectionHeader(
+    title: String,
+    subtitle: String,
+    isLoading: Boolean,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                color = MaksColors.TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = subtitle,
+                color = MaksColors.TextMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (isLoading) {
+            CircularProgressIndicator(
+                color = MaksColors.CyanAccent,
+                strokeWidth = 2.2.dp,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun YandexSearchResultRow(
+    meta: YandexTrackMeta,
+    isDownloading: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+) {
+    val durText = if (meta.durationMs > 0L) {
+        val totalSec = meta.durationMs / 1000L
+        String.format(Locale.US, "%d:%02d", totalSec / 60L, totalSec % 60L)
+    } else {
+        ""
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaksColors.SpaceSurface)
+            .border(
+                1.dp,
+                if (isDownloading) accent.copy(alpha = 0.65f) else MaksColors.SpaceBorder,
+                RoundedCornerShape(14.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaksColors.WarningAmber.copy(alpha = 0.16f))
+                .border(1.dp, MaksColors.WarningAmber.copy(alpha = 0.4f), RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isDownloading) {
+                CircularProgressIndicator(
+                    color = accent,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp),
+                )
+            } else {
+                Text(
+                    text = "Я",
+                    color = MaksColors.WarningAmber,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = meta.title.ifBlank { "Без названия" },
+                color = MaksColors.TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = meta.artist.ifBlank { "Неизвестный артист" },
+                color = MaksColors.TextMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (durText.isNotEmpty()) {
+            Text(
+                text = durText,
+                color = MaksColors.TextMuted,
+                fontSize = 11.sp,
+            )
+        }
+        Icon(
+            imageVector = Icons.Rounded.PlayArrow,
+            contentDescription = "Включить из Яндекс Музыки",
+            tint = if (isDownloading) accent else MaksColors.TextSecondary,
+            modifier = Modifier.size(20.dp),
+        )
     }
 }
 

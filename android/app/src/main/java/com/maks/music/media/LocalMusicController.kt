@@ -1288,6 +1288,7 @@ class LocalMusicController(
         },
     )
     private var genreEnrichJob: Job? = null
+    private var yandexSearchJob: Job? = null
 
     @Volatile
     private var isWaveMode: Boolean = false
@@ -1295,6 +1296,8 @@ class LocalMusicController(
     fun setYandexToken(token: String) = yandexClient.setToken(token)
     fun getYandexToken(): String = yandexClient.getToken()
     fun isYandexConfigured(): Boolean = yandexClient.isConfigured()
+    fun isYandexSearchAvailable(): Boolean =
+        yandexClient.isConfigured() && !yandexClient.isTemporarilyDown() && yandexClient.isNetworkAllowed()
 
     private fun triggerWavePrefetchIfNeeded() {
         if (!isWaveMode || currentWaveSettings.character == WaveCharacter.FAVORITES) return
@@ -1585,6 +1588,7 @@ class LocalMusicController(
         if (cached.isNotEmpty()) {
             val list = scanner.findByArtist(artist, cachedBlacklistedTrackIds)
             if (list.isEmpty()) return false
+            yandexSearchJob?.cancel()
             isWaveMode = false
             yandexBridge.resetWaveSession()
             if (list.size < 8 && cached.size > list.size) {
@@ -1715,6 +1719,7 @@ class LocalMusicController(
         if (cached.isEmpty()) return null
         val list = scanner.searchLocal(query, cachedBlacklistedTrackIds, language)
         if (list.isEmpty()) return null
+        yandexSearchJob?.cancel()
         isWaveMode = false
         yandexBridge.resetWaveSession()
         enqueueWithSimilarTracks(
@@ -1725,6 +1730,191 @@ class LocalMusicController(
             pinFirstTrack = true,
         )
         return list.first()
+    }
+
+    suspend fun searchYandexCatalog(query: String, limit: Int = 15): List<YandexTrackMeta> {
+        val clean = query.trim()
+        if (clean.length < 2 || !isYandexSearchAvailable()) return emptyList()
+        return runCatching { yandexBridge.searchTrackMetas(clean, limit = limit) }
+            .getOrDefault(emptyList())
+    }
+
+    /**
+     * Фолбэк-поиск и запуск трека из Яндекс Музыки, если в локальной медиатеке ничего не нашлось.
+     * Первый найденный трек стартует сразу, остальные (до 3) подкачиваются в фон и ставятся следом.
+     */
+    fun playFromYandexSearchAsync(
+        query: String,
+        language: String? = null,
+        isArtistQuery: Boolean = false,
+        onResult: (LocalTrack?) -> Unit,
+    ) {
+        val clean = query.trim()
+        if (clean.isEmpty() || !isYandexSearchAvailable()) {
+            onResult(null)
+            return
+        }
+        yandexSearchJob?.cancel()
+        yandexSearchJob = scope.launch(Dispatchers.IO) {
+            val localPool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val blacklisted = runCatching { memoryDb.getBlacklistedTrackIds() }
+                .getOrDefault(cachedBlacklistedTrackIds)
+            val rawMetas = runCatching {
+                yandexBridge.searchTrackMetas(clean, limit = if (isArtistQuery) 12 else 8)
+            }.getOrDefault(emptyList())
+                .filter { "ya_${it.id}" !in blacklisted }
+
+            if (rawMetas.isEmpty()) {
+                withContext(Dispatchers.Main) { onResult(null) }
+                return@launch
+            }
+
+            val orderedMetas = if (language != null) {
+                val langMatched = rawMetas.filter { meta ->
+                    val probe = "${meta.artist} ${meta.title}"
+                    val hasCyr = probe.any { ch -> ch in '\u0410'..'\u044F' || ch == '\u0401' || ch == '\u0451' }
+                    if (language == "russian") hasCyr else !hasCyr
+                }
+                langMatched.ifEmpty { rawMetas }
+            } else {
+                rawMetas
+            }
+
+            var firstTrack: LocalTrack? = null
+            var firstIdx = -1
+            for (i in orderedMetas.indices) {
+                val resolved = runCatching {
+                    yandexBridge.resolveMetaToTrack(orderedMetas[i], localPool)
+                }.getOrNull()
+                if (resolved != null && resolved.id !in blacklisted) {
+                    firstTrack = resolved
+                    firstIdx = i
+                    break
+                }
+            }
+
+            val started = firstTrack
+            if (started == null) {
+                withContext(Dispatchers.Main) { onResult(null) }
+                return@launch
+            }
+
+            val label = if (isArtistQuery) "$clean · Яндекс" else "Яндекс · $clean"
+            var activeSessionSeq = 0L
+            withContext(Dispatchers.Main) {
+                isWaveMode = false
+                yandexBridge.resetWaveSession()
+                if (localPool.isNotEmpty()) {
+                    enqueueWithSimilarTracks(
+                        exactMatches = listOf(started),
+                        pool = localPool,
+                        modeLabel = label,
+                        language = language,
+                        pinFirstTrack = true,
+                    )
+                    activeSessionSeq = similarQueueSessionSeq
+                } else {
+                    activeSessionSeq = ++similarQueueSessionSeq
+                    startQueue(listOf(started), label, pinFirstTrack = true)
+                }
+                onResult(started)
+            }
+
+            // Фоново подгружаем ещё несколько релевантных треков (особенно полезно для поиска по артисту)
+            val followCount = if (isArtistQuery) 4 else 2
+            val followMetas = orderedMetas.drop(firstIdx + 1).take(followCount + 3)
+            var inserted = 0
+            for (meta in followMetas) {
+                if (inserted >= followCount) break
+                val extra = runCatching {
+                    yandexBridge.resolveMetaToTrack(meta, localPool)
+                }.getOrNull() ?: continue
+                if (extra.id in blacklisted) continue
+                withContext(Dispatchers.Main) {
+                    if (isWaveMode || similarQueueSessionSeq != activeSessionSeq) return@withContext
+                    val exists = queue.any {
+                        it.id == extra.id ||
+                            MusicMemoryDb.trackKey(it.artist, it.title) == MusicMemoryDb.trackKey(extra.artist, extra.title)
+                    }
+                    if (!exists) {
+                        val insertAt = (currentIndex + 1 + inserted).coerceIn(0, queue.size)
+                        val updated = queue.toMutableList().apply { add(insertAt, extra) }
+                        queue = updated
+                        originalQueue = originalQueue.toMutableList().apply {
+                            add(insertAt.coerceIn(0, size), extra)
+                        }
+                        _uiState.update { it.copy(queue = queue) }
+                        inserted++
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Запускает конкретный трек, выбранный пользователем из результатов поиска Яндекс Музыки в Медиатеке.
+     */
+    fun playYandexSearchMeta(
+        meta: YandexTrackMeta,
+        siblingMetas: List<YandexTrackMeta> = emptyList(),
+        queryLabel: String = "",
+        onFinished: ((LocalTrack?) -> Unit)? = null,
+    ) {
+        if (!isYandexSearchAvailable()) {
+            onFinished?.invoke(null)
+            return
+        }
+        yandexSearchJob?.cancel()
+        yandexSearchJob = scope.launch(Dispatchers.IO) {
+            val localPool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val resolved = runCatching { yandexBridge.resolveMetaToTrack(meta, localPool) }.getOrNull()
+            if (resolved == null) {
+                withContext(Dispatchers.Main) { onFinished?.invoke(null) }
+                return@launch
+            }
+            val label = if (queryLabel.isNotBlank()) "Яндекс · $queryLabel" else "Яндекс Музыка"
+            var activeSessionSeq = 0L
+            withContext(Dispatchers.Main) {
+                isWaveMode = false
+                yandexBridge.resetWaveSession()
+                if (localPool.isNotEmpty()) {
+                    enqueueWithSimilarTracks(
+                        exactMatches = listOf(resolved),
+                        pool = localPool,
+                        modeLabel = label,
+                        language = null,
+                        pinFirstTrack = true,
+                    )
+                    activeSessionSeq = similarQueueSessionSeq
+                } else {
+                    activeSessionSeq = ++similarQueueSessionSeq
+                    startQueue(listOf(resolved), label, pinFirstTrack = true)
+                }
+                onFinished?.invoke(resolved)
+            }
+
+            val nextMetas = siblingMetas.filter { it.id != meta.id }.take(3)
+            var inserted = 0
+            for (next in nextMetas) {
+                val extra = runCatching { yandexBridge.resolveMetaToTrack(next, localPool) }.getOrNull() ?: continue
+                withContext(Dispatchers.Main) {
+                    if (isWaveMode || similarQueueSessionSeq != activeSessionSeq) return@withContext
+                    val exists = queue.any {
+                        it.id == extra.id ||
+                            MusicMemoryDb.trackKey(it.artist, it.title) == MusicMemoryDb.trackKey(extra.artist, extra.title)
+                    }
+                    if (!exists) {
+                        val insertAt = (currentIndex + 1 + inserted).coerceIn(0, queue.size)
+                        queue = queue.toMutableList().apply { add(insertAt, extra) }
+                        originalQueue = originalQueue.toMutableList().apply {
+                            add(insertAt.coerceIn(0, size), extra)
+                        }
+                        _uiState.update { it.copy(queue = queue) }
+                        inserted++
+                    }
+                }
+            }
+        }
     }
 
     private fun enqueueWithSimilarTracks(

@@ -15,6 +15,7 @@ import com.maks.music.media.LocalLibraryScanner
 import com.maks.music.media.LocalTrack
 import com.maks.music.media.PlayerUiState
 import com.maks.music.media.WaveSettings
+import com.maks.music.media.YandexTrackMeta
 import com.maks.music.voice.VoiceEngineState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
@@ -142,6 +143,28 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
     fun setYandexToken(token: String) {
         app.settingsStore.setYandexToken(token)
         app.musicController.setYandexToken(token)
+    }
+
+    fun isYandexConfigured(): Boolean = app.musicController.isYandexConfigured()
+    suspend fun searchYandexCatalog(query: String, limit: Int = 15): List<YandexTrackMeta> =
+        app.musicController.searchYandexCatalog(query, limit)
+
+    fun playYandexTrack(
+        meta: YandexTrackMeta,
+        siblingMetas: List<YandexTrackMeta> = emptyList(),
+        queryLabel: String = "",
+        onFinished: (Boolean) -> Unit = {},
+    ) {
+        app.musicController.playYandexSearchMeta(
+            meta = meta,
+            siblingMetas = siblingMetas,
+            queryLabel = queryLabel,
+        ) { started ->
+            if (started == null) {
+                Toast.makeText(app, "Не удалось загрузить трек из Яндекс Музыки", Toast.LENGTH_SHORT).show()
+            }
+            onFinished(started != null)
+        }
     }
 
     suspend fun testYandexConnection(): Result<String> = app.musicController.yandexClient.testConnection()

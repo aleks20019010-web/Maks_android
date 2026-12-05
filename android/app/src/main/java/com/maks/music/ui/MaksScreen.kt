@@ -776,6 +776,7 @@ fun MaksScreen(
     onShutdownApp: () -> Unit,
 ) {
     val player by viewModel.playerState.collectAsState()
+    val settings by viewModel.settingsState.collectAsState()
     val banner by viewModel.banner.collectAsState()
     val voiceState by viewModel.voiceState.collectAsState()
     val micLevel by viewModel.micLevel.collectAsState()
@@ -955,6 +956,17 @@ fun MaksScreen(
                             playerViewMode = PlayerViewMode.PLAYER
                         },
                         onToggleLikeTrack = { viewModel.toggleLikeTrack(it) },
+                        yandexConnected = settings.yandexToken.isNotBlank() || viewModel.isYandexConfigured(),
+                        onSearchYandex = { q -> viewModel.searchYandexCatalog(q) },
+                        onPlayYandexTrack = { meta, siblings, q, done ->
+                            viewModel.playYandexTrack(meta, siblings, q) { ok ->
+                                done(ok)
+                                if (ok) {
+                                    activeTab = MainTab.PLAYER
+                                    playerViewMode = PlayerViewMode.PLAYER
+                                }
+                            }
+                        },
                     )
 
                     MainTab.QUEUE -> QueueTab(

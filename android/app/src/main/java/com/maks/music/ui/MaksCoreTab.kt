@@ -243,7 +243,7 @@ internal fun MaksCoreTab(
                 OutlinedTextField(
                     value = commandText,
                     onValueChange = { commandText = it },
-                    placeholder = { Text("Например: включи Горшка или Кино", color = MaksColors.TextMuted, fontSize = 13.sp) },
+                    placeholder = { Text("Король и Шут, Кино или команда…", color = MaksColors.TextMuted, fontSize = 13.sp) },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     colors = OutlinedTextFieldDefaults.colors(

@@ -132,7 +132,10 @@ class MaksApplication : Application() {
                     )
                     ttsManager.speak(reply)
                 }
-            }
+            },
+            onStatusBanner = { message ->
+                showBanner(message, "curious", isPendingConfirmation = false)
+            },
         )
 
         voiceEngine = OfflineVoiceEngine(
@@ -202,7 +205,7 @@ class MaksApplication : Application() {
             shutdownApp()
             return
         }
-        router.handleCommand(text, silentControls = false)
+        router.handleCommand(text, silentControls = false, allowBareSearch = true)
     }
 
     private fun isShutdownPhrase(raw: String): Boolean {

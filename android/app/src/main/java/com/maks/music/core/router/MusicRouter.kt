@@ -17,6 +17,7 @@ class MusicRouter(
     private val personality: PersonalityEngine,
     private val music: LocalMusicController,
     private val onReply: (userText: String?, reply: MaksReply) -> Unit,
+    private val onStatusBanner: ((String) -> Unit)? = null,
 ) {
     private var nextCommandsUntilRemark: Int = Random.nextInt(5, 11)
     private val recentArtistsToday = HashSet<String>()
@@ -52,7 +53,7 @@ class MusicRouter(
         }
     }
 
-    fun handleCommand(rawText: String, silentControls: Boolean = false) {
+    fun handleCommand(rawText: String, silentControls: Boolean = false, allowBareSearch: Boolean = false) {
         val text = rawText.trim()
         if (text.isEmpty()) return
         val lower = text.lowercase()
@@ -80,7 +81,7 @@ class MusicRouter(
         }
 
         // 2. Прогон через NLU Pipeline
-        val decision = pipeline.process(text)
+        val decision = pipeline.process(text, allowBareSearch = allowBareSearch)
         if (decision.action != DecisionAction.EXECUTE) {
             val reply = personality.respond("NOT_UNDERSTOOD")
             onReply(text, reply)
@@ -124,6 +125,24 @@ class MusicRouter(
                     val isRepeat = artistKey.isNotEmpty() && !recentArtistsToday.add(artistKey)
                     val phraseSet = if (isRepeat) "REPEAT_ARTIST" else "PLAY_ARTIST"
                     personality.respond(phraseSet, mapOf("artist" to artist))
+                } else if (artist.isNotBlank() && music.isYandexSearchAvailable()) {
+                    onStatusBanner?.invoke("Ищу «$artist» в Яндекс Музыке…")
+                    music.playFromYandexSearchAsync(artist, isArtistQuery = true) { found ->
+                        val asyncReply = if (found != null) {
+                            val artistKey = artist.lowercase().trim()
+                            val isRepeat = artistKey.isNotEmpty() && !recentArtistsToday.add(artistKey)
+                            val phraseSet = if (isRepeat) "REPEAT_ARTIST" else "PLAY_ARTIST"
+                            personality.respond(
+                                phraseSet,
+                                mapOf("artist" to artist),
+                                fallbackText = "Включаю ${found.label} из Яндекс Музыки",
+                            )
+                        } else {
+                            personality.respond("PLAY_SEARCH_NOT_FOUND", mapOf("query" to artist))
+                        }
+                        onReply(text, asyncReply)
+                    }
+                    null
                 } else {
                     personality.respond("PLAY_SEARCH_NOT_FOUND", mapOf("query" to artist))
                 }
@@ -167,6 +186,28 @@ class MusicRouter(
                         mapOf("artist" to found.artist, "title" to found.title),
                         fallbackText = "Включаю ${found.label}",
                     )
+                } else if (query.isNotBlank() && music.isYandexSearchAvailable()) {
+                    onStatusBanner?.invoke("Ищу «$query» в Яндекс Музыке…")
+                    music.playFromYandexSearchAsync(query, language = lang, isArtistQuery = false) { yaTrack ->
+                        val asyncReply = if (yaTrack != null) {
+                            val trackKey = "${yaTrack.artist.lowercase()}::${yaTrack.title.lowercase()}"
+                            val isRepeat = !recentTracksToday.add(trackKey)
+                            val phraseSet = when {
+                                isRepeat -> "REPEAT_TRACK"
+                                cmd.action == "play_track" -> "PLAY_TRACK"
+                                else -> "PLAY_SEARCH_FOUND"
+                            }
+                            personality.respond(
+                                phraseSet,
+                                mapOf("artist" to yaTrack.artist, "title" to yaTrack.title),
+                                fallbackText = "Включаю ${yaTrack.label}",
+                            )
+                        } else {
+                            personality.respond("PLAY_SEARCH_NOT_FOUND", mapOf("query" to query))
+                        }
+                        onReply(text, asyncReply)
+                    }
+                    null
                 } else {
                     personality.respond("PLAY_SEARCH_NOT_FOUND", mapOf("query" to query))
                 }
