@@ -6,8 +6,11 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Looper
+import android.os.SystemClock
 import android.util.LruCache
 import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -31,7 +34,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 
 enum class RepeatMode {
     OFF,
@@ -60,9 +66,14 @@ data class PlayerUiState(
     val repeatMode: RepeatMode = RepeatMode.OFF,
     val eqPresetIndex: Int = 0,
     val eqEnabled: Boolean = true,
-    val eqBandsDb: List<Float> = listOf(0f, 0f, 0f, 0f, 0f),
+    val eqBandsDb: List<Float> = EqualizerController.FLAT_BANDS,
+    val customEqPresets: List<EqualizerController.CustomEqPreset> = emptyList(),
+    val activeCustomEqPresetId: String? = null,
     val bassBoostEnabled: Boolean = false,
     val stereoBalance: Float = 0f,
+    val replayGainEnabled: Boolean = true,
+    val currentTrackReplayGainDb: Float? = null,
+    val fadeOnPauseEnabled: Boolean = true,
     val crossfadeSec: Float = 2.0f,
     val volumePercent: Int = 70,
     val sleepTimerMinutesLeft: Int? = null,
@@ -97,18 +108,40 @@ class LocalMusicController(
     }
 
     val equalizer = EqualizerController()
+    private val replayGainReader = ReplayGainReader(context)
     val waveEngine = SmartWaveEngine(memoryDb)
     val ducking = DuckingController(scope) { vol ->
         runCatching { player?.volume = vol }
     }
 
+    private data class RestoredAudioPrefs(
+        val crossfadeSec: Float,
+        val customPresets: List<EqualizerController.CustomEqPreset>,
+        val replayGainEnabled: Boolean,
+        val fadeOnPauseEnabled: Boolean,
+    )
+
     private val wavePrefs = context.getSharedPreferences("maks_settings", Context.MODE_PRIVATE)
     private var currentWaveSettings: WaveSettings = loadSavedWaveSettings()
+    private val initialAudioPrefs: RestoredAudioPrefs = restoreSavedEqAndAudioSettings()
+
+    @Volatile
+    private var isFadingOutToPause: Boolean = false
 
     private val _uiState = MutableStateFlow(
         PlayerUiState(
             volumePercent = getSystemVolumePercent(),
             waveSettings = currentWaveSettings,
+            eqPresetIndex = equalizer.currentPresetIndex,
+            eqEnabled = equalizer.eqEnabled,
+            eqBandsDb = equalizer.currentBandsDb,
+            customEqPresets = initialAudioPrefs.customPresets,
+            activeCustomEqPresetId = equalizer.activeCustomPresetId,
+            bassBoostEnabled = equalizer.bassBoostEnabled,
+            stereoBalance = equalizer.stereoBalance,
+            replayGainEnabled = initialAudioPrefs.replayGainEnabled,
+            fadeOnPauseEnabled = initialAudioPrefs.fadeOnPauseEnabled,
+            crossfadeSec = initialAudioPrefs.crossfadeSec,
         )
     )
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
@@ -116,6 +149,7 @@ class LocalMusicController(
     var onAppraisalTriggered: ((AppraisalPolicy.AppraisalDecision) -> Unit)? = null
     var onLikeStateChanged: ((Boolean) -> Unit)? = null
     var onStereoBalanceChanged: ((Float) -> Unit)? = null
+    var onReplayGainChanged: ((Float) -> Unit)? = null
 
     @Volatile
     private var queue: List<LocalTrack> = emptyList()
@@ -141,6 +175,24 @@ class LocalMusicController(
     private var similarQueueSessionSeq: Long = 0L
     @Volatile
     private var lastResumeEnsureScanMs: Long = 0L
+    @Volatile
+    private var pendingResumePositionMs: Long = 0L
+    @Volatile
+    private var sessionRestoreSuperseded: Boolean = false
+    @Volatile
+    private var hasRestoredUnplayedSession: Boolean = false
+    @Volatile
+    private var lastPeriodicSessionSaveAtMs: Long = 0L
+    @Volatile
+    private var lastSavedSessionPosMs: Long = -1L
+    @Volatile
+    private var lastSavedSessionTrackId: String? = null
+    private val sessionFileLock = Any()
+    private var sessionSaveJob: Job? = null
+    private var sessionRestoreJob: Job? = null
+    @Volatile
+    private var likeMutationSeq: Long = 0L
+    private var likePersistJob: Job? = null
     private var yandexSyncJob: Job? = null
     private var trackMetaJob: Job? = null
 
@@ -154,11 +206,17 @@ class LocalMusicController(
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) {
                 consecutivePlaybackErrors = 0
+                if (isFadingOutToPause) return
+            } else if (!isFadingOutToPause) {
+                ducking.setPlayPauseImmediate(1.0f)
             }
             _uiState.update { it.copy(isPlaying = isPlaying) }
             if (!isPlaying) {
                 musicEnergy.value = 0f
                 audioBands.value = AudioBandEnergy.ZERO
+                if (queue.isNotEmpty() && currentTrack() != null) {
+                    scheduleSessionSave(immediate = true)
+                }
             }
         }
 
@@ -167,6 +225,12 @@ class LocalMusicController(
                 consecutivePlaybackErrors = 0
             } else if (playbackState == Player.STATE_ENDED) {
                 onTrackCompletedNaturally()
+            }
+        }
+
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            if (audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId != 0) {
+                equalizer.attachToAudioSession(audioSessionId)
             }
         }
 
@@ -182,7 +246,443 @@ class LocalMusicController(
     }
 
     init {
+        restoreLastSessionAtStartup()
         initLikedAtStartup()
+    }
+
+    private data class PlaybackSessionSnapshot(
+        val queue: List<LocalTrack>,
+        val currentIndex: Int,
+        val currentTrackId: String,
+        val positionMs: Long,
+        val durationMs: Long,
+        val modeLabel: String,
+        val isWaveMode: Boolean,
+        val isShuffle: Boolean,
+        val repeatMode: RepeatMode,
+        val waveSettings: WaveSettings,
+    )
+
+    private fun captureSessionSnapshot(overridePositionMs: Long? = null): PlaybackSessionSnapshot? {
+        val curQueue = queue
+        val idx = currentIndex
+        if (curQueue.isEmpty() || idx !in curQueue.indices) return null
+
+        val activeTrack = curQueue[idx]
+        val state = _uiState.value
+        val p = player
+        val isMainThread = Looper.myLooper() == Looper.getMainLooper()
+        val livePos = if (overridePositionMs != null) {
+            overridePositionMs
+        } else if (p != null && isMainThread) {
+            runCatching {
+                if (p.playbackState != Player.STATE_IDLE && p.mediaItemCount > 0) {
+                    p.currentPosition
+                } else {
+                    pendingResumePositionMs.takeIf { it > 0L } ?: state.positionMs
+                }
+            }.getOrDefault(state.positionMs)
+        } else {
+            pendingResumePositionMs.takeIf { it > 0L } ?: state.positionMs
+        }.coerceAtLeast(0L)
+
+        val liveDur = if (p != null && isMainThread) {
+            runCatching { p.duration.takeIf { it > 0L } }.getOrNull()
+        } else {
+            null
+        } ?: maxOf(state.durationMs, activeTrack.durationMs, 0L)
+
+        // Ограничиваем размер сохранённой очереди окном вокруг текущего трека,
+        // чтобы запись и чтение оставались мгновенными даже при очереди на тысячи треков.
+        val windowStart: Int
+        val windowEnd: Int
+        if (curQueue.size <= MAX_PERSISTED_QUEUE_SIZE) {
+            windowStart = 0
+            windowEnd = curQueue.size
+        } else {
+            val preferredBack = 30
+            var start = (idx - preferredBack).coerceAtLeast(0)
+            var end = (start + MAX_PERSISTED_QUEUE_SIZE).coerceAtMost(curQueue.size)
+            if (end - start < MAX_PERSISTED_QUEUE_SIZE) {
+                start = (end - MAX_PERSISTED_QUEUE_SIZE).coerceAtLeast(0)
+            }
+            windowStart = start
+            windowEnd = end
+        }
+        val sliced = curQueue.subList(windowStart, windowEnd).toList()
+        val slicedIdx = (idx - windowStart).coerceIn(0, sliced.lastIndex)
+
+        return PlaybackSessionSnapshot(
+            queue = sliced,
+            currentIndex = slicedIdx,
+            currentTrackId = activeTrack.id,
+            positionMs = livePos,
+            durationMs = liveDur,
+            modeLabel = state.modeLabel.ifBlank { "Моя волна" },
+            isWaveMode = isWaveMode,
+            isShuffle = state.isShuffle,
+            repeatMode = state.repeatMode,
+            waveSettings = currentWaveSettings,
+        )
+    }
+
+    private fun writeSessionSnapshotToDisk(snapshot: PlaybackSessionSnapshot) {
+        synchronized(sessionFileLock) {
+            runCatching {
+                val queueArr = JSONArray()
+                for (t in snapshot.queue) {
+                    queueArr.put(
+                        JSONObject().apply {
+                            put("id", t.id)
+                            put("uri", t.contentUri.toString())
+                            put("artist", t.artist)
+                            put("title", t.title)
+                            put("album", t.album)
+                            put("genre", t.genre)
+                            put("durationMs", t.durationMs)
+                            put("albumId", t.albumId)
+                            put("displayName", t.displayName)
+                        }
+                    )
+                }
+                val root = JSONObject().apply {
+                    put("version", SESSION_SCHEMA_VERSION)
+                    put("savedAtMs", System.currentTimeMillis())
+                    put("currentIndex", snapshot.currentIndex)
+                    put("currentTrackId", snapshot.currentTrackId)
+                    put("positionMs", snapshot.positionMs)
+                    put("durationMs", snapshot.durationMs)
+                    put("modeLabel", snapshot.modeLabel)
+                    put("isWaveMode", snapshot.isWaveMode)
+                    put("isShuffle", snapshot.isShuffle)
+                    put("repeatMode", snapshot.repeatMode.name)
+                    put("waveCharacter", snapshot.waveSettings.character.name)
+                    put("waveMood", snapshot.waveSettings.mood.name)
+                    put("waveLang", snapshot.waveSettings.languageFilter.orEmpty())
+                    put("waveGenre", snapshot.waveSettings.genreFilter.orEmpty())
+                    put("queue", queueArr)
+                }
+                val payload = root.toString()
+                val target = File(context.filesDir, SESSION_FILE_NAME)
+                val tmp = File(context.filesDir, "$SESSION_FILE_NAME.tmp")
+                tmp.writeText(payload, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(payload, Charsets.UTF_8)
+                    tmp.delete()
+                }
+                lastSavedSessionPosMs = snapshot.positionMs
+                lastSavedSessionTrackId = snapshot.currentTrackId
+                lastPeriodicSessionSaveAtMs = SystemClock.elapsedRealtime()
+            }
+        }
+    }
+
+    private fun readSessionSnapshotFromDisk(): PlaybackSessionSnapshot? {
+        return synchronized(sessionFileLock) {
+            val file = File(context.filesDir, SESSION_FILE_NAME)
+            if (!file.exists() || !file.isFile || file.length() <= 2L) return@synchronized null
+            runCatching {
+                val root = JSONObject(file.readText(Charsets.UTF_8))
+                val arr = root.optJSONArray("queue") ?: return@runCatching null
+                val parsed = ArrayList<LocalTrack>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val uriStr = obj.optString("uri").trim()
+                    if (id.isEmpty() || uriStr.isEmpty()) continue
+                    val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
+                    if (uri.scheme == "file") {
+                        val path = uri.path
+                        if (path.isNullOrBlank() || !File(path).exists()) continue
+                    }
+                    parsed += LocalTrack(
+                        id = id,
+                        contentUri = uri,
+                        artist = obj.optString("artist", ""),
+                        title = obj.optString("title", "Без названия"),
+                        album = obj.optString("album", ""),
+                        genre = obj.optString("genre", ""),
+                        durationMs = obj.optLong("durationMs", 0L),
+                        albumId = obj.optLong("albumId", 0L),
+                        displayName = obj.optString("displayName", ""),
+                    )
+                }
+                if (parsed.isEmpty()) return@runCatching null
+
+                val savedTrackId = root.optString("currentTrackId").trim()
+                val rawIdx = root.optInt("currentIndex", 0)
+                val byIdIdx = if (savedTrackId.isNotEmpty()) parsed.indexOfFirst { it.id == savedTrackId } else -1
+                val safeIdx = if (byIdIdx >= 0) byIdIdx else rawIdx.coerceIn(0, parsed.lastIndex)
+
+                val repeatName = root.optString("repeatMode", RepeatMode.OFF.name)
+                val repeatMode = runCatching { RepeatMode.valueOf(repeatName) }.getOrDefault(RepeatMode.OFF)
+
+                val charName = root.optString("waveCharacter", currentWaveSettings.character.name)
+                val moodName = root.optString("waveMood", currentWaveSettings.mood.name)
+                val waveLang = root.optString("waveLang", "").takeIf { it.isNotBlank() }
+                val waveGenre = root.optString("waveGenre", "").takeIf { it.isNotBlank() }
+                val waveSettings = WaveSettings(
+                    character = runCatching { WaveCharacter.valueOf(charName) }.getOrDefault(WaveCharacter.ALL),
+                    mood = runCatching { WaveMood.valueOf(moodName) }.getOrDefault(WaveMood.ANY),
+                    languageFilter = waveLang,
+                    genreFilter = waveGenre,
+                )
+
+                val activeTrack = parsed[safeIdx]
+                val durationMs = maxOf(root.optLong("durationMs", 0L), activeTrack.durationMs, 0L)
+                var positionMs = root.optLong("positionMs", 0L).coerceAtLeast(0L)
+                if (byIdIdx < 0 && savedTrackId.isNotEmpty()) {
+                    positionMs = 0L
+                } else if (durationMs > 0L && positionMs >= durationMs - 2_000L) {
+                    positionMs = 0L
+                }
+
+                PlaybackSessionSnapshot(
+                    queue = parsed,
+                    currentIndex = safeIdx,
+                    currentTrackId = activeTrack.id,
+                    positionMs = positionMs,
+                    durationMs = durationMs,
+                    modeLabel = root.optString("modeLabel", "Моя волна").ifBlank { "Моя волна" },
+                    isWaveMode = root.optBoolean("isWaveMode", false),
+                    isShuffle = root.optBoolean("isShuffle", false),
+                    repeatMode = repeatMode,
+                    waveSettings = waveSettings,
+                )
+            }.getOrNull()
+        }
+    }
+
+    private fun scheduleSessionSave(immediate: Boolean = false, overridePositionMs: Long? = null) {
+        if (queue.isEmpty() || currentTrack() == null) return
+        val snapshot = captureSessionSnapshot(overridePositionMs) ?: return
+        sessionSaveJob?.cancel()
+        sessionSaveJob = scope.launch(Dispatchers.IO) {
+            if (!immediate) delay(350L)
+            writeSessionSnapshotToDisk(snapshot)
+        }
+    }
+
+    fun saveSessionNow(synchronous: Boolean = false, overridePositionMs: Long? = null) {
+        val snapshot = captureSessionSnapshot(overridePositionMs) ?: return
+        sessionSaveJob?.cancel()
+        if (synchronous) {
+            writeSessionSnapshotToDisk(snapshot)
+        } else {
+            sessionSaveJob = scope.launch(Dispatchers.IO) {
+                writeSessionSnapshotToDisk(snapshot)
+            }
+        }
+    }
+
+    fun runAfterSessionRestore(action: () -> Unit) {
+        val job = sessionRestoreJob
+        if (currentTrack() != null || job == null || job.isCompleted) {
+            action()
+            return
+        }
+        scope.launch {
+            runCatching { job.join() }
+            action()
+        }
+    }
+
+    private fun restoreLastSessionAtStartup() {
+        sessionRestoreJob = scope.launch(Dispatchers.IO) {
+            val saved = readSessionSnapshotFromDisk() ?: return@launch
+            val libraryById = scanner.allTracks().associateBy { it.id }
+            val resolvedQueue = if (libraryById.isNotEmpty()) {
+                saved.queue.map { t -> libraryById[t.id] ?: t }
+            } else {
+                saved.queue
+            }
+            val safeIdx = saved.currentIndex.coerceIn(0, resolvedQueue.lastIndex)
+            val track = resolvedQueue[safeIdx]
+            val durationMs = maxOf(saved.durationMs, track.durationMs, 0L)
+            val positionMs = if (durationMs > 0L && saved.positionMs >= durationMs - 2_000L) {
+                0L
+            } else {
+                saved.positionMs.coerceAtLeast(0L)
+            }
+
+            val applied = withContext(Dispatchers.Main) {
+                if (sessionRestoreSuperseded || queue.isNotEmpty() || _uiState.value.currentTrack != null) {
+                    return@withContext false
+                }
+                queue = resolvedQueue
+                originalQueue = resolvedQueue
+                currentIndex = safeIdx
+                isWaveMode = saved.isWaveMode
+                currentWaveSettings = saved.waveSettings
+                pendingResumePositionMs = positionMs
+                hasRestoredUnplayedSession = true
+                lastSavedSessionPosMs = positionMs
+                lastSavedSessionTrackId = track.id
+                waveEngine.coordinator.registerQueueTracks(resolvedQueue)
+
+                val initialLiked = track.id in _uiState.value.likedTrackIds ||
+                    isTrackInLikedEntries(track, _uiState.value.likedEntries)
+                _uiState.update {
+                    it.copy(
+                        currentTrack = track,
+                        coverArt = null,
+                        currentLyrics = emptyList(),
+                        isPlaying = false,
+                        positionMs = positionMs,
+                        durationMs = durationMs,
+                        isCurrentLiked = initialLiked,
+                        modeLabel = saved.modeLabel,
+                        waveSettings = saved.waveSettings,
+                        queue = resolvedQueue,
+                        currentIndex = safeIdx,
+                        isShuffle = saved.isShuffle,
+                        repeatMode = saved.repeatMode,
+                    )
+                }
+                onLikeStateChanged?.invoke(initialLiked)
+                loadRestoredTrackVisuals(track)
+                true
+            }
+            if (!applied) return@launch
+        }
+    }
+
+    private fun loadRestoredTrackVisuals(track: LocalTrack) {
+        val startLikeSeq = likeMutationSeq
+        trackMetaJob?.cancel()
+        trackMetaJob = scope.launch(Dispatchers.IO) {
+            val likedInDb = runCatching {
+                memoryDb.isLiked(track.artist, track.title, track.id) ||
+                    memoryDb.isLiked(track.title, track.artist, track.id)
+            }.getOrDefault(false)
+            val cover = runCatching { scanner.loadCoverArt(track) }.getOrNull()?.takeIf { !it.isRecycled }
+            withContext(Dispatchers.Main) {
+                if (!hasRestoredUnplayedSession || currentTrack()?.id != track.id) return@withContext
+                val safeCover = cover?.takeIf { !it.isRecycled }
+                val keepLikeState = likeMutationSeq != startLikeSeq
+                val likedNow = if (keepLikeState) {
+                    _uiState.value.isCurrentLiked
+                } else {
+                    _uiState.value.isCurrentLiked || likedInDb
+                }
+                _uiState.update {
+                    it.copy(
+                        coverArt = safeCover,
+                        isCurrentLiked = likedNow,
+                        likedTrackIds = if (!keepLikeState && likedNow) it.likedTrackIds + track.id else it.likedTrackIds,
+                    )
+                }
+                onLikeStateChanged?.invoke(likedNow)
+            }
+
+            val lyrics = runCatching { LyricsExtractor.extract(context, track.contentUri) }.getOrDefault(emptyList())
+            if (lyrics.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    if (hasRestoredUnplayedSession && currentTrack()?.id == track.id) {
+                        _uiState.update { it.copy(currentLyrics = lyrics) }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun reconcileRestoredSessionWithLibrary(liveTracks: List<LocalTrack>) {
+        if (!hasRestoredUnplayedSession || _uiState.value.isPlaying || liveTracks.isEmpty()) return
+        val curQueue = queue
+        if (curQueue.isEmpty()) return
+
+        val byId = liveTracks.associateBy { it.id }
+        val hasLiveSaf = liveTracks.any { it.id.startsWith("saf_") }
+        val keepMissingSaf = scanner.hasCustomFolders() && !hasLiveSaf
+
+        val prevTrackId = currentTrack()?.id
+        val reconciled = ArrayList<LocalTrack>(curQueue.size)
+        for (t in curQueue) {
+            val fresh = byId[t.id]
+            when {
+                fresh != null -> reconciled += fresh
+                t.id.startsWith("ya_") -> {
+                    val fileOk = t.contentUri.scheme != "file" ||
+                        t.contentUri.path?.let { File(it).exists() } == true
+                    if (fileOk) reconciled += t
+                }
+                t.id.startsWith("saf_") && keepMissingSaf -> reconciled += t
+                t.contentUri.scheme == "file" -> {
+                    if (t.contentUri.path?.let { File(it).exists() } == true) reconciled += t
+                }
+            }
+        }
+
+        val shouldClearFile = withContext(Dispatchers.Main) {
+            if (!hasRestoredUnplayedSession || _uiState.value.isPlaying) return@withContext false
+            if (reconciled.isEmpty()) {
+                queue = emptyList()
+                originalQueue = emptyList()
+                currentIndex = -1
+                pendingResumePositionMs = 0L
+                hasRestoredUnplayedSession = false
+                _uiState.update {
+                    it.copy(
+                        currentTrack = null,
+                        coverArt = null,
+                        currentLyrics = emptyList(),
+                        positionMs = 0L,
+                        durationMs = 0L,
+                        queue = emptyList(),
+                        currentIndex = -1,
+                        isCurrentLiked = false,
+                    )
+                }
+                return@withContext true
+            }
+
+            val keptActiveIdx = if (!prevTrackId.isNullOrBlank()) {
+                reconciled.indexOfFirst { it.id == prevTrackId }
+            } else {
+                -1
+            }
+            val newIdx = if (keptActiveIdx >= 0) keptActiveIdx else currentIndex.coerceIn(0, reconciled.lastIndex)
+            val newTrack = reconciled[newIdx]
+            val activeChanged = newTrack.id != prevTrackId
+            if (activeChanged) {
+                pendingResumePositionMs = 0L
+            }
+            val newDur = if (activeChanged) {
+                newTrack.durationMs
+            } else {
+                maxOf(_uiState.value.durationMs, newTrack.durationMs, 0L)
+            }
+            val newPos = if (activeChanged) 0L else _uiState.value.positionMs
+
+            queue = reconciled
+            originalQueue = reconciled
+            currentIndex = newIdx
+            waveEngine.coordinator.registerQueueTracks(reconciled)
+            _uiState.update {
+                it.copy(
+                    currentTrack = newTrack,
+                    coverArt = if (activeChanged) null else it.coverArt,
+                    currentLyrics = if (activeChanged) emptyList() else it.currentLyrics,
+                    durationMs = newDur,
+                    positionMs = newPos,
+                    queue = reconciled,
+                    currentIndex = newIdx,
+                )
+            }
+            if (activeChanged) {
+                loadRestoredTrackVisuals(newTrack)
+                scheduleSessionSave(immediate = true)
+            } else if (reconciled.size != curQueue.size) {
+                scheduleSessionSave()
+            }
+            false
+        }
+
+        if (shouldClearFile) {
+            synchronized(sessionFileLock) {
+                runCatching { File(context.filesDir, SESSION_FILE_NAME).delete() }
+            }
+        }
     }
 
     fun refreshBlacklistCache() {
@@ -194,6 +694,7 @@ class LocalMusicController(
 
     fun initLikedAtStartup() {
         scope.launch(Dispatchers.IO) {
+            val startLikeSeq = likeMutationSeq
             runCatching { memoryDb.seedInitialLikesIfNeeded() }
             cachedBlacklistedTrackIds = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
             cachedBlacklistedArtists = runCatching { memoryDb.getBlacklistedArtists() }.getOrDefault(emptySet())
@@ -203,17 +704,26 @@ class LocalMusicController(
             val matchedIds = computeMatchedLikedIds(pool, updated)
             withContext(Dispatchers.Main) {
                 val cur = currentTrack()
-                val curLiked = cur != null && (cur.id in matchedIds || isTrackInLikedEntries(cur, updated))
+                val applyLikes = likeMutationSeq == startLikeSeq
+                val curLiked = if (applyLikes) {
+                    cur != null && (cur.id in matchedIds || isTrackInLikedEntries(cur, updated))
+                } else {
+                    _uiState.value.isCurrentLiked
+                }
                 _uiState.update {
                     it.copy(
                         libraryCount = if (it.allTracks.isEmpty() && pool.isNotEmpty()) pool.size else it.libraryCount,
                         allTracks = if (it.allTracks.isEmpty() && pool.isNotEmpty()) pool else it.allTracks,
-                        likedEntries = updated,
-                        likedTrackIds = it.likedTrackIds + matchedIds,
-                        isCurrentLiked = it.isCurrentLiked || curLiked,
+                        likedEntries = if (applyLikes) updated else it.likedEntries,
+                        likedTrackIds = if (applyLikes) {
+                            if (curLiked && cur != null) matchedIds + cur.id else matchedIds
+                        } else {
+                            it.likedTrackIds
+                        },
+                        isCurrentLiked = curLiked,
                     )
                 }
-                if (curLiked) onLikeStateChanged?.invoke(true)
+                if (applyLikes) onLikeStateChanged?.invoke(curLiked)
             }
         }
     }
@@ -258,57 +768,77 @@ class LocalMusicController(
     }
 
     private fun loadCombinedLikedEntries(): List<MusicMemoryDb.LikedSeedEntry> {
-        val bundled = runCatching { memoryDb.loadBundledLikedEntries() }.getOrDefault(emptyList())
-        val dbKeys = runCatching { memoryDb.getLikedTrackKeys() }.getOrDefault(emptySet())
-        val result = ArrayList<MusicMemoryDb.LikedSeedEntry>(bundled.size + dbKeys.size)
-        val seen = HashSet<String>()
-
-        for (item in bundled) {
-            val key = MusicMemoryDb.trackKey(item.artist, item.title)
-            if (key.isNotBlank() && seen.add(key)) {
-                result += item
-            }
+        runCatching { memoryDb.seedInitialLikesIfNeeded() }
+        val dbEntries = runCatching { memoryDb.getLikedEntries() }.getOrDefault(emptyList())
+        val sourceList = if (dbEntries.isNotEmpty() || memoryDb.isInitialLikesSeeded()) {
+            dbEntries
+        } else {
+            runCatching { memoryDb.loadBundledLikedEntries() }.getOrDefault(emptyList())
         }
-        for (key in dbKeys) {
-            if (key.isNotBlank() && seen.add(key)) {
-                val parts = key.split("::", limit = 2)
-                result += MusicMemoryDb.LikedSeedEntry(
-                    artist = parts.getOrElse(0) { "" },
-                    title = parts.getOrElse(1) { key },
-                    trackId = "",
-                    ts = 0L,
-                    source = "db",
-                )
+
+        val result = ArrayList<MusicMemoryDb.LikedSeedEntry>(sourceList.size)
+        val seenKeys = HashSet<String>(sourceList.size * 2)
+        for (item in sourceList) {
+            val dedupeKey = MusicMemoryDb.likeKey(item.trackId, item.artist, item.title)
+            if (dedupeKey.isNotBlank() && seenKeys.add(dedupeKey)) {
+                result += item
             }
         }
         return result
     }
 
-    private fun isTrackInLikedEntries(
-        track: LocalTrack,
-        entries: List<MusicMemoryDb.LikedSeedEntry>,
-    ): Boolean {
-        val directKey = MusicMemoryDb.trackKey(track.artist, track.title)
+    private fun entryMatchesTrack(entry: MusicMemoryDb.LikedSeedEntry, track: LocalTrack): Boolean {
+        val eId = entry.trackId.trim()
+        if (eId.isNotBlank()) {
+            val cleanTrackId = track.id.trim()
+            if (cleanTrackId == eId ||
+                cleanTrackId == "ya_$eId" ||
+                "ya_$cleanTrackId" == eId
+            ) {
+                return true
+            }
+        }
+        val directKey = MusicMemoryDb.likeKey(track.id, track.artist, track.title)
         val swappedKey = MusicMemoryDb.trackKey(track.title, track.artist)
+        val eKey = MusicMemoryDb.likeKey(entry.trackId, entry.artist, entry.title)
+        if (eKey.isNotBlank() && (eKey == directKey || (swappedKey.isNotBlank() && eKey == swappedKey))) {
+            return true
+        }
         val titleOnlyKey = MusicMemoryDb.trackKey("", track.title)
-        for (e in entries) {
-            if (e.trackId.isNotBlank() && (track.id == e.trackId || track.id == "ya_${e.trackId}")) {
+        if (titleOnlyKey.isNotBlank() && MusicMemoryDb.trackKey("", entry.title) == titleOnlyKey && entry.artist.isNotBlank()) {
+            val normArtist = entry.artist.lowercase().replace('ё', 'е').trim()
+            val trackFull = "${track.artist} ${track.title}".lowercase().replace('ё', 'е')
+            if (normArtist.length >= 3 && trackFull.contains(normArtist)) {
                 return true
-            }
-            val eKey = MusicMemoryDb.trackKey(e.artist, e.title)
-            if (eKey.isNotBlank() && (eKey == directKey || eKey == swappedKey)) {
-                return true
-            }
-            if (titleOnlyKey.isNotBlank() && MusicMemoryDb.trackKey("", e.title) == titleOnlyKey && e.artist.isNotBlank()) {
-                val normArtist = e.artist.lowercase().replace('ё', 'е').trim()
-                val trackFull = "${track.artist} ${track.title}".lowercase().replace('ё', 'е')
-                if (normArtist.length >= 3 && trackFull.contains(normArtist)) {
-                    return true
-                }
             }
         }
         return false
     }
+
+    private fun applyOptimisticLikedEntries(
+        current: List<MusicMemoryDb.LikedSeedEntry>,
+        track: LocalTrack,
+        liked: Boolean,
+    ): List<MusicMemoryDb.LikedSeedEntry> {
+        val filtered = current.filterNot { entryMatchesTrack(it, track) }
+        if (!liked) return filtered
+        val newEntry = MusicMemoryDb.LikedSeedEntry(
+            artist = track.artist.trim(),
+            title = track.title.trim().ifBlank { track.displayName.ifBlank { "Без названия" } },
+            trackId = track.id,
+            ts = System.currentTimeMillis(),
+            source = if (track.id.startsWith("ya_")) "yandex" else "db",
+        )
+        return buildList(filtered.size + 1) {
+            add(newEntry)
+            addAll(filtered)
+        }
+    }
+
+    private fun isTrackInLikedEntries(
+        track: LocalTrack,
+        entries: List<MusicMemoryDb.LikedSeedEntry>,
+    ): Boolean = entries.any { entryMatchesTrack(it, track) }
 
     private fun computeMatchedLikedIds(
         pool: List<LocalTrack>,
@@ -321,11 +851,14 @@ class LocalMusicController(
         val artistsByTitleKey = HashMap<String, MutableList<String>>(entries.size)
 
         for (e in entries) {
-            val k = MusicMemoryDb.trackKey(e.artist, e.title)
+            val k = MusicMemoryDb.likeKey(e.trackId, e.artist, e.title)
             if (k.isNotBlank()) likedKeys += k
             if (e.trackId.isNotBlank()) {
                 entryIds += e.trackId
                 entryIds += "ya_${e.trackId}"
+                if (e.trackId.startsWith("ya_")) {
+                    entryIds += e.trackId.removePrefix("ya_")
+                }
             }
             val tKey = MusicMemoryDb.trackKey("", e.title)
             val normArtist = e.artist.lowercase().replace('ё', 'е').trim()
@@ -339,12 +872,13 @@ class LocalMusicController(
             if (
                 track.id in likedIds ||
                 "ya_${track.id}" in likedIds ||
+                (track.id.startsWith("ya_") && track.id.removePrefix("ya_") in likedIds) ||
                 track.id in entryIds
             ) {
                 matched += track.id
                 continue
             }
-            val directKey = MusicMemoryDb.trackKey(track.artist, track.title)
+            val directKey = MusicMemoryDb.likeKey(track.id, track.artist, track.title)
             if (directKey.isNotBlank() && directKey in likedKeys) {
                 matched += track.id
                 continue
@@ -367,11 +901,20 @@ class LocalMusicController(
     }
 
     private fun ensurePlaybackServiceStarted() {
-        runCatching {
-            val intent = Intent(context, MaksPlaybackService::class.java)
+        val intent = Intent(context, MaksPlaybackService::class.java)
+        try {
             // MediaSessionService сам переводит себя в foreground при старте воспроизведения;
             // принудительный startForegroundService до начала play() роняет Android 12-15 с ForegroundServiceDidNotStartInTimeException.
             context.startService(intent)
+        } catch (_: IllegalStateException) {
+            // При запуске из фона (например, нажатие Play на виджете при закрытом приложении)
+            // Android 12–15 разрешает startForegroundService по временному исключению виджета.
+            runCatching {
+                intent.putExtra(MaksPlaybackService.EXTRA_START_FOREGROUND, true)
+                ContextCompat.startForegroundService(context, intent)
+            }
+        } catch (_: Throwable) {
+            // Игнорируем прочие системные ограничения запуска сервиса
         }
     }
 
@@ -399,15 +942,20 @@ class LocalMusicController(
         if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId != 0) {
             equalizer.attachToAudioSession(sessionId)
         }
+        onStereoBalanceChanged?.invoke(equalizer.stereoBalance)
+        onReplayGainChanged?.invoke(effectiveReplayGainDb())
 
         startProgressTicker()
         if (pendingPlayWhenBound && currentTrack() != null) {
             pendingPlayWhenBound = false
-            playCurrentIndex(useFadeIn = false)
+            val startPos = pendingResumePositionMs
+            playCurrentIndex(useFadeIn = false, startPositionMs = startPos)
         }
     }
 
     fun unbindPlayer() {
+        saveEqAndAudioSettings(synchronous = true)
+        saveSessionNow(synchronous = true)
         progressJob?.cancel()
         trackMetaJob?.cancel()
         runCatching { player?.removeListener(playerListener) }
@@ -547,35 +1095,53 @@ class LocalMusicController(
                                 scanner.allTracks()
                             }
                             hasCompletedInitialScan = true
+                            val startLikeSeq = likeMutationSeq
                             val entries = loadCombinedLikedEntries()
                             val matchedLikedIds = computeMatchedLikedIds(list, entries)
-                            val cur = currentTrack()
-                            val likedNow = cur != null && (cur.id in matchedLikedIds || isTrackInLikedEntries(cur, entries))
                             withContext(Dispatchers.Main) {
+                                val applyLikes = likeMutationSeq == startLikeSeq
+                                val cur = currentTrack()
+                                val likedNow = if (applyLikes) {
+                                    cur != null && (cur.id in matchedLikedIds || isTrackInLikedEntries(cur, entries))
+                                } else {
+                                    _uiState.value.isCurrentLiked
+                                }
                                 _uiState.update {
                                     it.copy(
                                         libraryCount = list.size,
                                         allTracks = list,
-                                        likedTrackIds = matchedLikedIds,
-                                        likedEntries = entries,
+                                        likedTrackIds = if (applyLikes) {
+                                            if (likedNow && cur != null) matchedLikedIds + cur.id else matchedLikedIds
+                                        } else {
+                                            it.likedTrackIds
+                                        },
+                                        likedEntries = if (applyLikes) entries else it.likedEntries,
                                         isCurrentLiked = likedNow,
                                     )
                                 }
-                                onLikeStateChanged?.invoke(likedNow)
+                                if (applyLikes) onLikeStateChanged?.invoke(likedNow)
                             }
+                            reconcileRestoredSessionWithLibrary(list)
                         } while (pendingRescan)
 
                         launchBackgroundYandexSync {
                             scope.launch(Dispatchers.IO) {
+                                val startLikeSeq = likeMutationSeq
                                 val updatedEntries = loadCombinedLikedEntries()
                                 val currentList = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
                                 val updatedMatched = computeMatchedLikedIds(currentList, updatedEntries)
                                 withContext(Dispatchers.Main) {
-                                    _uiState.update {
-                                        it.copy(
-                                            likedEntries = updatedEntries,
-                                            likedTrackIds = it.likedTrackIds + updatedMatched,
-                                        )
+                                    if (likeMutationSeq == startLikeSeq) {
+                                        val cur = currentTrack()
+                                        val curLiked = cur != null &&
+                                            (cur.id in updatedMatched || isTrackInLikedEntries(cur, updatedEntries))
+                                        _uiState.update {
+                                            it.copy(
+                                                likedEntries = updatedEntries,
+                                                likedTrackIds = if (curLiked && cur != null) updatedMatched + cur.id else updatedMatched,
+                                                isCurrentLiked = curLiked,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -627,6 +1193,89 @@ class LocalMusicController(
     fun setCrossfadeSec(seconds: Float) {
         val clamped = seconds.coerceIn(0f, 3.0f)
         _uiState.update { it.copy(crossfadeSec = clamped) }
+        saveEqAndAudioSettings(crossfadeOverride = clamped)
+    }
+
+    suspend fun findDuplicateGroups(): List<LocalLibraryScanner.DuplicateGroup> = withContext(Dispatchers.IO) {
+        val pool = scanner.allTracks().ifEmpty {
+            scanner.loadCachedSnapshot().ifEmpty { _uiState.value.allTracks }
+        }
+        scanner.findDuplicateGroups(pool)
+    }
+
+    fun hiddenTracksCount(): Int = scanner.hiddenTracksCount()
+
+    suspend fun hideDuplicateTracks(trackIds: Collection<String>): Int {
+        val clean = trackIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (clean.isEmpty()) return 0
+        val count = withContext(Dispatchers.IO) {
+            scanner.hideTracks(clean)
+        }
+        pruneRemovedTracksFromUi(clean)
+        return count
+    }
+
+    suspend fun unhideAllTracks(): Int {
+        val restored = withContext(Dispatchers.IO) {
+            scanner.unhideAllTracks()
+        }
+        if (restored > 0) {
+            refreshLibrary(forceRescan = true)
+        }
+        return restored
+    }
+
+    suspend fun deleteDuplicateTracks(targets: List<LocalTrack>): LocalLibraryScanner.DeleteTracksResult {
+        val result = withContext(Dispatchers.IO) {
+            scanner.deleteTrackFiles(targets)
+        }
+        if (result.deletedIds.isNotEmpty()) {
+            pruneRemovedTracksFromUi(result.deletedIds.toSet())
+        }
+        return result
+    }
+
+    suspend fun finalizeDeletedTracks(trackIds: Collection<String>) {
+        val clean = trackIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (clean.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            scanner.removeTracksFromMemory(clean)
+        }
+        pruneRemovedTracksFromUi(clean)
+    }
+
+    private suspend fun pruneRemovedTracksFromUi(removedIds: Set<String>) {
+        if (removedIds.isEmpty()) return
+        val updatedLibrary = withContext(Dispatchers.IO) { scanner.allTracks() }
+        val entries = _uiState.value.likedEntries
+        val matchedIds = withContext(Dispatchers.IO) { computeMatchedLikedIds(updatedLibrary, entries) }
+        withContext(Dispatchers.Main) {
+            val active = currentTrack()
+            if (queue.isNotEmpty()) {
+                val filteredQueue = queue.filter { it.id !in removedIds || it.id == active?.id }
+                val filteredOrig = originalQueue.filter { it.id !in removedIds || it.id == active?.id }
+                queue = filteredQueue
+                originalQueue = filteredOrig
+                currentIndex = if (active != null) {
+                    filteredQueue.indexOfFirst { it.id == active.id }.coerceAtLeast(-1)
+                } else {
+                    -1
+                }
+            }
+            _uiState.update { state ->
+                val cur = currentTrack()
+                val curLiked = cur != null && (cur.id in matchedIds || isTrackInLikedEntries(cur, state.likedEntries))
+                state.copy(
+                    allTracks = updatedLibrary,
+                    libraryCount = updatedLibrary.size,
+                    likedTrackIds = if (curLiked && cur != null) matchedIds + cur.id else matchedIds,
+                    isCurrentLiked = curLiked,
+                    queue = queue,
+                    currentIndex = currentIndex,
+                )
+            }
+            scheduleSessionSave(immediate = true)
+        }
     }
 
     val yandexClient = YandexMusicClient(context)
@@ -672,6 +1321,7 @@ class LocalMusicController(
                     queue = mutable
                     waveEngine.coordinator.registerQueueTracks(queue)
                     _uiState.update { it.copy(queue = queue) }
+                    scheduleSessionSave()
                 }
             },
         )
@@ -696,6 +1346,7 @@ class LocalMusicController(
                 queue = playedAndCurrent + mut
                 originalQueue = queue
                 _uiState.update { it.copy(queue = queue) }
+                scheduleSessionSave()
             }
         }
 
@@ -719,6 +1370,7 @@ class LocalMusicController(
                     originalQueue = merged
                     waveEngine.coordinator.registerQueueTracks(queue)
                     _uiState.update { it.copy(queue = queue) }
+                    scheduleSessionSave()
                 }
             }
         }
@@ -752,6 +1404,7 @@ class LocalMusicController(
                     queue = merged
                     originalQueue = merged
                     _uiState.update { it.copy(queue = queue) }
+                    scheduleSessionSave()
                 }
             }
         }
@@ -918,6 +1571,7 @@ class LocalMusicController(
                     originalQueue = merged
                     waveEngine.coordinator.registerQueueTracks(queue)
                     _uiState.update { it.copy(queue = queue) }
+                    scheduleSessionSave()
                     triggerWavePrefetchIfNeeded()
                 }
             }
@@ -1133,6 +1787,7 @@ class LocalMusicController(
                         merged
                     }
                     _uiState.update { it.copy(queue = queue) }
+                    scheduleSessionSave()
                 }
             }
 
@@ -1176,6 +1831,7 @@ class LocalMusicController(
                             queue = updated
                             originalQueue = updated
                             _uiState.update { it.copy(queue = queue) }
+                            scheduleSessionSave()
                         }
                     }
                 }
@@ -1279,7 +1935,17 @@ class LocalMusicController(
 
         likedActionJob?.cancel()
         likedActionJob = scope.launch(Dispatchers.IO) {
-            val pool = ensureTracksLoaded()
+            val libraryPool = ensureTracksLoaded()
+            val activeQueue = queue
+            val pool = if (activeQueue.isEmpty()) {
+                libraryPool
+            } else {
+                val seenPool = HashSet<String>(libraryPool.size + activeQueue.size)
+                buildList(libraryPool.size + activeQueue.size) {
+                    for (t in libraryPool) if (seenPool.add(t.id)) add(t)
+                    for (t in activeQueue) if (seenPool.add(t.id)) add(t)
+                }
+            }
             val entries = _uiState.value.likedEntries.ifEmpty { loadCombinedLikedEntries() }
 
             val byId = HashMap<String, LocalTrack>(pool.size)
@@ -1287,7 +1953,8 @@ class LocalMusicController(
             for (t in pool) {
                 byId[t.id] = t
                 byId["ya_${t.id}"] = t
-                val k1 = MusicMemoryDb.trackKey(t.artist, t.title)
+                if (t.id.startsWith("ya_")) byId[t.id.removePrefix("ya_")] = t
+                val k1 = MusicMemoryDb.likeKey(t.id, t.artist, t.title)
                 if (k1.isNotBlank() && k1 !in byKey) byKey[k1] = t
                 val k2 = MusicMemoryDb.trackKey(t.title, t.artist)
                 if (k2.isNotBlank() && k2 !in byKey) byKey[k2] = t
@@ -1297,7 +1964,7 @@ class LocalMusicController(
             val seenIds = HashSet<String>()
             var targetTrack: LocalTrack? = null
 
-            val targetKey = MusicMemoryDb.trackKey(entry.artist, entry.title)
+            val targetKey = MusicMemoryDb.likeKey(entry.trackId, entry.artist, entry.title)
             if (entry.trackId.isNotBlank()) {
                 targetTrack = byId[entry.trackId] ?: byId["ya_${entry.trackId}"]
             }
@@ -1312,7 +1979,7 @@ class LocalMusicController(
             }
 
             for (item in entries) {
-                val k = MusicMemoryDb.trackKey(item.artist, item.title)
+                val k = MusicMemoryDb.likeKey(item.trackId, item.artist, item.title)
                 val found = (if (item.trackId.isNotBlank()) byId[item.trackId] ?: byId["ya_${item.trackId}"] else null)
                     ?: (if (k.isNotBlank()) byKey[k] else null)
                 if (found != null && seenIds.add(found.id)) {
@@ -1426,6 +2093,7 @@ class LocalMusicController(
                 currentIndex = currentIndex,
             )
         }
+        scheduleSessionSave()
     }
 
     fun cycleRepeatMode() {
@@ -1435,6 +2103,7 @@ class LocalMusicController(
             RepeatMode.ONE -> RepeatMode.OFF
         }
         _uiState.update { it.copy(repeatMode = nextMode) }
+        scheduleSessionSave()
     }
 
     fun setSleepTimer(minutes: Int?) {
@@ -1532,8 +2201,12 @@ class LocalMusicController(
 
     fun prev(): LocalTrack? {
         val p = player
-        val curPos = if (p != null) runCatching { p.currentPosition }.getOrDefault(0L) else 0L
-        if (p != null && curPos > 4_000L) {
+        val curPos = if (p != null && runCatching { p.playbackState != Player.STATE_IDLE && p.mediaItemCount > 0 }.getOrDefault(false)) {
+            runCatching { p.currentPosition }.getOrDefault(_uiState.value.positionMs)
+        } else {
+            _uiState.value.positionMs
+        }
+        if (curPos > 4_000L) {
             seekTo(0L)
             return currentTrack()
         }
@@ -1545,7 +2218,29 @@ class LocalMusicController(
     }
 
     fun pause() {
-        runCatching { player?.pause() }
+        val p = player
+        val shouldFade = _uiState.value.fadeOnPauseEnabled &&
+            p != null &&
+            runCatching { p.isPlaying }.getOrDefault(false)
+        if (shouldFade && !isFadingOutToPause) {
+            isFadingOutToPause = true
+            _uiState.update { it.copy(isPlaying = false) }
+            musicEnergy.value = 0f
+            audioBands.value = AudioBandEnergy.ZERO
+            ducking.fadeOutForPause(PAUSE_FADE_MS) {
+                if (!isFadingOutToPause) return@fadeOutForPause
+                isFadingOutToPause = false
+                runCatching { player?.pause() }
+                ducking.setPlayPauseImmediate(1.0f)
+                scheduleSessionSave(immediate = true)
+            }
+        } else {
+            isFadingOutToPause = false
+            ducking.setPlayPauseImmediate(1.0f)
+            runCatching { p?.pause() }
+            _uiState.update { it.copy(isPlaying = false) }
+            scheduleSessionSave(immediate = true)
+        }
     }
 
     fun resume() {
@@ -1555,13 +2250,33 @@ class LocalMusicController(
             return
         }
         val p = player
+        val useFade = _uiState.value.fadeOnPauseEnabled
         if (p != null) {
+            val wasFadingOut = isFadingOutToPause
+            isFadingOutToPause = false
             ducking.setCrossfadeImmediate(1.0f)
             runCatching {
-                if (p.playbackState == Player.STATE_IDLE || p.mediaItemCount == 0) {
-                    playCurrentIndex(useFadeIn = false)
+                if (wasFadingOut && p.isPlaying) {
+                    _uiState.update { it.copy(isPlaying = true) }
+                    if (useFade) {
+                        ducking.fadeInOnPlay(PAUSE_FADE_MS)
+                    } else {
+                        ducking.setPlayPauseImmediate(1.0f)
+                    }
+                } else if (p.playbackState == Player.STATE_IDLE || p.mediaItemCount == 0) {
+                    val startPos = pendingResumePositionMs
+                    playCurrentIndex(useFadeIn = false, startPositionMs = startPos, usePlayFade = useFade)
                 } else {
-                    p.play()
+                    hasRestoredUnplayedSession = false
+                    pendingResumePositionMs = 0L
+                    if (useFade) {
+                        ducking.setPlayPauseImmediate(0.02f)
+                        p.play()
+                        ducking.fadeInOnPlay(PAUSE_FADE_MS)
+                    } else {
+                        ducking.setPlayPauseImmediate(1.0f)
+                        p.play()
+                    }
                 }
             }
         } else {
@@ -1571,56 +2286,154 @@ class LocalMusicController(
     }
 
     fun togglePlayPause() {
-        if (_uiState.value.isPlaying) pause() else resume()
+        if (_uiState.value.isPlaying && !isFadingOutToPause) pause() else resume()
     }
 
-    fun stop() {
+    fun stop(preservePosition: Boolean = false) {
+        isFadingOutToPause = false
+        val p = player
+        val savedPos = if (preservePosition) {
+            if (p != null && runCatching { p.playbackState != Player.STATE_IDLE && p.mediaItemCount > 0 }.getOrDefault(false)) {
+                runCatching { p.currentPosition.coerceAtLeast(0L) }.getOrDefault(_uiState.value.positionMs)
+            } else {
+                pendingResumePositionMs.takeIf { it > 0L } ?: _uiState.value.positionMs
+            }
+        } else {
+            0L
+        }
+        saveEqAndAudioSettings(synchronous = true)
+        saveSessionNow(synchronous = true, overridePositionMs = savedPos)
         similarQueueSessionSeq++
         waveBuildJob?.cancel()
         likedActionJob?.cancel()
         trackMetaJob?.cancel()
-        runCatching { player?.stop() }
+        pendingPlayWhenBound = false
+        pendingResumePositionMs = savedPos
+        runCatching { p?.stop() }
         ducking.setCrossfadeImmediate(1.0f)
-        _uiState.update { it.copy(isPlaying = false, positionMs = 0L) }
+        ducking.setPlayPauseImmediate(1.0f)
+        _uiState.update { it.copy(isPlaying = false, positionMs = savedPos) }
     }
 
     fun seekTo(positionMs: Long) {
+        val safePos = positionMs.coerceAtLeast(0L)
         crossfadeOutTriggeredForTrackId = null
         ducking.setCrossfadeImmediate(1.0f)
-        runCatching { player?.seekTo(positionMs) }
-        _uiState.update { it.copy(positionMs = positionMs) }
+        if (!isFadingOutToPause) {
+            ducking.setPlayPauseImmediate(1.0f)
+        }
+        val p = player
+        val isPrepared = p != null && runCatching { p.playbackState != Player.STATE_IDLE && p.mediaItemCount > 0 }.getOrDefault(false)
+        if (isPrepared) {
+            runCatching { p?.seekTo(safePos) }
+        } else {
+            pendingResumePositionMs = safePos
+        }
+        _uiState.update { it.copy(positionMs = safePos) }
+        scheduleSessionSave(overridePositionMs = safePos)
+    }
+
+    private fun persistLikeChangeAsync(track: LocalTrack, liked: Boolean) {
+        val seq = ++likeMutationSeq
+        val prevJob = likePersistJob
+        likePersistJob = scope.launch(Dispatchers.IO) {
+            prevJob?.join()
+            runCatching {
+                if (liked) {
+                    memoryDb.addLike(track.id, track.artist, track.title)
+                } else {
+                    memoryDb.removeLike(track.artist, track.title, track.id)
+                }
+            }
+            waveEngine.tasteMapEngine.invalidate()
+            val updated = loadCombinedLikedEntries()
+            val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val matchedIds = computeMatchedLikedIds(pool, updated)
+            withContext(Dispatchers.Main) {
+                if (likeMutationSeq == seq) {
+                    val cur = currentTrack()
+                    val curLiked = cur != null && (cur.id in matchedIds || isTrackInLikedEntries(cur, updated))
+                    val finalIds = if (curLiked && cur != null) matchedIds + cur.id else matchedIds
+                    _uiState.update {
+                        it.copy(
+                            likedEntries = updated,
+                            likedTrackIds = finalIds,
+                            isCurrentLiked = curLiked,
+                        )
+                    }
+                    onLikeStateChanged?.invoke(curLiked)
+                }
+            }
+        }
+    }
+
+    private fun persistDislikeChangeAsync(track: LocalTrack) {
+        val seq = ++likeMutationSeq
+        val prevJob = likePersistJob
+        likePersistJob = scope.launch(Dispatchers.IO) {
+            prevJob?.join()
+            runCatching {
+                memoryDb.blacklistTrack(track.id, track.artist, track.title)
+            }
+            waveEngine.tasteMapEngine.invalidate()
+            val updated = loadCombinedLikedEntries()
+            val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val matchedIds = computeMatchedLikedIds(pool, updated)
+            withContext(Dispatchers.Main) {
+                if (likeMutationSeq == seq) {
+                    val cur = currentTrack()
+                    val curLiked = cur != null && (cur.id in matchedIds || isTrackInLikedEntries(cur, updated))
+                    val finalIds = if (curLiked && cur != null) matchedIds + cur.id else matchedIds
+                    _uiState.update {
+                        it.copy(
+                            likedEntries = updated,
+                            likedTrackIds = finalIds,
+                            isCurrentLiked = curLiked,
+                        )
+                    }
+                    onLikeStateChanged?.invoke(curLiked)
+                }
+            }
+        }
+    }
+
+    private fun removeFromCachedBlacklist(trackId: String) {
+        if (trackId.isBlank()) return
+        val altId = if (trackId.startsWith("ya_")) trackId.removePrefix("ya_") else "ya_$trackId"
+        if (trackId in cachedBlacklistedTrackIds || altId in cachedBlacklistedTrackIds) {
+            cachedBlacklistedTrackIds = cachedBlacklistedTrackIds - trackId - altId
+        }
     }
 
     fun likeCurrent(): LocalTrack? {
         val track = currentTrack() ?: return null
+        removeFromCachedBlacklist(track.id)
         appraisalPolicy.onTrackFinishedOrLiked(track.artist)
         waveEngine.recordSessionPositive(track, isExplicitLike = true)
         gentleRerankAfterPositiveFeedback()
         if (isWaveMode) {
             yandexBridge.reportWaveFeedbackAsync(scope, track, "like")
         }
-        scope.launch(Dispatchers.IO) {
-            runCatching { memoryDb.addLike(track.id, track.artist, track.title) }
-            val updated = loadCombinedLikedEntries()
-            withContext(Dispatchers.Main) {
-                _uiState.update { it.copy(likedEntries = updated) }
-            }
-        }
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            state.copy(
                 isCurrentLiked = true,
-                likedTrackIds = it.likedTrackIds + track.id,
+                likedTrackIds = state.likedTrackIds + track.id,
+                likedEntries = applyOptimisticLikedEntries(state.likedEntries, track, liked = true),
             )
         }
         onLikeStateChanged?.invoke(true)
+        persistLikeChangeAsync(track, liked = true)
         return track
     }
 
     fun toggleLikeTrack(track: LocalTrack): Boolean {
-        val currentlyLiked = track.id in _uiState.value.likedTrackIds ||
-            (_uiState.value.currentTrack?.id == track.id && _uiState.value.isCurrentLiked)
+        val stateNow = _uiState.value
+        val currentlyLiked = track.id in stateNow.likedTrackIds ||
+            (stateNow.currentTrack?.id == track.id && stateNow.isCurrentLiked) ||
+            isTrackInLikedEntries(track, stateNow.likedEntries)
         val nowLiked = !currentlyLiked
         if (nowLiked) {
+            removeFromCachedBlacklist(track.id)
             appraisalPolicy.onTrackFinishedOrLiked(track.artist)
             waveEngine.recordSessionPositive(track, isExplicitLike = true)
             gentleRerankAfterPositiveFeedback()
@@ -1628,27 +2441,19 @@ class LocalMusicController(
                 yandexBridge.reportWaveFeedbackAsync(scope, track, "like")
             }
         }
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                if (nowLiked) memoryDb.addLike(track.id, track.artist, track.title)
-                else memoryDb.removeLike(track.artist, track.title)
-            }
-            val updated = loadCombinedLikedEntries()
-            withContext(Dispatchers.Main) {
-                _uiState.update { it.copy(likedEntries = updated) }
-            }
-        }
-        val isCurrent = _uiState.value.currentTrack?.id == track.id
+        val isCurrent = stateNow.currentTrack?.id == track.id
         _uiState.update { state ->
             val updatedSet = if (nowLiked) state.likedTrackIds + track.id else state.likedTrackIds - track.id
             state.copy(
                 likedTrackIds = updatedSet,
+                likedEntries = applyOptimisticLikedEntries(state.likedEntries, track, liked = nowLiked),
                 isCurrentLiked = if (isCurrent) nowLiked else state.isCurrentLiked,
             )
         }
         if (isCurrent) {
             onLikeStateChanged?.invoke(nowLiked)
         }
+        persistLikeChangeAsync(track, liked = nowLiked)
         return nowLiked
     }
 
@@ -1666,16 +2471,15 @@ class LocalMusicController(
             gentleAdjustQueueAfterSkip(track)
             yandexBridge.reportWaveFeedbackAsync(scope, track, "dislike")
         }
-        scope.launch(Dispatchers.IO) {
-            runCatching { memoryDb.blacklistTrack(track.id, track.artist, track.title) }
-        }
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            state.copy(
                 isCurrentLiked = false,
-                likedTrackIds = it.likedTrackIds - track.id,
+                likedTrackIds = state.likedTrackIds - track.id,
+                likedEntries = applyOptimisticLikedEntries(state.likedEntries, track, liked = false),
             )
         }
         onLikeStateChanged?.invoke(false)
+        persistDislikeChangeAsync(track)
         next(isUserSkip = false)
         return track
     }
@@ -1732,19 +2536,194 @@ class LocalMusicController(
         ((cur * 100f) / max).toInt().coerceIn(0, 100)
     }.getOrDefault(70)
 
+    private fun loadSavedCustomEqPresets(): List<EqualizerController.CustomEqPreset> {
+        val raw = wavePrefs.getString(KEY_EQ_CUSTOM_PRESETS, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<EqualizerController.CustomEqPreset>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim()
+                val name = obj.optString("name").trim()
+                val bandsArr = obj.optJSONArray("bands") ?: continue
+                if (id.isEmpty() || name.isEmpty()) continue
+                val rawBands = List(bandsArr.length()) { idx -> bandsArr.optDouble(idx, 0.0).toFloat() }
+                list += EqualizerController.CustomEqPreset(
+                    id = id,
+                    name = name,
+                    bandsDb = EqualizerController.normalizeBandList(rawBands),
+                )
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveCustomEqPresets(presets: List<EqualizerController.CustomEqPreset>, synchronous: Boolean = false) {
+        val arr = JSONArray()
+        for (p in presets) {
+            val bArr = JSONArray()
+            p.bandsDb.forEach { bArr.put(it.toDouble()) }
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("bands", bArr)
+                }
+            )
+        }
+        val editor = wavePrefs.edit().putString(KEY_EQ_CUSTOM_PRESETS, arr.toString())
+        if (synchronous) runCatching { editor.commit() } else editor.apply()
+    }
+
+    private fun restoreSavedEqAndAudioSettings(): RestoredAudioPrefs {
+        val enabled = wavePrefs.getBoolean(KEY_EQ_ENABLED, true)
+        val presetIdx = wavePrefs.getInt(KEY_EQ_PRESET_INDEX, 0)
+        val rawBands = wavePrefs.getString(KEY_EQ_BANDS_DB, null).orEmpty()
+        val parsedBands = if (rawBands.isNotBlank()) {
+            rawBands.split(',').mapNotNull { it.trim().toFloatOrNull() }
+        } else {
+            emptyList()
+        }
+        val bands = EqualizerController.normalizeBandList(parsedBands)
+        val bassBoost = wavePrefs.getBoolean(KEY_EQ_BASS_BOOST, false)
+        val balance = wavePrefs.getFloat(KEY_EQ_STEREO_BALANCE, 0f).coerceIn(-1f, 1f)
+        val crossfade = wavePrefs.getFloat(KEY_AUDIO_CROSSFADE_SEC, 2.0f).coerceIn(0f, 3.0f)
+        val replayGainEnabled = wavePrefs.getBoolean(KEY_REPLAY_GAIN_ENABLED, true)
+        val fadeOnPauseEnabled = wavePrefs.getBoolean(KEY_FADE_ON_PAUSE_ENABLED, true)
+        val customPresets = loadSavedCustomEqPresets()
+        val savedCustomId = wavePrefs.getString(KEY_EQ_ACTIVE_CUSTOM_ID, null)?.trim()?.takeIf { id ->
+            id.isNotEmpty() && customPresets.any { it.id == id }
+        }
+
+        equalizer.restoreState(
+            enabled = enabled,
+            presetIndex = presetIdx,
+            bandsDb = bands,
+            bassBoost = bassBoost,
+            balance = balance,
+            customPresetId = savedCustomId,
+        )
+        return RestoredAudioPrefs(
+            crossfadeSec = crossfade,
+            customPresets = customPresets,
+            replayGainEnabled = replayGainEnabled,
+            fadeOnPauseEnabled = fadeOnPauseEnabled,
+        )
+    }
+
+    private fun saveEqAndAudioSettings(
+        synchronous: Boolean = false,
+        crossfadeOverride: Float? = null,
+        replayGainOverride: Boolean? = null,
+        fadeOnPauseOverride: Boolean? = null,
+    ) {
+        val st = _uiState.value
+        val crossfade = (crossfadeOverride ?: st.crossfadeSec).coerceIn(0f, 3.0f)
+        val rgEnabled = replayGainOverride ?: st.replayGainEnabled
+        val fadeEnabled = fadeOnPauseOverride ?: st.fadeOnPauseEnabled
+        val bandsStr = equalizer.currentBandsDb.joinToString(",") { "%.2f".format(java.util.Locale.US, it) }
+        val editor = wavePrefs.edit()
+            .putBoolean(KEY_EQ_ENABLED, equalizer.eqEnabled)
+            .putInt(KEY_EQ_PRESET_INDEX, equalizer.currentPresetIndex)
+            .putString(KEY_EQ_ACTIVE_CUSTOM_ID, equalizer.activeCustomPresetId.orEmpty())
+            .putString(KEY_EQ_BANDS_DB, bandsStr)
+            .putBoolean(KEY_EQ_BASS_BOOST, equalizer.bassBoostEnabled)
+            .putFloat(KEY_EQ_STEREO_BALANCE, equalizer.stereoBalance)
+            .putFloat(KEY_AUDIO_CROSSFADE_SEC, crossfade)
+            .putBoolean(KEY_REPLAY_GAIN_ENABLED, rgEnabled)
+            .putBoolean(KEY_FADE_ON_PAUSE_ENABLED, fadeEnabled)
+        if (synchronous) {
+            runCatching { editor.commit() }
+        } else {
+            editor.apply()
+        }
+    }
+
+    fun effectiveReplayGainDb(): Float {
+        val st = _uiState.value
+        return if (st.replayGainEnabled) (st.currentTrackReplayGainDb ?: 0f) else 0f
+    }
+
     fun selectEqPreset(index: Int) {
         equalizer.applyPreset(index)
         _uiState.update {
             it.copy(
                 eqPresetIndex = equalizer.currentPresetIndex,
+                activeCustomEqPresetId = null,
                 eqBandsDb = equalizer.currentBandsDb,
             )
         }
+        saveEqAndAudioSettings()
+    }
+
+    fun saveCustomEqPreset(rawName: String): Boolean {
+        val cleanName = rawName.trim().take(28)
+        if (cleanName.isEmpty()) return false
+        val currentBands = EqualizerController.normalizeBandList(equalizer.currentBandsDb)
+        val existing = _uiState.value.customEqPresets
+        val matchIdx = existing.indexOfFirst { it.name.equals(cleanName, ignoreCase = true) }
+        val savedPreset: EqualizerController.CustomEqPreset
+        val updated = if (matchIdx >= 0) {
+            savedPreset = existing[matchIdx].copy(name = cleanName, bandsDb = currentBands)
+            existing.toMutableList().apply { set(matchIdx, savedPreset) }
+        } else {
+            savedPreset = EqualizerController.CustomEqPreset(
+                id = "custom_${System.currentTimeMillis()}",
+                name = cleanName,
+                bandsDb = currentBands,
+            )
+            existing + savedPreset
+        }
+        equalizer.markActiveCustomPreset(savedPreset.id)
+        _uiState.update {
+            it.copy(
+                eqPresetIndex = -1,
+                customEqPresets = updated,
+                activeCustomEqPresetId = savedPreset.id,
+                eqBandsDb = currentBands,
+            )
+        }
+        saveCustomEqPresets(updated, synchronous = true)
+        saveEqAndAudioSettings(synchronous = true)
+        return true
+    }
+
+    fun selectCustomEqPreset(presetId: String) {
+        val found = _uiState.value.customEqPresets.firstOrNull { it.id == presetId } ?: return
+        equalizer.applyCustomPreset(found)
+        _uiState.update {
+            it.copy(
+                eqPresetIndex = -1,
+                activeCustomEqPresetId = found.id,
+                eqBandsDb = equalizer.currentBandsDb,
+            )
+        }
+        saveEqAndAudioSettings()
+    }
+
+    fun deleteCustomEqPreset(presetId: String) {
+        val current = _uiState.value.customEqPresets
+        val updated = current.filterNot { it.id == presetId }
+        if (updated.size == current.size) return
+        val wasActive = _uiState.value.activeCustomEqPresetId == presetId
+        if (wasActive) {
+            equalizer.markActiveCustomPreset(null)
+        }
+        _uiState.update {
+            it.copy(
+                customEqPresets = updated,
+                activeCustomEqPresetId = if (wasActive) null else it.activeCustomEqPresetId,
+            )
+        }
+        saveCustomEqPresets(updated, synchronous = true)
+        saveEqAndAudioSettings()
     }
 
     fun setEqEnabled(enabled: Boolean) {
         equalizer.setEqEnabled(enabled)
         _uiState.update { it.copy(eqEnabled = equalizer.eqEnabled) }
+        saveEqAndAudioSettings()
     }
 
     fun setEqBandDb(bandIndex: Int, db: Float) {
@@ -1752,20 +2731,35 @@ class LocalMusicController(
         _uiState.update {
             it.copy(
                 eqPresetIndex = equalizer.currentPresetIndex,
+                activeCustomEqPresetId = null,
                 eqBandsDb = equalizer.currentBandsDb,
             )
         }
+        saveEqAndAudioSettings()
     }
 
     fun setBassBoostEnabled(enabled: Boolean) {
         equalizer.setBassBoostEnabled(enabled)
         _uiState.update { it.copy(bassBoostEnabled = equalizer.bassBoostEnabled) }
+        saveEqAndAudioSettings()
     }
 
     fun setStereoBalance(balance: Float) {
         equalizer.setStereoBalance(balance)
         onStereoBalanceChanged?.invoke(equalizer.stereoBalance)
         _uiState.update { it.copy(stereoBalance = equalizer.stereoBalance) }
+        saveEqAndAudioSettings()
+    }
+
+    fun setReplayGainEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(replayGainEnabled = enabled) }
+        onReplayGainChanged?.invoke(if (enabled) (_uiState.value.currentTrackReplayGainDb ?: 0f) else 0f)
+        saveEqAndAudioSettings(replayGainOverride = enabled)
+    }
+
+    fun setFadeOnPauseEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(fadeOnPauseEnabled = enabled) }
+        saveEqAndAudioSettings(fadeOnPauseOverride = enabled)
     }
 
     fun currentTrack(): LocalTrack? = queue.getOrNull(currentIndex)
@@ -1850,75 +2844,118 @@ class LocalMusicController(
         }.getOrNull()
     }
 
-    private fun playCurrentIndex(useFadeIn: Boolean = false) {
+    private fun playCurrentIndex(
+        useFadeIn: Boolean = false,
+        startPositionMs: Long = 0L,
+        usePlayFade: Boolean = false,
+    ) {
         val track = currentTrack() ?: return
+        isFadingOutToPause = false
+        sessionRestoreSuperseded = true
+        hasRestoredUnplayedSession = false
+        val safeStartPos = startPositionMs.coerceAtLeast(0L)
         crossfadeOutTriggeredForTrackId = null
 
         val initialLiked = track.id in _uiState.value.likedTrackIds ||
             isTrackInLikedEntries(track, _uiState.value.likedEntries)
 
+        val keepExistingCover = _uiState.value.currentTrack?.id == track.id &&
+            _uiState.value.coverArt?.isRecycled == false
+        val preservedCover = if (keepExistingCover) _uiState.value.coverArt else null
+        val preservedLyrics = if (keepExistingCover) _uiState.value.currentLyrics else emptyList()
+
+        // Сбрасываем ReplayGain предыдущего трека до чтения тега нового, чтобы +дБ не ударили по громкому треку
+        onReplayGainChanged?.invoke(0f)
+
         val p = player
         if (p == null) {
+            pendingResumePositionMs = safeStartPos
             pendingPlayWhenBound = true
             ensurePlaybackServiceStarted()
             _uiState.update {
                 it.copy(
                     currentTrack = track,
-                    coverArt = null,
-                    currentLyrics = emptyList(),
-                    durationMs = track.durationMs,
-                    positionMs = 0L,
+                    coverArt = preservedCover,
+                    currentLyrics = preservedLyrics,
+                    currentTrackReplayGainDb = null,
+                    durationMs = maxOf(track.durationMs, if (keepExistingCover) it.durationMs else 0L),
+                    positionMs = safeStartPos,
                     isCurrentLiked = initialLiked,
                 )
             }
             onLikeStateChanged?.invoke(initialLiked)
+            scheduleSessionSave(immediate = true, overridePositionMs = safeStartPos)
             return
         }
 
+        pendingResumePositionMs = 0L
         waveEngine.markPlayed(track)
         triggerWavePrefetchIfNeeded()
 
         val crossfadeMs = (_uiState.value.crossfadeSec * 1000f).toLong()
         if (useFadeIn && crossfadeMs > 0L) {
             ducking.setCrossfadeImmediate(0.02f)
+            ducking.setPlayPauseImmediate(1.0f)
+        } else if (usePlayFade) {
+            ducking.setCrossfadeImmediate(1.0f)
+            ducking.setPlayPauseImmediate(0.02f)
         } else {
             ducking.setCrossfadeImmediate(1.0f)
+            ducking.setPlayPauseImmediate(1.0f)
         }
 
         val cachedBytes = artworkBytesCache.get(track.id)
         val initialItem = buildMediaItem(track, artworkBytes = cachedBytes)
         val startedOk = runCatching {
-            p.setMediaItem(initialItem)
+            if (safeStartPos > 0L) {
+                p.setMediaItem(initialItem, safeStartPos)
+            } else {
+                p.setMediaItem(initialItem)
+            }
             p.prepare()
             p.play()
             true
         }.getOrDefault(false)
         if (!startedOk) {
+            ducking.setPlayPauseImmediate(1.0f)
             _uiState.update { it.copy(isPlaying = false) }
             return
         }
 
         if (useFadeIn && crossfadeMs > 0L) {
             ducking.fadeCrossfade(1.0f, crossfadeMs)
+        } else if (usePlayFade) {
+            ducking.fadeInOnPlay(PAUSE_FADE_MS)
         }
 
         _uiState.update {
             it.copy(
                 currentTrack = track,
-                coverArt = null,
-                currentLyrics = emptyList(),
-                durationMs = track.durationMs,
-                positionMs = 0L,
+                coverArt = preservedCover,
+                currentLyrics = preservedLyrics,
+                currentTrackReplayGainDb = null,
+                durationMs = maxOf(track.durationMs, if (keepExistingCover) it.durationMs else 0L),
+                positionMs = safeStartPos,
                 isCurrentLiked = initialLiked,
             )
         }
         onLikeStateChanged?.invoke(initialLiked)
+        scheduleSessionSave(immediate = true, overridePositionMs = safeStartPos)
 
+        val startLikeSeq = likeMutationSeq
         trackMetaJob?.cancel()
         trackMetaJob = scope.launch(Dispatchers.IO) {
+            val rgDb = runCatching { replayGainReader.readGainDb(track) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (currentTrack()?.id == track.id) {
+                    _uiState.update { it.copy(currentTrackReplayGainDb = rgDb) }
+                    onReplayGainChanged?.invoke(if (_uiState.value.replayGainEnabled) (rgDb ?: 0f) else 0f)
+                }
+            }
             runCatching { memoryDb.recordPlay(track.id, track.artist, track.title) }
             val likedInDb = runCatching {
-                memoryDb.isLiked(track.artist, track.title) || memoryDb.isLiked(track.title, track.artist)
+                memoryDb.isLiked(track.artist, track.title, track.id) ||
+                    memoryDb.isLiked(track.title, track.artist, track.id)
             }.getOrDefault(false)
             val liked = initialLiked || likedInDb
             val cover = runCatching { scanner.loadCoverArt(track) }.getOrNull()?.takeIf { !it.isRecycled }
@@ -1928,14 +2965,18 @@ class LocalMusicController(
             withContext(Dispatchers.Main) {
                 if (currentTrack()?.id == track.id) {
                     val safeCover = cover?.takeIf { !it.isRecycled }
+                    val keepUserToggle = likeMutationSeq != startLikeSeq
+                    val effectiveLiked = if (keepUserToggle) _uiState.value.isCurrentLiked else liked
                     _uiState.update {
                         it.copy(
                             coverArt = safeCover,
-                            isCurrentLiked = liked,
-                            likedTrackIds = if (liked) it.likedTrackIds + track.id else it.likedTrackIds,
+                            isCurrentLiked = effectiveLiked,
+                            likedTrackIds = if (!keepUserToggle && effectiveLiked) it.likedTrackIds + track.id else it.likedTrackIds,
                         )
                     }
-                    onLikeStateChanged?.invoke(liked)
+                    if (!keepUserToggle) {
+                        onLikeStateChanged?.invoke(effectiveLiked)
+                    }
 
                     val activePlayer = player
                     if (
@@ -2020,9 +3061,39 @@ class LocalMusicController(
                             ducking.fadeCrossfade(0.02f, remaining)
                         }
                     }
+
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    if (curTrack != null && nowElapsed - lastPeriodicSessionSaveAtMs >= SESSION_PERIODIC_SAVE_MS) {
+                        val movedEnough = kotlin.math.abs(pos - lastSavedSessionPosMs) >= 2_000L
+                        val trackChanged = curTrack.id != lastSavedSessionTrackId
+                        if (movedEnough || trackChanged) {
+                            lastPeriodicSessionSaveAtMs = nowElapsed
+                            scheduleSessionSave(immediate = true, overridePositionMs = pos)
+                        }
+                    }
                 }
                 delay(350L)
             }
         }
+    }
+
+    private companion object {
+        const val SESSION_FILE_NAME = "playback_session_v1.json"
+        const val SESSION_SCHEMA_VERSION = 1
+        const val MAX_PERSISTED_QUEUE_SIZE = 150
+        const val SESSION_PERIODIC_SAVE_MS = 5_000L
+
+        const val KEY_EQ_ENABLED = "eq_enabled_v1"
+        const val KEY_EQ_PRESET_INDEX = "eq_preset_index_v1"
+        const val KEY_EQ_ACTIVE_CUSTOM_ID = "eq_active_custom_id_v1"
+        const val KEY_EQ_CUSTOM_PRESETS = "eq_custom_presets_json_v1"
+        const val KEY_EQ_BANDS_DB = "eq_bands_db_v1"
+        const val KEY_EQ_BASS_BOOST = "eq_bass_boost_v1"
+        const val KEY_EQ_STEREO_BALANCE = "eq_stereo_balance_v1"
+        const val KEY_AUDIO_CROSSFADE_SEC = "audio_crossfade_sec_v1"
+        const val KEY_REPLAY_GAIN_ENABLED = "audio_replay_gain_enabled_v1"
+        const val KEY_FADE_ON_PAUSE_ENABLED = "audio_fade_on_pause_enabled_v1"
+
+        const val PAUSE_FADE_MS = 260L
     }
 }

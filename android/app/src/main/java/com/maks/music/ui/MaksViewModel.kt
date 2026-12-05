@@ -11,6 +11,7 @@ import com.maks.music.MaksBanner
 import com.maks.music.core.MaksSettingsState
 import com.maks.music.core.memory.MusicMemoryDb
 import com.maks.music.media.AudioBandEnergy
+import com.maks.music.media.LocalLibraryScanner
 import com.maks.music.media.LocalTrack
 import com.maks.music.media.PlayerUiState
 import com.maks.music.media.WaveSettings
@@ -46,6 +47,10 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
         app.musicController.ensureLibraryLoadedOnResume()
     }
 
+    fun savePlaybackSession() {
+        app.musicController.saveSessionNow(synchronous = false)
+    }
+
     fun addMusicFolder(treeUri: Uri) {
         viewModelScope.launch {
             val added = withContext(Dispatchers.IO) {
@@ -77,9 +82,14 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleShuffle() = app.musicController.toggleShuffle()
     fun cycleRepeatMode() = app.musicController.cycleRepeatMode()
     fun selectEqPreset(index: Int) = app.musicController.selectEqPreset(index)
+    fun saveCustomEqPreset(name: String): Boolean = app.musicController.saveCustomEqPreset(name)
+    fun selectCustomEqPreset(presetId: String) = app.musicController.selectCustomEqPreset(presetId)
+    fun deleteCustomEqPreset(presetId: String) = app.musicController.deleteCustomEqPreset(presetId)
     fun setEqEnabled(enabled: Boolean) = app.musicController.setEqEnabled(enabled)
     fun setEqBandDb(bandIndex: Int, db: Float) = app.musicController.setEqBandDb(bandIndex, db)
     fun setBassBoostEnabled(enabled: Boolean) = app.musicController.setBassBoostEnabled(enabled)
+    fun setReplayGainEnabled(enabled: Boolean) = app.musicController.setReplayGainEnabled(enabled)
+    fun setFadeOnPauseEnabled(enabled: Boolean) = app.musicController.setFadeOnPauseEnabled(enabled)
     fun setStereoBalance(balance: Float) = app.musicController.setStereoBalance(balance)
     fun setCrossfadeSec(seconds: Float) = app.musicController.setCrossfadeSec(seconds)
     fun setVolumePercent(pct: Int) = app.musicController.setSystemVolumePercent(pct)
@@ -168,6 +178,22 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
         else app.memoryDb.unblacklistTrack(entry.id)
         app.musicController.refreshBlacklistCache()
     }
+
+    suspend fun findDuplicateGroups(): List<LocalLibraryScanner.DuplicateGroup> =
+        app.musicController.findDuplicateGroups()
+
+    fun hiddenTracksCount(): Int = app.musicController.hiddenTracksCount()
+
+    suspend fun hideDuplicateTracks(trackIds: Collection<String>): Int =
+        app.musicController.hideDuplicateTracks(trackIds)
+
+    suspend fun unhideAllTracks(): Int = app.musicController.unhideAllTracks()
+
+    suspend fun deleteDuplicateTracks(targets: List<LocalTrack>): LocalLibraryScanner.DeleteTracksResult =
+        app.musicController.deleteDuplicateTracks(targets)
+
+    suspend fun finalizeDeletedTracks(trackIds: Collection<String>) =
+        app.musicController.finalizeDeletedTracks(trackIds)
 
     fun triggerPushToTalk() = app.voiceEngine.triggerPushToTalk()
 

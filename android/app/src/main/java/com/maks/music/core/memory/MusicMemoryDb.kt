@@ -166,6 +166,7 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
                 val db = writableDatabase
                 db.beginTransaction()
                 try {
+                    val seedBaseTs = 1_000L
                     for ((artist, title) in INITIAL_SEED_LIKES) {
                         val key = trackKey(artist, title)
                         if (key.isBlank()) continue
@@ -174,15 +175,19 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
                             put("track_id", "seed_$key")
                             put("artist", artist)
                             put("title", title)
-                            put("ts", now)
+                            put("ts", seedBaseTs)
                         }
                         db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
                     }
                     for (item in bundled) {
-                        val key = trackKey(item.artist, item.title)
+                        val key = likeKey(item.trackId, item.artist, item.title)
                         if (key.isBlank()) continue
                         val storedId = if (item.trackId.isNotBlank()) "ya_${item.trackId}" else "asset_$key"
-                        val itemTs = if (item.ts > 0L) item.ts else now
+                        val itemTs = when {
+                            item.ts <= 0L -> seedBaseTs
+                            item.ts >= now -> now - 86_400_000L
+                            else -> item.ts
+                        }
                         val cv = ContentValues().apply {
                             put("track_key", key)
                             put("track_id", storedId)
@@ -244,22 +249,46 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
     }
 
     fun addLike(trackId: String, artist: String, title: String) {
+        val cleanArtist = artist.trim()
+        val cleanTitle = title.trim()
+        val cleanId = trackId.trim()
         val now = System.currentTimeMillis()
         var wroteLike = false
         synchronized(writeLock) {
-            insertEventLocked(now, "like", trackId, artist, title, 0, "")
-            updateArtistLocked(artist, deltaWeight = +1.50, likeInc = 1, ts = now)
-            val key = trackKey(artist, title)
+            insertEventLocked(now, "like", cleanId, cleanArtist, cleanTitle, 0, "")
+            updateArtistLocked(cleanArtist, deltaWeight = +1.50, likeInc = 1, ts = now)
+            val key = likeKey(cleanId, cleanArtist, cleanTitle)
             if (key.isNotBlank()) {
                 runCatching {
+                    val db = writableDatabase
+                    val swapped = trackKey(cleanTitle, cleanArtist)
+                    if (swapped.isNotBlank() && swapped != key) {
+                        db.delete("liked_tracks", "track_key = ?", arrayOf(swapped))
+                    }
+                    if (cleanId.isNotBlank()) {
+                        val altId = if (cleanId.startsWith("ya_")) cleanId.removePrefix("ya_") else "ya_$cleanId"
+                        db.delete(
+                            "liked_tracks",
+                            "(track_id = ? OR track_id = ?) AND track_key != ?",
+                            arrayOf(cleanId, altId, key),
+                        )
+                    }
                     val cv = ContentValues().apply {
                         put("track_key", key)
-                        put("track_id", trackId)
-                        put("artist", artist)
-                        put("title", title)
+                        put("track_id", cleanId.ifBlank { "local_$key" })
+                        put("artist", cleanArtist)
+                        put("title", cleanTitle.ifBlank { key.substringAfter("::", key) })
                         put("ts", now)
                     }
-                    writableDatabase.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    db.insertWithOnConflict("liked_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    if (cleanId.isNotBlank()) {
+                        val altId = if (cleanId.startsWith("ya_")) cleanId.removePrefix("ya_") else "ya_$cleanId"
+                        db.delete(
+                            "blacklist_tracks",
+                            "track_id = ? OR track_id = ?",
+                            arrayOf(cleanId, altId),
+                        )
+                    }
                     wroteLike = true
                 }
             }
@@ -306,28 +335,97 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
         return added
     }
 
-    fun removeLike(artist: String, title: String) {
-        val key = trackKey(artist, title)
-        if (key.isBlank()) return
-        synchronized(writeLock) {
-            runCatching {
-                writableDatabase.delete("liked_tracks", "track_key = ?", arrayOf(key))
+    private fun deleteLikeLocked(artist: String, title: String, trackId: String): Boolean {
+        val cleanArtist = artist.trim()
+        val cleanTitle = title.trim()
+        val cleanId = trackId.trim()
+        val candidateKeys = buildSet {
+            likeKey(cleanId, cleanArtist, cleanTitle).takeIf { it.isNotBlank() }?.let { add(it) }
+            trackKey(cleanArtist, cleanTitle).takeIf { it.isNotBlank() }?.let { add(it) }
+            trackKey(cleanTitle, cleanArtist).takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+        if (candidateKeys.isEmpty() && cleanId.isEmpty()) return false
+        runCatching {
+            val db = writableDatabase
+            for (k in candidateKeys) {
+                db.delete("liked_tracks", "track_key = ?", arrayOf(k))
+            }
+            if (cleanId.isNotEmpty()) {
+                val altId = if (cleanId.startsWith("ya_")) cleanId.removePrefix("ya_") else "ya_$cleanId"
+                db.delete("liked_tracks", "track_id = ? OR track_id = ?", arrayOf(cleanId, altId))
             }
         }
-        writeExternalBackupSnapshot()
+        return true
     }
 
-    fun isLiked(artist: String, title: String): Boolean {
-        val key = trackKey(artist, title)
-        if (key.isBlank()) return false
+    fun removeLike(artist: String, title: String, trackId: String = "") {
+        val attempted = synchronized(writeLock) {
+            deleteLikeLocked(artist, title, trackId)
+        }
+        if (attempted) {
+            writeExternalBackupSnapshot()
+        }
+    }
+
+    fun isLiked(artist: String, title: String, trackId: String = ""): Boolean {
+        val cleanId = trackId.trim()
+        val key = likeKey(cleanId, artist, title)
+        if (key.isBlank() && cleanId.isBlank()) return false
         return runCatching {
-            readableDatabase.rawQuery(
-                "SELECT 1 FROM liked_tracks WHERE track_key = ? LIMIT 1",
-                arrayOf(key),
-            ).use { c ->
-                c.moveToFirst()
+            if (key.isNotBlank()) {
+                val hitByKey = readableDatabase.rawQuery(
+                    "SELECT 1 FROM liked_tracks WHERE track_key = ? LIMIT 1",
+                    arrayOf(key),
+                ).use { it.moveToFirst() }
+                if (hitByKey) return@runCatching true
+            }
+            if (cleanId.isNotBlank()) {
+                val altId = if (cleanId.startsWith("ya_")) cleanId.removePrefix("ya_") else "ya_$cleanId"
+                readableDatabase.rawQuery(
+                    "SELECT 1 FROM liked_tracks WHERE track_id = ? OR track_id = ? LIMIT 1",
+                    arrayOf(cleanId, altId),
+                ).use { it.moveToFirst() }
+            } else {
+                false
             }
         }.getOrDefault(false)
+    }
+
+    fun isInitialLikesSeeded(): Boolean =
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_INITIAL_LIKES_SEEDED_V2, false)
+
+    fun getLikedEntries(): List<LikedSeedEntry> {
+        val list = ArrayList<LikedSeedEntry>()
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT track_key, track_id, artist, title, ts FROM liked_tracks ORDER BY ts DESC, rowid DESC",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val rawKey = c.getString(0).orEmpty()
+                    val trackId = c.getString(1).orEmpty().trim()
+                    var artist = c.getString(2).orEmpty().trim()
+                    var title = c.getString(3).orEmpty().trim()
+                    val ts = c.getLong(4)
+                    if (title.isBlank() && rawKey.isNotBlank()) {
+                        val parts = rawKey.split("::", limit = 2)
+                        if (artist.isBlank()) artist = parts.getOrElse(0) { "" }.trim()
+                        title = parts.getOrElse(1) { rawKey }.trim()
+                    }
+                    if (title.isNotBlank()) {
+                        list += LikedSeedEntry(
+                            artist = artist,
+                            title = title,
+                            trackId = trackId,
+                            ts = ts,
+                            source = if (trackId.startsWith("ya_")) "yandex" else "db",
+                        )
+                    }
+                }
+            }
+        }
+        return list
     }
 
     fun getLikedTrackIds(): Set<String> {
@@ -374,6 +472,7 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
                 }
                 writableDatabase.insertWithOnConflict("blacklist_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
+            deleteLikeLocked(artist, title, trackId)
         }
         writeExternalBackupSnapshot()
     }
@@ -1086,6 +1185,16 @@ class MusicMemoryDb(private val context: Context) : SQLiteOpenHelper(
             if (t.isEmpty()) return ""
             val a = fastNormalizeKeyPart(artist, allowColon = false)
             return "$a::$t"
+        }
+
+        fun likeKey(trackId: String, artist: String, title: String): String {
+            val primary = trackKey(artist, title)
+            if (primary.isNotBlank()) return primary
+            val rawTitle = title.trim().lowercase()
+            val rawArtist = artist.trim().lowercase()
+            if (rawTitle.isNotEmpty()) return "$rawArtist::$rawTitle"
+            val cleanId = trackId.trim()
+            return if (cleanId.isNotEmpty()) "id::$cleanId" else ""
         }
 
         private fun externalDirOrNull(): File? = runCatching {

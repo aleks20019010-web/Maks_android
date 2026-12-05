@@ -1,3 +1,12 @@
 <resources>
     <string name="app_name">MaxSound</string>
+    <string name="widget_music_label">MaxSound Плеер</string>
+    <string name="widget_music_description">Обложка, управление воспроизведением и лайки с главного экрана</string>
+    <string name="widget_default_mode">Моя волна</string>
+    <string name="widget_default_subtitle">Нажмите Play, чтобы запустить волну</string>
+    <string name="widget_cd_open_app">Открыть MaxSound</string>
+    <string name="widget_cd_prev">Предыдущий трек</string>
+    <string name="widget_cd_play_pause">Воспроизведение или пауза</string>
+    <string name="widget_cd_next">Следующий трек</string>
+    <string name="widget_cd_like">Нравится</string>
 </resources>

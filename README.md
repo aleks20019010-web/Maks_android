@@ -26,10 +26,18 @@
   * Поддержка станций «Моей волны» (`user:onyourwave`), профильных жанровых и языковых станций (`genre:ruspop`, `genre:rusrock`, `genre:electronics`, `genre:rusrap` и др.) и станций настроения (`mood:energetic`, `mood:calm`).
   * Входящие пакеты треков Яндекс Ротора ранжируются по локальной карте вкуса пользователя (`scoreRemoteMeta`), проверяются на язык, жанр, настроение и характер волны до скачивания и аккуратно вплетаются между локальными рекомендациями.
   * Двусторонняя обратная связь с сервером Яндекс Ротора (`POST /rotor/station/{id}/feedback`): отправка `trackFinished`, `skip`, `like` и `dislike` с реальным временем прослушивания и `batchId`.
-* **Системная интеграция плеера и аудиоэффекты (`MaksPlaybackService` + `Media3`)**:
-  * Полноценный системный медиаплеер на экране блокировки, в шторке уведомлений, в статус-баре / области камеры (Dynamic Island / Live Capsule) и на Bluetooth-устройствах (`AVRCP` метаданные и сжатые обложки).
-  * 5-полосный эквалайзер (`EqualizerController`), `BassBoost`, баланс стереоканалов и аппаратный расчёт RMS-энергии баса в реальном времени (`StereoBalanceAudioProcessor`) для визуализации спектра и пульсации ядра без использования `android.media.audiofx.Visualizer`.
-  * Плавный `crossfade` между треками и `DuckingController` при голосовых репликах Макса.
+* **Медиатека, сессия и избранное (`LocalLibraryScanner` + `LocalMusicController`)**:
+  * **Мгновенный старт медиатеки и поиск дубликатов**: кэшированный индекс загружается сразу при открытии, а фоновое прогрессивное сканирование обновляет библиотеку без пропадания треков; встроенный инструмент в настройках («Медиатека») находит и безопасно удаляет дубликаты файлов.
+  * **Восстановление последней сессии**: сохранение и автоматическое восстановление очереди, активного трека и позиции воспроизведения после перезапуска.
+  * **Надёжное избранное**: мгновенное сохранение лайков в список «Мне нравится» (новые сверху), взаимное исключение лайков и дизлайков, поиск с учётом `ё`/`е` и поддержка треков с названиями из одних символов.
+* **Системная интеграция плеера и аудиопроцессор (`MaksPlaybackService` + `Media3`)**:
+  * Полноценный системный медиаплеер на экране блокировки, в шторке уведомлений, в статус-баре / области камеры (Dynamic Island / Live Capsule), на Bluetooth-устройствах (`AVRCP` метаданные и сжатые обложки), а также поддержка **Android Auto** (`MediaLibraryService`).
+  * **Виджет на главный экран (`MaksMusicWidgetProvider`)**: адаптивные раскладки `4×2` и `4×1` со скруглёнными обложками и восстановлением воспроизведения при «холодном» старте.
+  * **Автозапуск по Bluetooth (`BluetoothAutoResumeMonitor` + `BluetoothResumeReceiver`)**: опциональное возобновление музыки при подключении Bluetooth-наушников или колонки (`A2DP`, `BLE Audio`, слуховые аппараты) с задержкой стабилизации аудиотракта, защитой от активных звонков и дебаунсом.
+  * **10-полосный эквалайзер и свои пресеты (`EqualizerController` + `EQ Studio`)**: 10 ISO-октавных полос (`31 Гц – 16 кГц`) в прокручиваемой консоли, сброс полосы по нажатию на значение дБ, 9 встроенных пресетов (*Ровный, Глубокий, Вокал, Электро, Рок, Классика, Клуб, Хип-хоп, Акустика*), создание и удаление собственных пресетов, `BassBoost`, сохранение настроек между запусками и автоматическая миграция с 5 полос.
+  * **ReplayGain (`ReplayGainReader` + `StereoBalanceAudioProcessor`)**: чтение тегов `REPLAYGAIN_TRACK_GAIN`, `R128_TRACK_GAIN` и `iTunNORM` из `MP3 (ID3v2)`, `FLAC`, `Ogg/Opus` и `MP4/M4A` с кэшированием, плавным выравниванием громкости без щелчков, мягким лимитером (`tanh`) от клиппинга и отображением поправки текущего трека в дБ.
+  * **Баланс стерео и визуализация (`StereoBalanceAudioProcessor`)**: регулировка баланса `L/R` и потоковый расчёт RMS-энергии баса в реальном времени без использования `android.media.audiofx.Visualizer`.
+  * **Плавная пауза, кроссфейд и дакинг (`DuckingController`)**: отключаемое плавное затухание и нарастание звука (~0.26 с) при паузе и старте (включая уведомление, гарнитуру и Android Auto), настраиваемый `crossfade` между треками и автоматическое приглушение музыки при репликах Макса.
 
 ---
 
@@ -49,11 +57,13 @@
 │   │   │   ├── core/memory/           # SQLite WAL память (MusicMemoryDb), TasteMapEngine, AppraisalPolicy
 │   │   │   ├── core/router/           # Маршрутизация голосовых и текстовых команд (MusicRouter)
 │   │   │   ├── media/                 # SmartWaveEngine, WaveCoordinator, GenreSimilarity, EmbeddedCoverParser,
-│   │   │   │                          # LocalLibraryScanner, YandexMusicClient/Bridge, ExoPlayer, EQ, Ducking
+│   │   │   │                          # LocalLibraryScanner, YandexMusicClient/Bridge, ExoPlayer, 10-band EQ,
+│   │   │   │                          # ReplayGainReader, DuckingController, BluetoothAutoResumeMonitor
 │   │   │   ├── voice/                 # Vosk оффлайн ASR + Sherpa-ONNX Piper TTS / Android TTS
+│   │   │   ├── widget/                # Виджет плеера на главный экран (MaksMusicWidgetProvider, 4×2 / 4×1)
 │   │   │   └── ui/                    # Jetpack Compose UI, NowPlayingTab, Wave3dSceneView (SceneView 3D),
-│   │   │                              # MaksCoreTab, EQ Studio, Медиатека
-│   │   └── AndroidManifest.xml        # Сервисы Media3 и микрофона, разрешения, adjustResize
+│   │   │                              # MaksCoreTab, EQ Studio, Медиатека, поиск дубликатов
+│   │   └── AndroidManifest.xml        # MediaLibraryService (Android Auto), виджет, BT receiver, разрешения
 │   └── app/src/test/                  # JVM юнит-тесты музыкального ядра
 ├── .github/workflows/
 │   └── build-android-apk.yml          # Автосборка APK и релизов на GitHub Actions

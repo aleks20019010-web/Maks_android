@@ -5,7 +5,10 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 data class AudioBandEnergy(
     val overall: Float = 0f,
@@ -40,6 +43,14 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
     private var rightGain: Float = 1f
 
     @Volatile
+    private var replayGainDb: Float = 0f
+
+    @Volatile
+    private var targetReplayGainLinear: Float = 1f
+
+    private var currentReplayGainLinear: Float = 1f
+
+    @Volatile
     var onEnergySample: ((Float) -> Unit)? = null
 
     @Volatile
@@ -68,6 +79,18 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
 
     fun getBalance(): Float = balance
 
+    fun setReplayGainDb(db: Float) {
+        val clamped = if (db.isFinite()) db.coerceIn(-12f, 6f) else 0f
+        replayGainDb = clamped
+        targetReplayGainLinear = if (abs(clamped) < 0.05f) {
+            1f
+        } else {
+            10.0.pow(clamped / 20.0).toFloat().coerceIn(0.2f, 2.2f)
+        }
+    }
+
+    fun getReplayGainDb(): Float = replayGainDb
+
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         val isSupported = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT &&
             inputAudioFormat.channelCount == 2 &&
@@ -88,6 +111,7 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
 
         val lGain = leftGain
         val rGain = rightGain
+        val targetRg = targetReplayGainLinear
         val energyCb = onEnergySample
         val bandsCb = onAudioBandsSample
         val nowMs = System.currentTimeMillis()
@@ -102,8 +126,10 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
             return
         }
 
-        // Если центр (1.0 / 1.0) — копируем без потерь, но при необходимости замеряем RMS и полосы частот
-        if (lGain >= 0.999f && rGain >= 0.999f) {
+        // Если центр (1.0 / 1.0) и ReplayGain == 1.0 — копируем без потерь, замеряя энергию по необходимости
+        val isUnityRg = abs(targetRg - 1f) < 0.001f && abs(currentReplayGainLinear - 1f) < 0.001f
+        if (lGain >= 0.999f && rGain >= 0.999f && isUnityRg) {
+            currentReplayGainLinear = 1f
             if (shouldEmitEnergy) {
                 emitEnergyFromBuffer(inputBuffer, usableBytes, energyCb, bandsCb, nowMs)
             }
@@ -128,12 +154,18 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
         var sumMidSq = 0.0
         var sumHighSq = 0.0
         var sampledCount = 0
+        var rg = currentReplayGainLinear
+        val rgStep = (1.0f / (sampleRateHz * 0.025f).coerceAtLeast(160f))
 
         for (i in 0 until frames) {
-            val leftSample = inputBuffer.short.toInt()
-            val rightSample = inputBuffer.short.toInt()
-            val scaledL = (leftSample * lGain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-            val scaledR = (rightSample * rGain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            if (rg != targetRg) {
+                rg += (targetRg - rg) * rgStep
+                if (abs(targetRg - rg) < 0.0005f) rg = targetRg
+            }
+            val leftSample = inputBuffer.short.toFloat() * (lGain * rg)
+            val rightSample = inputBuffer.short.toFloat() * (rGain * rg)
+            val scaledL = softLimitPcm16(leftSample)
+            val scaledR = softLimitPcm16(rightSample)
             out.putShort(scaledL.toShort())
             out.putShort(scaledR.toShort())
 
@@ -151,6 +183,8 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
                 sampledCount++
             }
         }
+
+        currentReplayGainLinear = rg
 
         // Полностью забираем остаток (если буфер не кратен 4 байтам), чтобы не подвешивать DefaultAudioSink
         while (inputBuffer.hasRemaining()) {
@@ -265,5 +299,16 @@ class StereoBalanceAudioProcessor : BaseAudioProcessor() {
                 )
             )
         }
+    }
+
+    private fun softLimitPcm16(sample: Float): Int {
+        val knee = 29500f
+        val absVal = abs(sample)
+        if (absVal <= knee) return sample.toInt()
+        val headroom = 32767f - knee
+        val over = (absVal - knee) / headroom
+        val limited = knee + headroom * tanh(over.toDouble()).toFloat()
+        val signed = if (sample >= 0f) limited else -limited
+        return signed.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
     }
 }

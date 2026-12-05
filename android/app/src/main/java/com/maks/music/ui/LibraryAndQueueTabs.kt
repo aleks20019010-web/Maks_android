@@ -82,10 +82,11 @@ internal fun LikedTracksTab(
     var searchQuery by remember { mutableStateOf("") }
 
     val entries = remember(player.likedEntries, searchQuery) {
-        val q = searchQuery.trim().lowercase()
+        val q = searchQuery.trim().lowercase().replace('ё', 'е')
         if (q.isEmpty()) player.likedEntries
         else player.likedEntries.filter {
-            it.title.lowercase().contains(q) || it.artist.lowercase().contains(q)
+            it.title.lowercase().replace('ё', 'е').contains(q) ||
+                it.artist.lowercase().replace('ё', 'е').contains(q)
         }
     }
 

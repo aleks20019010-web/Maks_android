@@ -900,7 +900,12 @@ fun MaksScreen(
                         onToggleEqEnabled = { viewModel.setEqEnabled(it) },
                         onBandGainChange = { idx, db -> viewModel.setEqBandDb(idx, db) },
                         onSelectPreset = { viewModel.selectEqPreset(it) },
+                        onSaveCustomPreset = { viewModel.saveCustomEqPreset(it) },
+                        onSelectCustomPreset = { viewModel.selectCustomEqPreset(it) },
+                        onDeleteCustomPreset = { viewModel.deleteCustomEqPreset(it) },
                         onToggleBassBoost = { viewModel.setBassBoostEnabled(it) },
+                        onToggleReplayGain = { viewModel.setReplayGainEnabled(it) },
+                        onToggleFadeOnPause = { viewModel.setFadeOnPauseEnabled(it) },
                         onBalanceChange = { viewModel.setStereoBalance(it) },
                         onSelectSleepTimer = { viewModel.setSleepTimer(it) },
                         onSelectCrossfade = viewModel::setCrossfadeSec,
@@ -915,10 +920,7 @@ fun MaksScreen(
                             playerViewMode = PlayerViewMode.PLAYER
                         },
                         onPlayEntry = { entry ->
-                            runCatching {
-                                val method = viewModel.javaClass.methods.firstOrNull { it.name == "playLikedEntry" }
-                                method?.invoke(viewModel, entry) ?: viewModel.playLiked()
-                            }
+                            viewModel.playLikedEntry(entry)
                             activeTab = MainTab.PLAYER
                             playerViewMode = PlayerViewMode.PLAYER
                         },

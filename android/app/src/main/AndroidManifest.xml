@@ -54,13 +54,20 @@
             </intent-filter>
         </activity>
 
-        <!-- Media3 MediaSessionService для локальной музыки, кнопок наушников и шторки -->
+        <!-- Поддержка Android Auto (медиаплеер) -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+
+        <!-- Media3 MediaLibraryService для локальной музыки, кнопок наушников, шторки и Android Auto -->
         <service
             android:name=".media.MaksPlaybackService"
             android:exported="true"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
+                <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
 
@@ -69,5 +76,27 @@
             android:name=".voice.VoiceForegroundService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- Виджет плеера на главный экран -->
+        <receiver
+            android:name=".widget.MaksMusicWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_music_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/maks_music_widget_info" />
+        </receiver>
+
+        <!-- Автопродолжение музыки при подключении Bluetooth-наушников / магнитолы -->
+        <receiver
+            android:name=".media.BluetoothResumeReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

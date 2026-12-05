@@ -15,12 +15,14 @@ import com.maks.music.core.nlu.TextNormalizer
 import com.maks.music.core.nlu.VolumeParser
 import com.maks.music.core.personality.PersonalityEngine
 import com.maks.music.core.router.MusicRouter
+import com.maks.music.media.BluetoothAutoResumeMonitor
 import com.maks.music.media.LocalLibraryScanner
 import com.maks.music.media.LocalMusicController
 import com.maks.music.media.MaksPlaybackService
 import com.maks.music.voice.LocalTtsManager
 import com.maks.music.voice.OfflineVoiceEngine
 import com.maks.music.voice.VoiceForegroundService
+import com.maks.music.widget.MaksMusicWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,6 +66,8 @@ class MaksApplication : Application() {
     lateinit var router: MusicRouter
         private set
     lateinit var voiceEngine: OfflineVoiceEngine
+        private set
+    var bluetoothAutoResume: BluetoothAutoResumeMonitor? = null
         private set
 
     private val _banner = MutableStateFlow<MaksBanner?>(null)
@@ -170,8 +174,22 @@ class MaksApplication : Application() {
         mainScope.launch {
             musicController.uiState.collect { st ->
                 OfflineVoiceEngine.isMusicPlaying = st.isPlaying
+                MaksMusicWidgetProvider.updateIfChanged(this@MaksApplication, st)
             }
         }
+        bluetoothAutoResume = BluetoothAutoResumeMonitor(
+            context = this,
+            isEnabled = { settingsStore.state.value.resumeOnBluetooth },
+            isPlaying = { musicController.uiState.value.isPlaying },
+            onShouldResume = {
+                musicController.runAfterSessionRestore {
+                    if (settingsStore.state.value.resumeOnBluetooth && !musicController.uiState.value.isPlaying) {
+                        musicController.resume()
+                    }
+                }
+            },
+        ).also { it.start() }
+
         initialScanJob = mainScope.launch(Dispatchers.IO) {
             runCatching { musicController.refreshLibrary() }
             delay(1_500L)
@@ -200,10 +218,14 @@ class MaksApplication : Application() {
         bannerAutoHideJob?.cancel()
         initialScanJob?.cancel()
         _banner.value = null
+        runCatching { bluetoothAutoResume?.stop() }
         runCatching { ttsManager.stop() }
         runCatching { voiceEngine.stop() }
-        runCatching { musicController.stop() }
+        runCatching { musicController.stop(preservePosition = true) }
         runCatching { musicController.ducking.forceRestore() }
+        runCatching {
+            MaksMusicWidgetProvider.refreshAll(this, musicController.uiState.value.copy(isPlaying = false))
+        }
 
         runCatching {
             stopService(Intent(this, VoiceForegroundService::class.java))
@@ -234,6 +256,7 @@ class MaksApplication : Application() {
     }
 
     override fun onTerminate() {
+        runCatching { bluetoothAutoResume?.stop() }
         mainScope.cancel()
         voiceEngine.release()
         ttsManager.shutdown()

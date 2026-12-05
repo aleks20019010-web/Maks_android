@@ -34,6 +34,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LibraryMusic
@@ -118,6 +119,8 @@ internal fun MaksSettingsScreen(
 
     var blacklistExpanded by remember { mutableStateOf(false) }
     var blacklistedEntries by remember { mutableStateOf<List<MusicMemoryDb.BlacklistedEntry>>(emptyList()) }
+    var showDuplicatesDialog by remember { mutableStateOf(false) }
+    var hiddenDuplicatesCount by remember { mutableIntStateOf(0) }
 
     val refreshCacheAndBlacklist = {
         val (cnt, bytes) = viewModel.getYandexCacheStats()
@@ -125,6 +128,7 @@ internal fun MaksSettingsScreen(
         cacheTotalBytes = bytes
         isApiPaused = viewModel.isYandexTemporarilyDown()
         blacklistedEntries = viewModel.getBlacklistedEntries()
+        hiddenDuplicatesCount = viewModel.hiddenTracksCount()
     }
 
     LaunchedEffect(Unit) {
@@ -776,6 +780,90 @@ internal fun MaksSettingsScreen(
                             }
                         }
                     }
+                }
+
+                SettingsDivider()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showDuplicatesDialog = true }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            tint = MaksColors.CyanAccent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column {
+                            Text(
+                                text = "Поиск дубликатов",
+                                color = MaksColors.TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = if (hiddenDuplicatesCount > 0) {
+                                    "Скрыто копий: $hiddenDuplicatesCount"
+                                } else {
+                                    "Найти и скрыть или удалить повторные треки"
+                                },
+                                color = MaksColors.TextMuted,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Проверить",
+                        color = MaksColors.CyanAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+
+                if (hiddenDuplicatesCount > 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        Text(
+                            text = "Вернуть скрытые ($hiddenDuplicatesCount)",
+                            color = MaksColors.TealAccent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clickable {
+                                    scope.launch {
+                                        val restored = viewModel.unhideAllTracks()
+                                        hiddenDuplicatesCount = viewModel.hiddenTracksCount()
+                                        if (restored > 0) {
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "Возвращено скрытых треков: $restored",
+                                                android.widget.Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                    }
+                                }
+                                .padding(vertical = 2.dp),
+                        )
+                    }
+                }
+
+                if (showDuplicatesDialog) {
+                    DuplicatesCleanerDialog(
+                        viewModel = viewModel,
+                        onDismiss = { showDuplicatesDialog = false },
+                        onLibraryChanged = { hiddenDuplicatesCount = viewModel.hiddenTracksCount() },
+                    )
                 }
 
                 SettingsDivider()

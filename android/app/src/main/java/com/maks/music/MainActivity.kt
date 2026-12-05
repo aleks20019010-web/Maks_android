@@ -124,6 +124,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        viewModel.savePlaybackSession()
+        super.onStop()
+    }
+
     private fun consumePendingVoiceActions() {
         val canRecord = hasPermission(Manifest.permission.RECORD_AUDIO)
         if (pendingPushToTalk) {

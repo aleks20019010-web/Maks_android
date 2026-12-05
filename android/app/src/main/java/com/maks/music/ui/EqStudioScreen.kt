@@ -1,8 +1,5 @@
 package com.maks.music.ui
 
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -31,16 +28,25 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -52,9 +58,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.maks.music.media.EqualizerController
@@ -64,7 +72,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Полноэкранный аудиопроцессор «EQ Studio» в стиле Midnight Obsidian + Violet-Cyan.
+ * Полноэкранный 10-полосный аудиопроцессор «EQ Studio» в стиле Midnight Obsidian + Violet-Cyan.
  */
 @Composable
 fun EqStudioTab(
@@ -77,9 +85,25 @@ fun EqStudioTab(
     onBalanceChange: (Float) -> Unit,
     onSelectSleepTimer: (Int?) -> Unit,
     onSelectCrossfade: (Float) -> Unit = {},
+    onSaveCustomPreset: (String) -> Boolean = { false },
+    onSelectCustomPreset: (String) -> Unit = {},
+    onDeleteCustomPreset: (String) -> Unit = {},
+    onToggleReplayGain: (Boolean) -> Unit = {},
+    onToggleFadeOnPause: (Boolean) -> Unit = {},
 ) {
     val eqEnabled = player.eqEnabled
     val bands = player.eqBandsDb
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+    var presetNameInput by remember { mutableStateOf("") }
+    var presetSaveError by remember { mutableStateOf<String?>(null) }
+
+    val activeCustomPreset = player.activeCustomEqPresetId?.let { id ->
+        player.customEqPresets.firstOrNull { it.id == id }
+    }
+    val activePresetLabel = activeCustomPreset?.name
+        ?: EqualizerController.PRESETS.getOrNull(player.eqPresetIndex)?.label
+        ?: "Свой"
+    val isFlat = bands.all { abs(it) < 0.05f }
 
     Column(
         modifier = Modifier
@@ -103,7 +127,7 @@ fun EqStudioTab(
                     letterSpacing = (-0.3).sp,
                 )
                 Text(
-                    text = "Тонкая настройка звука",
+                    text = "10-полосный аудиопроцессор",
                     color = MaksColors.TextMuted,
                     fontSize = 13.sp,
                 )
@@ -114,7 +138,7 @@ fun EqStudioTab(
             )
         }
 
-        // 2. Пятиполосные вертикальные фейдеры в стеклянной консоли
+        // 2. 10-полосные вертикальные фейдеры в прокручиваемой стеклянной консоли
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -128,12 +152,14 @@ fun EqStudioTab(
                     )
                 )
                 .border(1.dp, MaksColors.SpaceBorder, RoundedCornerShape(24.dp))
-                .padding(horizontal = 12.dp, vertical = 18.dp)
+                .padding(horizontal = 10.dp, vertical = 16.dp)
                 .alpha(if (eqEnabled) 1f else 0.45f),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 EqualizerController.BAND_LABELS.forEachIndexed { idx, freqLabel ->
@@ -144,39 +170,147 @@ fun EqStudioTab(
                         enabled = eqEnabled,
                         accent = accent,
                         onValueChange = { newDb -> onBandGainChange(idx, newDb) },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.width(42.dp),
                     )
                 }
             }
         }
 
-        // 3. Пресеты
+        // 3. Пресеты (пользовательские + встроенные)
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "Пресеты",
-                    color = MaksColors.TextSecondary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Text(
-                    text = if (player.eqPresetIndex < 0) "Свой" else EqualizerController.PRESETS[player.eqPresetIndex].label,
-                    color = MaksColors.TextMuted,
-                    fontSize = 12.sp,
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Пресеты",
+                        color = MaksColors.TextSecondary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "· $activePresetLabel",
+                        color = MaksColors.TextMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!isFlat) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaksColors.SpaceSurface)
+                                .border(1.dp, MaksColors.SpaceBorder, RoundedCornerShape(10.dp))
+                                .clickable { onSelectPreset(0) }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = "Сброс",
+                                color = MaksColors.TextMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaksColors.CyanAccent.copy(alpha = 0.14f))
+                            .border(
+                                1.dp,
+                                MaksColors.CyanAccent.copy(alpha = 0.45f),
+                                RoundedCornerShape(10.dp),
+                            )
+                            .clickable {
+                                presetNameInput = ""
+                                presetSaveError = null
+                                showSavePresetDialog = true
+                            }
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = MaksColors.CyanAccent,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "Сохранить",
+                            color = MaksColors.CyanAccent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
             }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(9.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                // Пользовательские пресеты
+                player.customEqPresets.forEach { custom ->
+                    val selected = player.activeCustomEqPresetId == custom.id
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                if (selected) MaksColors.CyanAccent.copy(alpha = 0.20f)
+                                else MaksColors.SpaceSurface
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) MaksColors.CyanAccent else MaksColors.TealAccent.copy(alpha = 0.45f),
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            .clickable { onSelectCustomPreset(custom.id) }
+                            .padding(start = 14.dp, end = 8.dp, top = 9.dp, bottom = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = custom.name,
+                            color = if (selected) MaksColors.TextPrimary else MaksColors.TextSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.06f))
+                                .clickable { onDeleteCustomPreset(custom.id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Удалить пресет",
+                                tint = MaksColors.TextMuted,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Встроенные пресеты
                 EqualizerController.PRESETS.forEachIndexed { idx, preset ->
-                    val selected = player.eqPresetIndex == idx
+                    val selected = player.activeCustomEqPresetId == null && player.eqPresetIndex == idx
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(14.dp))
@@ -203,66 +337,41 @@ fun EqStudioTab(
             }
         }
 
-        // 4. Карточка Bass Boost
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
-                .background(MaksColors.SpaceSurface)
-                .border(
-                    1.dp,
-                    if (player.bassBoostEnabled) MaksColors.SpaceBorderGlow else MaksColors.SpaceBorder,
-                    RoundedCornerShape(20.dp),
-                )
-                .clickable { onToggleBassBoost(!player.bassBoostEnabled) }
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.radialGradient(
-                            listOf(
-                                MaksColors.VioletAccent.copy(alpha = if (player.bassBoostEnabled) 0.42f else 0.16f),
-                                MaksColors.SpaceSurfaceElevated,
-                            )
-                        )
-                    )
-                    .border(
-                        1.dp,
-                        if (player.bassBoostEnabled) MaksColors.LavenderGlow.copy(alpha = 0.6f) else MaksColors.SpaceBorder,
-                        CircleShape,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.GraphicEq,
-                    contentDescription = null,
-                    tint = if (player.bassBoostEnabled) MaksColors.CyanAccent else MaksColors.TextSecondary,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Bass Boost",
-                    color = MaksColors.TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = "Усиление глубины низких частот",
-                    color = MaksColors.TextMuted,
-                    fontSize = 12.sp,
-                )
-            }
-
-            NeonPillSwitch(
+        // 4. Переключатели обработки звука (Bass Boost, ReplayGain, Плавная пауза)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            EqFeatureToggleCard(
+                icon = Icons.Rounded.GraphicEq,
+                title = "Bass Boost",
+                subtitle = "Усиление глубины низких частот",
                 checked = player.bassBoostEnabled,
                 onCheckedChange = onToggleBassBoost,
+            )
+
+            val rgSubtitle = if (player.replayGainEnabled) {
+                val rgDb = player.currentTrackReplayGainDb
+                if (rgDb != null) {
+                    val sign = if (rgDb > 0.05f) "+" else ""
+                    String.format(Locale.US, "Текущий трек: %s%.1f дБ", sign, rgDb)
+                } else {
+                    "Без тега (0.0 дБ)"
+                }
+            } else {
+                "Выравнивание громкости по тегам"
+            }
+            EqFeatureToggleCard(
+                icon = Icons.Rounded.VolumeUp,
+                title = "ReplayGain",
+                subtitle = rgSubtitle,
+                checked = player.replayGainEnabled,
+                onCheckedChange = onToggleReplayGain,
+            )
+
+            EqFeatureToggleCard(
+                icon = Icons.Rounded.Tune,
+                title = "Плавная пауза и старт",
+                subtitle = "Мягкое затухание звука при паузе (0.26 с)",
+                checked = player.fadeOnPauseEnabled,
+                onCheckedChange = onToggleFadeOnPause,
             )
         }
 
@@ -409,9 +518,166 @@ fun EqStudioTab(
             }
         }
 
-        // 8. Экспорт / Импорт лайков и дизлайков (JSON)
-        
         Spacer(Modifier.height(6.dp))
+    }
+
+    if (showSavePresetDialog) {
+        AlertDialog(
+            onDismissRequest = { showSavePresetDialog = false },
+            containerColor = MaksColors.SpaceSurfaceElevated,
+            titleContentColor = MaksColors.TextPrimary,
+            textContentColor = MaksColors.TextSecondary,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text(
+                    text = "Сохранить пресет",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Текущая кривая 10 полос будет сохранена в список пресетов.",
+                        color = MaksColors.TextMuted,
+                        fontSize = 13.sp,
+                    )
+                    OutlinedTextField(
+                        value = presetNameInput,
+                        onValueChange = { raw ->
+                            presetNameInput = raw.take(28)
+                            if (presetSaveError != null) presetSaveError = null
+                        },
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                text = "Например: В машину",
+                                color = MaksColors.TextMuted.copy(alpha = 0.6f),
+                            )
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = MaksColors.TextPrimary,
+                            unfocusedTextColor = MaksColors.TextPrimary,
+                            focusedBorderColor = MaksColors.CyanAccent,
+                            unfocusedBorderColor = MaksColors.SpaceBorder,
+                            cursorColor = MaksColors.CyanAccent,
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    presetSaveError?.let { err ->
+                        Text(
+                            text = err,
+                            color = MaksColors.LikeRose,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = presetNameInput.trim()
+                        if (trimmed.isEmpty()) {
+                            presetSaveError = "Введите название пресета"
+                            return@TextButton
+                        }
+                        if (onSaveCustomPreset(trimmed)) {
+                            showSavePresetDialog = false
+                        } else {
+                            presetSaveError = "Не удалось сохранить пресет"
+                        }
+                    }
+                ) {
+                    Text(
+                        text = "Сохранить",
+                        color = MaksColors.CyanAccent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSavePresetDialog = false }) {
+                    Text(
+                        text = "Отмена",
+                        color = MaksColors.TextMuted,
+                    )
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun EqFeatureToggleCard(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(MaksColors.SpaceSurface)
+            .border(
+                1.dp,
+                if (checked) MaksColors.SpaceBorderGlow else MaksColors.SpaceBorder,
+                RoundedCornerShape(20.dp),
+            )
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(CircleShape)
+                .background(
+                    Brush.radialGradient(
+                        listOf(
+                            MaksColors.VioletAccent.copy(alpha = if (checked) 0.42f else 0.16f),
+                            MaksColors.SpaceSurfaceElevated,
+                        )
+                    )
+                )
+                .border(
+                    1.dp,
+                    if (checked) MaksColors.LavenderGlow.copy(alpha = 0.6f) else MaksColors.SpaceBorder,
+                    CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (checked) MaksColors.CyanAccent else MaksColors.TextSecondary,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                color = MaksColors.TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = subtitle,
+                color = MaksColors.TextMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        NeonPillSwitch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
     }
 }
 
@@ -430,20 +696,20 @@ private fun VerticalEqFader(
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
             text = freqLabel,
             color = MaksColors.TextMuted,
-            fontSize = 11.sp,
+            fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
 
         Canvas(
             modifier = Modifier
-                .width(48.dp)
-                .height(196.dp)
+                .width(40.dp)
+                .height(192.dp)
                 .pointerInput(Unit) {
                     detectTapGestures { offset ->
                         if (!latestEnabled || size.height <= 0) return@detectTapGestures
@@ -471,25 +737,25 @@ private fun VerticalEqFader(
             val trackTop = padY
             val trackBottom = h - padY
             val trackLen = (trackBottom - trackTop).coerceAtLeast(1f)
-            val trackW = 5.dp.toPx()
+            val trackW = 4.5.dp.toPx()
 
-            val tickCount = 9
+            val tickCount = 8
             for (t in 0..tickCount) {
                 val ty = trackTop + (t.toFloat() / tickCount) * trackLen
                 val isCenter = t == tickCount / 2
-                val tickLen = if (isCenter) 7.dp.toPx() else 4.dp.toPx()
+                val tickLen = if (isCenter) 5.5.dp.toPx() else 3.dp.toPx()
                 val tickColor = if (isCenter) Color(0x44FFFFFF) else Color(0x1EFFFFFF)
                 drawLine(
                     color = tickColor,
-                    start = Offset(cx - trackW - 4.dp.toPx() - tickLen, ty),
-                    end = Offset(cx - trackW - 4.dp.toPx(), ty),
+                    start = Offset(cx - trackW - 3.dp.toPx() - tickLen, ty),
+                    end = Offset(cx - trackW - 3.dp.toPx(), ty),
                     strokeWidth = 1.dp.toPx(),
                     cap = StrokeCap.Round,
                 )
                 drawLine(
                     color = tickColor,
-                    start = Offset(cx + trackW + 4.dp.toPx(), ty),
-                    end = Offset(cx + trackW + 4.dp.toPx() + tickLen, ty),
+                    start = Offset(cx + trackW + 3.dp.toPx(), ty),
+                    end = Offset(cx + trackW + 3.dp.toPx() + tickLen, ty),
                     strokeWidth = 1.dp.toPx(),
                     cap = StrokeCap.Round,
                 )
@@ -517,7 +783,7 @@ private fun VerticalEqFader(
                 cornerRadius = CornerRadius(trackW * 0.5f, trackW * 0.5f),
             )
 
-            val glowR = 20.dp.toPx()
+            val glowR = 17.dp.toPx()
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
@@ -532,16 +798,16 @@ private fun VerticalEqFader(
                 center = Offset(cx, thumbY),
             )
 
-            val knobW = 28.dp.toPx()
-            val knobH = 14.dp.toPx()
+            val knobW = 24.dp.toPx()
+            val knobH = 13.dp.toPx()
             drawRoundRect(
                 color = Color(0xFF1F243B),
                 topLeft = Offset(cx - knobW * 0.5f, thumbY - knobH * 0.5f),
                 size = Size(knobW, knobH),
                 cornerRadius = CornerRadius(knobH * 0.5f, knobH * 0.5f),
             )
-            val innerW = 14.dp.toPx()
-            val innerH = 3.dp.toPx()
+            val innerW = 12.dp.toPx()
+            val innerH = 2.8.dp.toPx()
             drawRoundRect(
                 brush = Brush.horizontalGradient(
                     colors = listOf(MaksColors.LavenderGlow, accent),
@@ -564,9 +830,13 @@ private fun VerticalEqFader(
         Text(
             text = dbText,
             color = if (abs(valueDb) > 0.05f) MaksColors.TextPrimary else MaksColors.TextMuted,
-            fontSize = 11.sp,
+            fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(enabled = enabled) { onValueChange(0f) }
+                .padding(horizontal = 3.dp, vertical = 2.dp),
         )
     }
 }

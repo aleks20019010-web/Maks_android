@@ -13,6 +13,7 @@ import android.os.Environment
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.LruCache
 import android.util.Size
 import androidx.core.content.ContextCompat
@@ -158,11 +159,13 @@ class LocalLibraryScanner(
                 parsed
             }.getOrDefault(emptyList())
         }
-        if (loaded.isEmpty()) return tracks
+        val hidden = hiddenTrackIds()
+        val visible = if (hidden.isEmpty()) loaded else loaded.filter { it.id !in hidden }
+        if (visible.isEmpty()) return tracks
 
         synchronized(scanLock) {
             if (tracks.isEmpty()) {
-                rebuildIndexes(loaded)
+                rebuildIndexes(visible)
             }
             return tracks
         }
@@ -215,7 +218,12 @@ class LocalLibraryScanner(
             .coerceAtLeast(0) * 1000L
 
     private fun buildProgressiveCopy(source: List<LocalTrack>): List<LocalTrack> {
-        val copy = source.toMutableList()
+        val hidden = hiddenTrackIds()
+        val copy = if (hidden.isEmpty()) {
+            source.toMutableList()
+        } else {
+            source.filterTo(ArrayList(source.size)) { it.id !in hidden }
+        }
         propagateKnownArtistAndAlbumGenres(copy)
         copy.sortWith(compareBy<LocalTrack>({ it.artist.lowercase() }, { it.title.lowercase() }, { it.id }))
         return copy
@@ -287,6 +295,10 @@ class LocalLibraryScanner(
             return@synchronized previousTracks
         }
 
+        val hidden = hiddenTrackIds()
+        if (hidden.isNotEmpty()) {
+            result.removeAll { it.id in hidden }
+        }
         propagateKnownArtistAndAlbumGenres(result)
         result.sortWith(compareBy<LocalTrack>({ it.artist.lowercase() }, { it.title.lowercase() }, { it.id }))
         rebuildIndexes(result)
@@ -996,6 +1008,7 @@ class LocalLibraryScanner(
         const val GENRE_CACHE_PREFS = "maks_track_genres_cache"
         const val NO_GENRE_SENTINEL = "__no_genre__"
         const val KEY_FOLDERS = "saf_folder_uris"
+        const val KEY_HIDDEN_TRACK_IDS = "hidden_duplicate_track_ids"
         const val INDEX_FILE_NAME = "local_index.json"
         const val SNAPSHOT_FILE_NAME = "library_snapshot_v1.json"
         const val MAX_TRACKS = 8000
@@ -1437,4 +1450,408 @@ class LocalLibraryScanner(
             .replace(BRACKET_ID_SUFFIX_REGEX, "")
             .replace('_', ' ')
             .trim()
+
+    // ── ПОИСК И ЧИСТКА ДУБЛИКАТОВ ──────────────────────────────────────────
+
+    data class DuplicateTrackItem(
+        val track: LocalTrack,
+        val fileSizeBytes: Long,
+        val formatLabel: String,
+        val bitrateKbps: Int,
+        val folderLabel: String,
+        val qualityScore: Int,
+        val isRecommendedKeep: Boolean,
+    )
+
+    data class DuplicateGroup(
+        val key: String,
+        val title: String,
+        val artist: String,
+        val reason: String,
+        val items: List<DuplicateTrackItem>,
+    ) {
+        val reclaimableBytes: Long
+            get() = items.filterNot { it.isRecommendedKeep }.sumOf { it.fileSizeBytes.coerceAtLeast(0L) }
+    }
+
+    data class DeleteTracksResult(
+        val deletedIds: List<String>,
+        val pendingMediaStoreIds: List<String>,
+        val pendingMediaStoreUris: List<Uri>,
+        val failedCount: Int,
+    )
+
+    fun hiddenTrackIds(): Set<String> = synchronized(foldersLock) {
+        prefs.getStringSet(KEY_HIDDEN_TRACK_IDS, emptySet())?.toSet() ?: emptySet()
+    }
+
+    fun hiddenTracksCount(): Int = hiddenTrackIds().size
+
+    fun hideTracks(trackIds: Collection<String>): Int {
+        val clean = trackIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (clean.isEmpty()) return 0
+        val addedCount: Int
+        synchronized(foldersLock) {
+            val current = (prefs.getStringSet(KEY_HIDDEN_TRACK_IDS, emptySet()) ?: emptySet()).toMutableSet()
+            val before = current.size
+            current.addAll(clean)
+            addedCount = (current.size - before).coerceAtLeast(0)
+            prefs.edit().putStringSet(KEY_HIDDEN_TRACK_IDS, HashSet(current)).commit()
+        }
+        removeTracksFromMemory(clean)
+        return addedCount.coerceAtLeast(clean.size)
+    }
+
+    fun unhideAllTracks(): Int {
+        val prevCount: Int
+        synchronized(foldersLock) {
+            val current = prefs.getStringSet(KEY_HIDDEN_TRACK_IDS, emptySet()) ?: emptySet()
+            prevCount = current.size
+            if (prevCount > 0) {
+                prefs.edit().remove(KEY_HIDDEN_TRACK_IDS).commit()
+            }
+        }
+        return prevCount
+    }
+
+    fun removeTracksFromMemory(trackIds: Collection<String>): List<LocalTrack> {
+        val removeSet = trackIds.toSet()
+        if (removeSet.isEmpty()) return tracks
+        return synchronized(scanLock) {
+            val updated = tracks.filterNot { it.id in removeSet }
+            if (updated.size != tracks.size) {
+                rebuildIndexes(updated)
+                saveCachedSnapshot(updated)
+            }
+            updated
+        }
+    }
+
+    fun findDuplicateGroups(source: List<LocalTrack> = tracks): List<DuplicateGroup> {
+        val localOnly = source.filter { t ->
+            val scheme = t.contentUri.scheme.orEmpty().lowercase()
+            scheme == "content" || scheme == "file"
+        }
+        if (localOnly.size < 2) return emptyList()
+
+        val genericArtists = setOf(
+            "", "неизвестный артист", "неизвестный исполнитель",
+            "unknown", "unknown artist", "various artists", "локальный файл", "va",
+        )
+        val versionTokens = listOf(
+            "instrumental" to "instrumental",
+            "инструментал" to "instrumental",
+            "karaoke" to "karaoke",
+            "караоке" to "karaoke",
+            "minus" to "instrumental",
+            "минус" to "instrumental",
+            "acoustic" to "acoustic",
+            "акустик" to "acoustic",
+            "unplugged" to "acoustic",
+            "remix" to "remix",
+            "ремикс" to "remix",
+            "rmx" to "remix",
+            "bootleg" to "remix",
+            "mashup" to "remix",
+            "slowed" to "slowed",
+            "sped up" to "spedup",
+            "nightcore" to "nightcore",
+            "live" to "live",
+            "лайв" to "live",
+            "концерт" to "live",
+            "cover" to "cover",
+            "кавер" to "cover",
+            "demo" to "demo",
+            "демо" to "demo",
+            "extended" to "extended",
+            "radio edit" to "radio",
+            "orchestral" to "orchestral",
+            "piano" to "piano",
+            "8d" to "8d",
+        )
+        val versionPatterns = versionTokens.map { (needle, tag) ->
+            Regex("""(?<![\p{L}\p{N}])${Regex.escape(needle)}(?![\p{L}\p{N}])""") to tag
+        }
+        val copySuffixRegex = Regex("""(?i)(\s*[\(\[]\s*\d{1,2}\s*[\)\]]|\s*[-_ ]?(copy|копия)\s*\d*)+$""")
+        val nonAlnumRegex = Regex("""[^\p{L}\p{N}]+""")
+
+        fun extractVersionTag(rawTitle: String, rawName: String): String {
+            val low = normalizeYo("$rawTitle $rawName".lowercase())
+            val found = sortedSetOf<String>()
+            for ((pattern, tag) in versionPatterns) {
+                if (pattern.containsMatchIn(low)) {
+                    found += tag
+                }
+            }
+            return found.joinToString("+")
+        }
+
+        fun normalizeDupText(raw: String): String {
+            var s = normalizeYo(raw.lowercase().trim())
+            s = s.replace(BRACKET_ID_SUFFIX_REGEX, "")
+            s = s.replace(copySuffixRegex, "")
+            s = s.replace(nonAlnumRegex, " ").trim()
+            return s
+        }
+
+        data class Prepared(
+            val track: LocalTrack,
+            val normArtist: String,
+            val normTitle: String,
+            val versionTag: String,
+            val hasRealArtist: Boolean,
+        )
+
+        val prepared = localOnly.mapNotNull { t ->
+            val rawTitle = t.title.ifBlank { cleanFileName(t.displayName) }
+            val normTitle = normalizeDupText(rawTitle)
+            if (normTitle.length < 2) return@mapNotNull null
+            val normArtist = normalizeDupText(t.artist)
+            val hasRealArtist = normArtist.length >= 2 && normArtist !in genericArtists
+            val version = extractVersionTag(rawTitle, t.displayName)
+            Prepared(t, normArtist, normTitle, version, hasRealArtist)
+        }
+
+        val rawClusters = ArrayList<Pair<String, List<LocalTrack>>>()
+        val assignedIds = HashSet<String>()
+
+        fun splitByDuration(list: List<Prepared>, maxDiffMs: Long): List<List<Prepared>> {
+            if (list.size < 2) return emptyList()
+            val sorted = list.sortedBy { it.track.durationMs }
+            val buckets = ArrayList<MutableList<Prepared>>()
+            for (item in sorted) {
+                val dur = item.track.durationMs
+                val target = buckets.firstOrNull { bucket ->
+                    val ref = bucket.firstOrNull { it.track.durationMs > 0L }?.track?.durationMs ?: 0L
+                    dur <= 0L || ref <= 0L || kotlin.math.abs(dur - ref) <= maxDiffMs
+                }
+                if (target != null) {
+                    target += item
+                } else {
+                    buckets += mutableListOf(item)
+                }
+            }
+            return buckets.filter { it.size >= 2 }
+        }
+
+        // 1) Совпадение по артисту + названию + версии (±15 сек)
+        val byArtistTitle = prepared
+            .filter { it.hasRealArtist }
+            .groupBy { "${it.normArtist}::${it.normTitle}::${it.versionTag}" }
+        for ((_, bucket) in byArtistTitle) {
+            if (bucket.size < 2) continue
+            for (sub in splitByDuration(bucket, maxDiffMs = 15_000L)) {
+                val list = sub.map { it.track }
+                list.forEach { assignedIds += it.id }
+                rawClusters += "Одинаковый артист и название" to list
+            }
+        }
+
+        // 2) Совпадение по названию + длительности (±3 сек), если у копии пустой тег артиста
+        val byTitle = prepared.groupBy { "${it.normTitle}::${it.versionTag}" }
+        for ((_, bucket) in byTitle) {
+            if (bucket.size < 2) continue
+            val hasUnassignedUnknownArtist = bucket.any { !it.hasRealArtist && it.track.id !in assignedIds }
+            if (!hasUnassignedUnknownArtist) continue
+            val candidates = bucket.filter { it.track.id !in assignedIds && it.track.durationMs > 0L }
+            for (sub in splitByDuration(candidates, maxDiffMs = 3_000L)) {
+                if (sub.none { !it.hasRealArtist }) continue
+                val list = sub.map { it.track }
+                list.forEach { assignedIds += it.id }
+                rawClusters += "Одинаковое название и длина" to list
+            }
+        }
+
+        if (rawClusters.isEmpty()) return emptyList()
+
+        val groups = ArrayList<DuplicateGroup>(rawClusters.size)
+        for ((idx, pair) in rawClusters.withIndex()) {
+            val (reason, cluster) = pair
+            val enriched = cluster.map { track ->
+                val meta = queryFileMetaForDuplicate(track)
+                val ext = meta.fileName.substringAfterLast('.', "").lowercase()
+                val format = when (ext) {
+                    "flac", "wav", "alac", "m4a", "opus", "aac", "ogg", "mp3", "wma" -> ext.uppercase()
+                    else -> "AUDIO"
+                }
+                val bitrate = if (meta.sizeBytes > 0L && track.durationMs >= 5_000L) {
+                    ((meta.sizeBytes * 8L) / track.durationMs).toInt().coerceIn(16, 5000)
+                } else {
+                    0
+                }
+                val formatBonus = when (format) {
+                    "FLAC", "ALAC", "WAV" -> 400
+                    "M4A", "OPUS", "AAC" -> 180
+                    "MP3", "OGG" -> 120
+                    else -> 60
+                }
+                val bitrateBonus = bitrate.coerceAtMost(1411) / 2
+                val normArtist = normalizeYo(track.artist.trim().lowercase())
+                val tagBonus =
+                    (if (normArtist.length >= 2 && normArtist !in genericArtists) 40 else 0) +
+                    (if (track.album.isNotBlank()) 25 else 0) +
+                    (if (track.genre.isNotBlank()) 15 else 0) +
+                    (if (track.albumId > 0L) 20 else 0)
+                val baseName = meta.fileName.substringBeforeLast('.')
+                val cleanNameBonus = if (!copySuffixRegex.containsMatchIn(baseName)) 30 else 0
+                val score = formatBonus + bitrateBonus + tagBonus + cleanNameBonus
+                DuplicateTrackItem(
+                    track = track,
+                    fileSizeBytes = meta.sizeBytes,
+                    formatLabel = format,
+                    bitrateKbps = bitrate,
+                    folderLabel = meta.folderLabel,
+                    qualityScore = score,
+                    isRecommendedKeep = false,
+                )
+            }.sortedWith(
+                compareByDescending<DuplicateTrackItem> { it.qualityScore }
+                    .thenByDescending { it.fileSizeBytes }
+                    .thenBy { it.track.displayName.length }
+            ).mapIndexed { i, item ->
+                item.copy(isRecommendedKeep = i == 0)
+            }
+
+            val best = enriched.first().track
+            groups += DuplicateGroup(
+                key = "dup_${idx}_${best.id}",
+                title = best.title.ifBlank { cleanFileName(best.displayName) },
+                artist = best.artist.ifBlank { "Неизвестный исполнитель" },
+                reason = reason,
+                items = enriched,
+            )
+        }
+
+        return groups.sortedWith(
+            compareByDescending<DuplicateGroup> { it.reclaimableBytes }
+                .thenByDescending { it.items.size }
+                .thenBy { it.artist.lowercase() }
+        )
+    }
+
+    private data class DupFileMeta(
+        val fileName: String,
+        val sizeBytes: Long,
+        val folderLabel: String,
+    )
+
+    private fun queryFileMetaForDuplicate(track: LocalTrack): DupFileMeta {
+        val uri = track.contentUri
+        var fileName = track.displayName
+        var sizeBytes = 0L
+        var folderLabel = ""
+
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val path = uri.path.orEmpty()
+            if (path.isNotBlank()) {
+                val f = File(path)
+                if (fileName.isBlank()) fileName = f.name
+                sizeBytes = runCatching { if (f.exists()) f.length() else 0L }.getOrDefault(0L)
+                folderLabel = f.parentFile?.name.orEmpty()
+            }
+            return DupFileMeta(fileName, sizeBytes, folderLabel.ifBlank { "Память" })
+        }
+
+        val isMediaStore = uri.authority == MediaStore.AUTHORITY || uri.toString().startsWith("content://media/")
+        if (isMediaStore) {
+            val cols = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE, MediaStore.MediaColumns.RELATIVE_PATH)
+            } else {
+                @Suppress("DEPRECATION")
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE, MediaStore.MediaColumns.DATA)
+            }
+            runCatching {
+                context.contentResolver.query(uri, cols, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (nIdx >= 0 && fileName.isBlank()) fileName = c.getString(nIdx).orEmpty()
+                        if (sIdx >= 0 && !c.isNull(sIdx)) sizeBytes = c.getLong(sIdx).coerceAtLeast(0L)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val rIdx = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                            if (rIdx >= 0) folderLabel = c.getString(rIdx).orEmpty().trimEnd('/')
+                        } else {
+                            @Suppress("DEPRECATION")
+                            val dIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                            if (dIdx >= 0) {
+                                val p = c.getString(dIdx).orEmpty()
+                                if (p.isNotBlank()) folderLabel = File(p).parentFile?.name.orEmpty()
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null,
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (nIdx >= 0 && fileName.isBlank()) fileName = c.getString(nIdx).orEmpty()
+                        if (sIdx >= 0 && !c.isNull(sIdx)) sizeBytes = c.getLong(sIdx).coerceAtLeast(0L)
+                    }
+                }
+            }
+            val decodedDoc = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull().orEmpty()
+            if (decodedDoc.contains(':')) {
+                val rel = decodedDoc.substringAfter(':').substringBeforeLast('/', "")
+                if (rel.isNotBlank()) folderLabel = rel
+            }
+        }
+
+        return DupFileMeta(
+            fileName = fileName,
+            sizeBytes = sizeBytes,
+            folderLabel = folderLabel.ifBlank { if (isMediaStore) "MediaStore" else "Папка SAF" },
+        )
+    }
+
+    fun deleteTrackFiles(targets: List<LocalTrack>): DeleteTracksResult {
+        if (targets.isEmpty()) return DeleteTracksResult(emptyList(), emptyList(), emptyList(), 0)
+        val deletedIds = ArrayList<String>()
+        val pendingIds = ArrayList<String>()
+        val pendingUris = ArrayList<Uri>()
+        var failed = 0
+
+        for (track in targets) {
+            val uri = track.contentUri
+            val isMediaStore = uri.authority == MediaStore.AUTHORITY || uri.toString().startsWith("content://media/")
+            when {
+                uri.scheme.equals("file", ignoreCase = true) -> {
+                    val ok = runCatching {
+                        val p = uri.path
+                        !p.isNullOrBlank() && File(p).let { !it.exists() || it.delete() }
+                    }.getOrDefault(false)
+                    if (ok) deletedIds += track.id else failed++
+                }
+                isMediaStore && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                    pendingIds += track.id
+                    pendingUris += uri
+                }
+                isMediaStore -> {
+                    val rows = runCatching { context.contentResolver.delete(uri, null, null) }.getOrDefault(0)
+                    if (rows > 0) deletedIds += track.id else failed++
+                }
+                else -> {
+                    val ok = runCatching {
+                        DocumentsContract.deleteDocument(context.contentResolver, uri)
+                    }.getOrElse {
+                        runCatching { context.contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+                    }
+                    if (ok) deletedIds += track.id else failed++
+                }
+            }
+        }
+
+        if (deletedIds.isNotEmpty()) {
+            removeTracksFromMemory(deletedIds)
+        }
+        return DeleteTracksResult(deletedIds, pendingIds, pendingUris, failed)
+    }
 }
