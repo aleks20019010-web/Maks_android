@@ -1,13 +1,15 @@
 package com.maks.music.core.memory
 
 /**
- * Точный порт brain/appraisal/policy.py + history.py:
- *   1. Если пользователь пропускает одного артиста 3 раза (окно 30 мин) → APPRAISAL_SKIP_3X.
+ * Политика оценки скипов:
+ *   1. Если пользователь пропускает одного артиста 3 раза в окне 8 минут → APPRAISAL_SKIP_3X.
  *   2. Если пользователь делает 3 любых скипа за 1 минуту → NEXT_OFTEN.
+ * Счётчики автоматически сбрасываются по истечении короткого временного окна,
+ * чтобы утренние и вечерние пропуски не суммировались как «подряд».
  */
 class AppraisalPolicy(
     private val skipThreshold: Int = 3,
-    private val windowMs: Long = 30 * 60 * 1000L,
+    private val windowMs: Long = DEFAULT_SKIP_WINDOW_MS,
     private val cooldownMs: Long = 10 * 60 * 1000L,
     private val globalSkipThreshold: Int = 3,
     private val globalWindowMs: Long = 60 * 1000L,
@@ -27,6 +29,12 @@ class AppraisalPolicy(
     private var lastGlobalReactionAt: Long? = null
 
     @Synchronized
+    fun resetAll() {
+        skipTimestamps.clear()
+        globalSkipTimestamps.clear()
+    }
+
+    @Synchronized
     fun onTrackFinishedOrLiked(artist: String) {
         val key = normalizeKey(artist)
         if (key.isNotEmpty()) skipTimestamps.remove(key)
@@ -43,13 +51,23 @@ class AppraisalPolicy(
     fun onTrackSkipped(artist: String, nowMs: Long = System.currentTimeMillis()): AppraisalDecision {
         val key = normalizeKey(artist)
 
+        // Очищаем устаревшие скипы у всех артистов старше окна (8 мин)
+        val iter = skipTimestamps.entries.iterator()
+        while (iter.hasNext()) {
+            val deque = iter.next().value
+            while (deque.isNotEmpty() && (nowMs - deque.first()) > windowMs) {
+                deque.removeFirst()
+            }
+            if (deque.isEmpty()) iter.remove()
+        }
+
         // Обновляем общий счётчик скипов (3 любых скипа за 60 сек)
-        globalSkipTimestamps.addLast(nowMs)
         while (globalSkipTimestamps.isNotEmpty() && (nowMs - globalSkipTimestamps.first()) > globalWindowMs) {
             globalSkipTimestamps.removeFirst()
         }
+        globalSkipTimestamps.addLast(nowMs)
 
-        // 1. Проверка 3 скипов одного артиста (приоритетнее общей реакции)
+        // 1. Проверка 3 скипов одного артиста в коротком окне (приоритетнее общей реакции)
         if (key.isNotEmpty()) {
             val queue = skipTimestamps.getOrPut(key) { ArrayDeque() }
             queue.addLast(nowMs)
@@ -93,4 +111,8 @@ class AppraisalPolicy(
     }
 
     private fun normalizeKey(artist: String): String = artist.trim().lowercase()
+
+    companion object {
+        const val DEFAULT_SKIP_WINDOW_MS = 8 * 60 * 1000L
+    }
 }

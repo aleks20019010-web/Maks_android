@@ -114,6 +114,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        (application as? MaksApplication)?.bluetoothAutoResume?.start()
         val nowGranted = hasPermission(audioPermissionName())
         val changedToGranted = nowGranted && !hasAudioPermission
         hasAudioPermission = nowGranted

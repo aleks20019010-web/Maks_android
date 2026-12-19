@@ -74,6 +74,9 @@ class SmartWaveEngine(
     @Volatile
     private var consecutiveSkipsInSession: Int = 0
 
+    @Volatile
+    private var lastSkipAtMs: Long = 0L
+
     fun resetSessionFeedback() {
         sessionArtistPenalty.clear()
         sessionGenrePenalty.clear()
@@ -82,9 +85,25 @@ class SmartWaveEngine(
         lastAnchorArtistKey = ""
         lastAnchorGenreBucket = ""
         consecutiveSkipsInSession = 0
+        lastSkipAtMs = 0L
     }
 
-    fun recordSessionSkip(track: LocalTrack, completionRatio: Float) {
+    fun resetExpiredSkipStreak(nowMs: Long = System.currentTimeMillis()) {
+        if (lastSkipAtMs > 0L && (nowMs - lastSkipAtMs) > SKIP_STREAK_RESET_WINDOW_MS) {
+            consecutiveSkipsInSession = 0
+            lastSkipAtMs = 0L
+            sessionArtistPenalty.clear()
+            sessionGenrePenalty.clear()
+        }
+    }
+
+    fun recordSessionSkip(
+        track: LocalTrack,
+        completionRatio: Float,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        resetExpiredSkipStreak(nowMs)
+        lastSkipAtMs = nowMs
         consecutiveSkipsInSession++
         val severity = when {
             completionRatio < 0.12f -> 0.18
@@ -116,6 +135,7 @@ class SmartWaveEngine(
 
     fun recordSessionPositive(track: LocalTrack, isExplicitLike: Boolean = false) {
         consecutiveSkipsInSession = 0
+        lastSkipAtMs = 0L
         val artistKey = track.artist.trim().lowercase()
         if (artistKey.isNotEmpty()) {
             sessionArtistPenalty.remove(artistKey)
@@ -233,8 +253,10 @@ class SmartWaveEngine(
             WaveCharacter.FORGOTTEN -> return WaveSlotRole.REDISCOVERY
             WaveCharacter.NEW -> return WaveSlotRole.EXPLORATION
             WaveCharacter.ALL -> {
-                // Если пользователь сделал 2+ скипа подряд — возвращаем волну в «безопасную гавань» любимых хитов
-                if (consecutiveSkipsInSession >= 2 && slotIndex < 3) {
+                // Если пользователь сделал 2+ скипа подряд в пределах 8 минут — возвращаем волну в «безопасную гавань» любимых хитов
+                val isRecentSkipStreak = lastSkipAtMs > 0L &&
+                    (System.currentTimeMillis() - lastSkipAtMs) <= SKIP_STREAK_RESET_WINDOW_MS
+                if (isRecentSkipStreak && consecutiveSkipsInSession >= 2 && slotIndex < 3) {
                     return WaveSlotRole.CORE_FAVORITE
                 }
                 return when (slotIndex % 6) {
@@ -1360,5 +1382,9 @@ class SmartWaveEngine(
             }
             WaveMood.ANY -> true
         }
+    }
+
+    private companion object {
+        const val SKIP_STREAK_RESET_WINDOW_MS = 8 * 60 * 1000L
     }
 }

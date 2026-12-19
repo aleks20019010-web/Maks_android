@@ -6,6 +6,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+enum class PlayerVisualStyle(val id: String, val label: String) {
+    CLASSIC("classic", "Классика"),
+    VINYL("vinyl", "Винил"),
+    SPECTRUM("spectrum", "Спектр");
+
+    fun next(): PlayerVisualStyle = when (this) {
+        CLASSIC -> VINYL
+        VINYL -> SPECTRUM
+        SPECTRUM -> CLASSIC
+    }
+
+    companion object {
+        fun fromId(raw: String?): PlayerVisualStyle =
+            entries.firstOrNull { it.id.equals(raw, ignoreCase = true) } ?: CLASSIC
+    }
+}
+
 data class MaksSettingsState(
     val yandexToken: String = "",
     val yandexPrefetchCount: Int = 5,
@@ -22,7 +39,14 @@ data class MaksSettingsState(
     val duckLevelPercent: Int = 15,
     val ignoreShortTracksSec: Int = 30,
     val defaultWaveLanguage: String? = null,
-    val resumeOnBluetooth: Boolean = false,
+    val resumeOnBluetooth: Boolean = true,
+    val playerVisualStyle: String = PlayerVisualStyle.CLASSIC.id,
+    val alarmEnabled: Boolean = false,
+    val alarmHour: Int = 7,
+    val alarmMinute: Int = 30,
+    val alarmDaysMask: Int = 0b0011111,
+    val alarmSource: String = "wave",
+    val alarmFadeInSec: Int = 30,
 )
 
 class MaksSettingsStore(context: Context) {
@@ -52,7 +76,14 @@ class MaksSettingsStore(context: Context) {
             duckLevelPercent = prefs.getInt(KEY_DUCK_PERCENT, 15).coerceIn(5, 60),
             ignoreShortTracksSec = prefs.getInt(KEY_IGNORE_SHORT_SEC, 30),
             defaultWaveLanguage = prefs.getString(KEY_WAVE_LANG, null),
-            resumeOnBluetooth = prefs.getBoolean(KEY_RESUME_BT, false),
+            resumeOnBluetooth = prefs.getBoolean(KEY_RESUME_BT, true),
+            playerVisualStyle = PlayerVisualStyle.fromId(prefs.getString(KEY_VISUAL_STYLE, null)).id,
+            alarmEnabled = prefs.getBoolean(KEY_ALARM_ENABLED, false),
+            alarmHour = prefs.getInt(KEY_ALARM_HOUR, 7).coerceIn(0, 23),
+            alarmMinute = prefs.getInt(KEY_ALARM_MINUTE, 30).coerceIn(0, 59),
+            alarmDaysMask = prefs.getInt(KEY_ALARM_DAYS, 0b0011111) and 0b1111111,
+            alarmSource = prefs.getString(KEY_ALARM_SOURCE, "wave").orEmpty().ifBlank { "wave" },
+            alarmFadeInSec = prefs.getInt(KEY_ALARM_FADE_SEC, 30).coerceIn(5, 90),
         )
     }
 
@@ -143,6 +174,49 @@ class MaksSettingsStore(context: Context) {
         _state.update { it.copy(yandexDownloadDirUri = clean) }
     }
 
+    fun setPlayerVisualStyle(style: PlayerVisualStyle) {
+        prefs.edit().putString(KEY_VISUAL_STYLE, style.id).apply()
+        _state.update { it.copy(playerVisualStyle = style.id) }
+    }
+
+    fun setAlarmEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ALARM_ENABLED, enabled).apply()
+        _state.update { it.copy(alarmEnabled = enabled) }
+    }
+
+    fun setAlarmConfig(
+        enabled: Boolean,
+        hour: Int,
+        minute: Int,
+        daysMask: Int,
+        source: String,
+        fadeInSec: Int,
+    ) {
+        val safeHour = hour.coerceIn(0, 23)
+        val safeMinute = minute.coerceIn(0, 59)
+        val safeDays = daysMask and 0b1111111
+        val safeSource = source.ifBlank { "wave" }
+        val safeFade = fadeInSec.coerceIn(5, 90)
+        prefs.edit()
+            .putBoolean(KEY_ALARM_ENABLED, enabled)
+            .putInt(KEY_ALARM_HOUR, safeHour)
+            .putInt(KEY_ALARM_MINUTE, safeMinute)
+            .putInt(KEY_ALARM_DAYS, safeDays)
+            .putString(KEY_ALARM_SOURCE, safeSource)
+            .putInt(KEY_ALARM_FADE_SEC, safeFade)
+            .apply()
+        _state.update {
+            it.copy(
+                alarmEnabled = enabled,
+                alarmHour = safeHour,
+                alarmMinute = safeMinute,
+                alarmDaysMask = safeDays,
+                alarmSource = safeSource,
+                alarmFadeInSec = safeFade,
+            )
+        }
+    }
+
     companion object {
         const val PREFS_NAME = "maks_settings"
         private const val KEY_YA_TOKEN = "yandex_token"
@@ -161,5 +235,12 @@ class MaksSettingsStore(context: Context) {
         private const val KEY_IGNORE_SHORT_SEC = "ignore_short_tracks_sec"
         private const val KEY_WAVE_LANG = "default_wave_language"
         private const val KEY_RESUME_BT = "resume_on_bluetooth"
+        private const val KEY_VISUAL_STYLE = "player_visual_style"
+        private const val KEY_ALARM_ENABLED = "alarm_enabled"
+        private const val KEY_ALARM_HOUR = "alarm_hour"
+        private const val KEY_ALARM_MINUTE = "alarm_minute"
+        private const val KEY_ALARM_DAYS = "alarm_days_mask"
+        private const val KEY_ALARM_SOURCE = "alarm_source"
+        private const val KEY_ALARM_FADE_SEC = "alarm_fade_sec"
     }
 }

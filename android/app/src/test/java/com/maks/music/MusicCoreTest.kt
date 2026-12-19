@@ -148,18 +148,22 @@ class MusicCoreTest {
     }
 
     @Test
-    fun `appraisal triggers on 3 skips and respects cooldown`() {
+    fun `appraisal triggers on 3 skips and resets after 8 min window`() {
         val policy = AppraisalPolicy(skipThreshold = 3, cooldownMs = 600_000L)
         assertFalse(policy.onTrackSkipped("Ария", nowMs = 1_000L).shouldReact)
         assertFalse(policy.onTrackSkipped("Ария", nowMs = 2_000L).shouldReact)
 
-        val third = policy.onTrackSkipped("Ария", nowMs = 3_000L)
-        assertTrue(third.shouldReact)
-        assertEquals("APPRAISAL_SKIP_3X", third.phraseSet)
+        // Через 12 минут (например, утром и днём) счётчик должен сброситься
+        assertFalse(policy.onTrackSkipped("Ария", nowMs = 750_000L).shouldReact)
+        assertFalse(policy.onTrackSkipped("Ария", nowMs = 751_000L).shouldReact)
 
-        assertFalse(policy.onTrackSkipped("Ария", nowMs = 4_000L).shouldReact)
-        assertFalse(policy.onTrackSkipped("Ария", nowMs = 5_000L).shouldReact)
-        assertFalse(policy.onTrackSkipped("Ария", nowMs = 6_000L).shouldReact)
+        val thirdQuick = policy.onTrackSkipped("Ария", nowMs = 752_000L)
+        assertTrue(thirdQuick.shouldReact)
+        assertEquals("APPRAISAL_SKIP_3X", thirdQuick.phraseSet)
+
+        assertFalse(policy.onTrackSkipped("Ария", nowMs = 753_000L).shouldReact)
+        assertFalse(policy.onTrackSkipped("Ария", nowMs = 754_000L).shouldReact)
+        assertFalse(policy.onTrackSkipped("Ария", nowMs = 755_000L).shouldReact)
     }
 
     @Test
@@ -261,5 +265,72 @@ class MusicCoreTest {
         assertEquals(DecisionAction.EXECUTE, textUnknown.action)
         assertEquals("play_search", textUnknown.command.action)
         assertEquals("неизвестный горизонт", textUnknown.command.entity?.value)
+    }
+
+    @Test
+    fun `cleanTrackTitle strips numeric and service ids while keeping years and tags`() {
+        assertEquals(
+            "Tat - Brothers_ husikk - Basketball",
+            com.maks.music.media.LocalTrack.cleanTrackTitle("Tat - Brothers_ husikk - Basketball [136297276]"),
+        )
+        assertEquals(
+            "Кукла колдуна",
+            com.maks.music.media.LocalTrack.cleanTrackTitle("Кукла колдуна (136297276)"),
+        )
+        assertEquals(
+            "Лесник",
+            com.maks.music.media.LocalTrack.cleanTrackTitle("Лесник [ya_98765432]"),
+        )
+        assertEquals(
+            "Ночь",
+            com.maks.music.media.LocalTrack.cleanTrackTitle("Ночь_12345678"),
+        )
+        assertEquals(
+            "Штиль (1999) [Remix]",
+            com.maks.music.media.LocalTrack.cleanTrackTitle("Штиль (1999) [Remix] [136297276]"),
+        )
+    }
+
+    @Test
+    fun `folderDisplayName extracts leaf directory and trackKey normalizes playlist matching`() {
+        assertEquals("Король и Шут", com.maks.music.media.LocalTrack.folderDisplayName("Music/Rock/Король и Шут/"))
+        assertEquals("Внутренняя память", com.maks.music.media.LocalTrack.folderDisplayName("Внутренняя память"))
+        assertEquals("Без папки", com.maks.music.media.LocalTrack.folderDisplayName(""))
+
+        assertEquals(
+            com.maks.music.core.memory.MusicMemoryDb.trackKey("Ария", "Штиль"),
+            com.maks.music.core.memory.MusicMemoryDb.trackKey("  ария ", "ШТИЛЬ"),
+        )
+    }
+
+    @Test
+    fun `m3u parser and lrc lyrics parser work deterministically`() {
+        val rawM3u = """
+            #EXTM3U
+            #EXTINF:215,Король и Шут - Лесник
+            /storage/emulated/0/Music/Kish/lesnik.mp3
+            #EXTINF:190,Кино - Группа крови
+            Music\Kino\gruppa_krovi.flac
+        """.trimIndent()
+        val entries = com.maks.music.media.M3uPlaylistCodec.parseM3u(rawM3u)
+        assertEquals(2, entries.size)
+        assertEquals(215, entries[0].durationSec)
+        assertEquals("Король и Шут - Лесник", entries[0].titleHint)
+        assertEquals("Мой микс", com.maks.music.media.M3uPlaylistCodec.derivePlaylistName("Мой микс.m3u8"))
+
+        val rawLrc = """
+            [ti:Штиль]
+            [00:45.20] Ветер за спиной
+            [00:12.5] Первый куплет
+        """.trimIndent()
+        val parsed = com.maks.music.media.LyricsExtractor.parseLyrics(rawLrc)
+        assertEquals(2, parsed.size)
+        assertEquals(12_500L, parsed[0].timeMs)
+        assertEquals("Первый куплет", parsed[0].text)
+        assertEquals(45_200L, parsed[1].timeMs)
+
+        val cp1251Sample = "[00:10.00] Лесник и гитара".toByteArray(java.nio.charset.Charset.forName("windows-1251"))
+        val decoded1251 = com.maks.music.media.LyricsExtractor.decodeTextBytes(cp1251Sample)
+        assertEquals("[00:10.00] Лесник и гитара", decoded1251)
     }
 }

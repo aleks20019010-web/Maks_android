@@ -53,6 +53,9 @@ class LocalLibraryScanner(
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
     private val missingThumbIds = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val sidecarLrcUris = java.util.concurrent.ConcurrentHashMap<String, Uri>()
+    private val sidecarLrcByStem = java.util.concurrent.ConcurrentHashMap<String, Uri>()
+    private val customCoverPaths = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     @Volatile
     private var tracks: List<LocalTrack> = emptyList()
@@ -97,6 +100,80 @@ class LocalLibraryScanner(
     }.getOrDefault(emptyMap())
 
     fun allTracks(): List<LocalTrack> = tracks
+
+    fun findSidecarLrcUri(track: LocalTrack): Uri? {
+        val rawStem = track.displayName
+            .ifBlank { "${track.artist} - ${track.title}" }
+            .substringBeforeLast('.')
+            .trim()
+            .lowercase()
+        if (rawStem.isEmpty()) return null
+        val dirNorm = track.folderPath.trim('/').lowercase()
+        if (dirNorm.isNotEmpty()) {
+            sidecarLrcUris["$dirNorm|$rawStem"]?.let { return it }
+        }
+        return sidecarLrcByStem[rawStem]
+    }
+
+    fun syncCustomCoverPaths(paths: Map<String, String>) {
+        customCoverPaths.clear()
+        for ((id, path) in paths) {
+            if (id.isNotBlank() && path.isNotBlank()) {
+                customCoverPaths[id] = path
+            }
+        }
+    }
+
+    fun invalidateTrackArtworkCache(trackId: String) {
+        if (trackId.isBlank()) return
+        missingThumbIds.remove(trackId)
+        coverCache.remove(trackId)
+        thumbnailCache.remove(trackId)
+    }
+
+    fun saveCustomCoverFile(trackId: String, imageUri: Uri): String? {
+        if (trackId.isBlank()) return null
+        val rawBytes = runCatching {
+            context.contentResolver.openInputStream(imageUri)?.use { inp ->
+                readBoundedBytes(inp, 12 * 1024 * 1024)
+            }
+        }.getOrNull() ?: return null
+        if (rawBytes.isEmpty()) return null
+
+        val bmp = decodeSampledByteArray(rawBytes, maxSide = 720, preferRgb565 = false) ?: return null
+        val safeKey = trackId.replace(Regex("""[^a-zA-Z0-9._-]"""), "_").take(120)
+        val dir = File(context.filesDir, "custom_covers").apply { mkdirs() }
+        val outFile = File(dir, "$safeKey.jpg")
+        val ok = runCatching {
+            outFile.outputStream().use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            }
+        }.getOrDefault(false)
+        bmp.recycle()
+        if (!ok || !outFile.exists() || outFile.length() <= 0L) return null
+        customCoverPaths[trackId] = outFile.absolutePath
+        invalidateTrackArtworkCache(trackId)
+        return outFile.absolutePath
+    }
+
+    fun deleteCustomCoverFile(trackId: String) {
+        if (trackId.isBlank()) return
+        val existingPath = customCoverPaths.remove(trackId)
+        if (!existingPath.isNullOrBlank()) {
+            runCatching { File(existingPath).delete() }
+        }
+        val safeKey = trackId.replace(Regex("""[^a-zA-Z0-9._-]"""), "_").take(120)
+        runCatching {
+            File(File(context.filesDir, "custom_covers"), "$safeKey.jpg").takeIf { it.exists() }?.delete()
+        }
+        invalidateTrackArtworkCache(trackId)
+    }
+
+    fun replaceTracksSnapshot(updated: List<LocalTrack>) {
+        synchronized(scanLock) {
+            rebuildIndexes(updated)
+        }
+    }
 
     override fun artistIndex(): Map<String, String> = artistsMap
     override fun trackIndex(): Map<String, String> = tracksMap
@@ -148,12 +225,13 @@ class LocalLibraryScanner(
                         id = id,
                         contentUri = uri,
                         artist = obj.optString("artist", ""),
-                        title = obj.optString("title", "Без названия"),
+                        title = LocalTrack.cleanTrackTitle(obj.optString("title", "Без названия")).ifBlank { "Без названия" },
                         album = obj.optString("album", ""),
                         genre = obj.optString("genre", ""),
                         durationMs = obj.optLong("durationMs", 0L),
                         albumId = obj.optLong("albumId", 0L),
                         displayName = obj.optString("displayName", ""),
+                        folderPath = obj.optString("folderPath", ""),
                     )
                 }
                 parsed
@@ -186,6 +264,7 @@ class LocalLibraryScanner(
                         put("durationMs", t.durationMs)
                         put("albumId", t.albumId)
                         put("displayName", t.displayName)
+                        if (t.folderPath.isNotBlank()) put("folderPath", t.folderPath)
                     }
                     arr.put(obj)
                 }
@@ -734,8 +813,12 @@ class LocalLibraryScanner(
                         val displayName = if (nameCol >= 0 && !c.isNull(nameCol)) c.getString(nameCol).orEmpty() else ""
                         if (displayName.contains("_tts", ignoreCase = true)) return@runCatching
 
-                        val relPath = if (relPathCol >= 0 && !c.isNull(relPathCol)) c.getString(relPathCol).orEmpty().lowercase() else ""
-                        if (IGNORED_PATH_HINTS.any { relPath.contains(it) }) return@runCatching
+                        val rawRelPath = if (relPathCol >= 0 && !c.isNull(relPathCol)) {
+                            c.getString(relPathCol).orEmpty().trim().trim('/')
+                        } else ""
+                        val relPath = rawRelPath.lowercase()
+                        val relPathCheck = if (relPath.isNotEmpty()) "$relPath/" else ""
+                        if (IGNORED_PATH_HINTS.any { relPathCheck.contains(it) }) return@runCatching
 
                         val duration = if (durCol >= 0 && !c.isNull(durCol)) c.getLong(durCol) else 0L
                         val size = if (sizeCol >= 0 && !c.isNull(sizeCol)) c.getLong(sizeCol) else 0L
@@ -790,6 +873,7 @@ class LocalLibraryScanner(
                             durationMs = duration,
                             albumId = albumId,
                             displayName = displayName,
+                            folderPath = rawRelPath.ifBlank { "Внутренняя память" },
                         )
                     }
                 }
@@ -817,11 +901,15 @@ class LocalLibraryScanner(
                 val treeUri = Uri.parse(treeUriStr)
                 if (!DocumentsContract.isTreeUri(treeUri)) return@runCatching false
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val rootFolderName = rootDocId.substringAfter(':', rootDocId)
+                    .trim('/')
+                    .ifBlank { "Выбранная папка" }
                 scanDocumentFolderFastRecursive(
                     treeUri = treeUri,
                     parentDocId = rootDocId,
                     parentFolderName = "",
                     grandParentFolderName = "",
+                    currentFolderPath = rootFolderName,
                     depth = 0,
                     result = result,
                     seenKeys = seenKeys,
@@ -842,6 +930,7 @@ class LocalLibraryScanner(
         parentDocId: String,
         parentFolderName: String,
         grandParentFolderName: String,
+        currentFolderPath: String,
         depth: Int,
         result: MutableList<LocalTrack>,
         seenKeys: MutableSet<String>,
@@ -888,6 +977,19 @@ class LocalLibraryScanner(
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                             if (name.isNotBlank() && !name.startsWith(".")) {
                                 subDirs += docId to name
+                            }
+                            return@runCatching
+                        }
+
+                        if (name.endsWith(".lrc", ignoreCase = true) && size in 1..262_144L) {
+                            val stem = name.substringBeforeLast('.').trim().lowercase()
+                            if (stem.isNotEmpty()) {
+                                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                val dirNorm = currentFolderPath.trim('/').lowercase()
+                                if (dirNorm.isNotEmpty()) {
+                                    sidecarLrcUris["$dirNorm|$stem"] = docUri
+                                }
+                                sidecarLrcByStem[stem] = docUri
                             }
                             return@runCatching
                         }
@@ -946,6 +1048,7 @@ class LocalLibraryScanner(
                             durationMs = 0L,
                             albumId = 0L,
                             displayName = name,
+                            folderPath = currentFolderPath,
                         )
                     }
                 }
@@ -957,11 +1060,13 @@ class LocalLibraryScanner(
 
         for ((subDocId, subName) in subDirs) {
             if (result.size >= MAX_TRACKS) break
+            val nextFolderPath = if (currentFolderPath.isNotBlank()) "$currentFolderPath/$subName" else subName
             scanDocumentFolderFastRecursive(
                 treeUri = treeUri,
                 parentDocId = subDocId,
                 parentFolderName = subName,
                 grandParentFolderName = parentFolderName,
+                currentFolderPath = nextFolderPath,
                 depth = depth + 1,
                 result = result,
                 seenKeys = seenKeys,
@@ -977,7 +1082,7 @@ class LocalLibraryScanner(
 
     private fun resolveArtistAndTitle(rawArtist: String, rawTitle: String, displayName: String): Pair<String, String> {
         var artist = if (rawArtist.equals("<unknown>", ignoreCase = true)) "" else rawArtist.trimStart('@').trim()
-        var title = rawTitle.trim()
+        var title = LocalTrack.cleanTrackTitle(rawTitle)
 
         val cleanedFile = cleanFileName(displayName)
         if (artist.isBlank() && cleanedFile.isNotBlank()) {
@@ -987,13 +1092,13 @@ class LocalLibraryScanner(
                 if (parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) {
                     artist = parts[0].trim()
                     if (title.isBlank() || title.equals(cleanedFile, ignoreCase = true)) {
-                        title = parts[1].trim()
+                        title = LocalTrack.cleanTrackTitle(parts[1])
                     }
                 }
             }
         }
         if (title.isBlank()) title = cleanedFile.ifBlank { "Без названия" }
-        return artist to title
+        return artist to LocalTrack.cleanTrackTitle(title).ifBlank { "Без названия" }
     }
 
     private fun hasAudioExtension(name: String): Boolean {
@@ -1253,6 +1358,21 @@ class LocalLibraryScanner(
     }
 
     private fun decodeCoverArtBounded(track: LocalTrack, maxSide: Int, preferRgb565: Boolean): Bitmap? {
+        // 0. Пользовательская обложка (если задана в редакторе трека)
+        val customPath = customCoverPaths[track.id]
+        if (!customPath.isNullOrBlank()) {
+            val customFile = File(customPath)
+            if (customFile.exists() && customFile.isFile && customFile.canRead()) {
+                val customBmp = runCatching {
+                    customFile.inputStream().use { inp ->
+                        val raw = readBoundedBytes(inp, MAX_COVER_BYTES)
+                        if (raw.isNotEmpty()) decodeSampledByteArray(raw, maxSide, preferRgb565) else null
+                    }
+                }.getOrNull()
+                if (customBmp != null && !customBmp.isRecycled) return customBmp
+            }
+        }
+
         // 1. Встроенная обложка через MediaMetadataRetriever (ParcelFileDescriptor / file path / content Uri)
         val retriever = MediaMetadataRetriever()
         val embedded = try {
@@ -1445,11 +1565,14 @@ class LocalLibraryScanner(
         }
     }
 
-    private fun cleanFileName(name: String): String =
-        name.substringBeforeLast('.')
+    private fun cleanFileName(name: String): String {
+        val base = name.substringBeforeLast('.')
+        val stripped = LocalTrack.cleanTrackTitle(base)
             .replace(BRACKET_ID_SUFFIX_REGEX, "")
             .replace('_', ' ')
             .trim()
+        return LocalTrack.cleanTrackTitle(stripped)
+    }
 
     // ── ПОИСК И ЧИСТКА ДУБЛИКАТОВ ──────────────────────────────────────────
 

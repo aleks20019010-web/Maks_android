@@ -915,8 +915,8 @@ internal fun MaksSettingsScreen(
                 accent = MaksColors.WarningAmber,
             ) {
                 SettingsToggleRow(
-                    title = "Автопауза/продолжение по Bluetooth",
-                    subtitle = "Реагировать на подключение гарнитуры и автомагнитолы",
+                    title = "Автовоспроизведение по Bluetooth",
+                    subtitle = "Автозапуск при подключении гарнитуры или автомагнитолы и пауза при отключении",
                     checked = settings.resumeOnBluetooth,
                     onCheckedChange = viewModel::setResumeOnBluetooth,
                 )

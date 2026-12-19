@@ -875,6 +875,9 @@ fun MaksScreen(
                                 onApplyWaveSettings = viewModel::playWaveWithSettings,
                                 onPlayLiked = { viewModel.playLiked() },
                                 onPlayArtist = { artist -> viewModel.playArtist(artist) },
+                                onAttachLyricsFromUri = { uri -> viewModel.attachLyricsFromUri(uri) },
+                                onAttachLyricsFromText = { text -> viewModel.attachLyricsFromText(text) },
+                                onClearCustomLyrics = { viewModel.clearCustomLyrics() },
                             )
                         } else {
                             MaksCoreTab(
@@ -925,6 +928,22 @@ fun MaksScreen(
                             activeTab = MainTab.PLAYER
                             playerViewMode = PlayerViewMode.PLAYER
                         },
+                        onPlayNext = { viewModel.playNextTrack(it) },
+                        onAddToQueueEnd = { viewModel.addToQueueEnd(it) },
+                        onToggleLikeTrack = { viewModel.toggleLikeTrack(it) },
+                        onAddTracksToPlaylist = { id, name, tracks -> viewModel.addTracksToPlaylist(id, name, tracks) },
+                        onCreatePlaylist = { name, tracks -> viewModel.createPlaylist(name, tracks) },
+                        onPlayArtist = { artist ->
+                            viewModel.playArtist(artist)
+                            activeTab = MainTab.PLAYER
+                            playerViewMode = PlayerViewMode.PLAYER
+                        },
+                        onPlayGenreWave = { genreKey ->
+                            viewModel.playGenreWave(genreKey)
+                            activeTab = MainTab.PLAYER
+                            playerViewMode = PlayerViewMode.PLAYER
+                        },
+                        onRefreshStats = { viewModel.refreshPlaylistsAndStats() },
                     )
 
                     MainTab.LIBRARY -> LibraryTab(
@@ -956,6 +975,30 @@ fun MaksScreen(
                             playerViewMode = PlayerViewMode.PLAYER
                         },
                         onToggleLikeTrack = { viewModel.toggleLikeTrack(it) },
+                        onPlayNext = { viewModel.playNextTrack(it) },
+                        onPlayNextBatch = { tracks, label -> viewModel.playNextTracks(tracks, label) },
+                        onAddToQueueEnd = { viewModel.addToQueueEnd(it) },
+                        onAddBatchToQueueEnd = { tracks, label -> viewModel.addToQueueEnd(tracks, label) },
+                        onCreatePlaylist = { name, tracks -> viewModel.createPlaylist(name, tracks) },
+                        onRenamePlaylist = { id, newName -> viewModel.renamePlaylist(id, newName) },
+                        onDeletePlaylist = { id, name -> viewModel.deletePlaylist(id, name) },
+                        onAddTracksToPlaylist = { id, name, tracks -> viewModel.addTracksToPlaylist(id, name, tracks) },
+                        onRemoveTrackFromPlaylist = { playlistId, entryId -> viewModel.removeTrackFromPlaylist(playlistId, entryId) },
+                        onMoveTrackInPlaylist = { playlistId, from, to -> viewModel.moveTrackInPlaylist(playlistId, from, to) },
+                        onPlayPlaylist = { playlistId, startIndex, shuffled ->
+                            if (viewModel.playPlaylist(playlistId, startIndex, shuffled)) {
+                                activeTab = MainTab.PLAYER
+                                playerViewMode = PlayerViewMode.PLAYER
+                            }
+                        },
+                        onPlaySmartMix = { mixId, startIndex, shuffled ->
+                            if (viewModel.playSmartMix(mixId, startIndex, shuffled)) {
+                                activeTab = MainTab.PLAYER
+                                playerViewMode = PlayerViewMode.PLAYER
+                            }
+                        },
+                        onImportM3uUri = { uri -> viewModel.importM3uFromUri(uri) },
+                        onExportPlaylistM3u = { playlistId, uri -> viewModel.exportPlaylistM3uToUri(playlistId, uri) },
                         yandexConnected = settings.yandexToken.isNotBlank() || viewModel.isYandexConfigured(),
                         onSearchYandex = { q -> viewModel.searchYandexCatalog(q) },
                         onPlayYandexTrack = { meta, siblings, q, done ->
@@ -976,6 +1019,20 @@ fun MaksScreen(
                         onPlayQueueIndex = { idx -> viewModel.playQueueIndex(idx) },
                         onRebuildWave = { viewModel.playWave() },
                         onOpenEq = { activeTab = MainTab.EQ },
+                        onRemoveFromQueue = { idx -> viewModel.removeFromQueue(idx) },
+                        onMoveQueueItem = { from, to -> viewModel.moveQueueItem(from, to) },
+                        onPlayNext = { viewModel.playNextTrack(it) },
+                        onAddToQueueEnd = { viewModel.addToQueueEnd(it) },
+                        onToggleLikeTrack = { viewModel.toggleLikeTrack(it) },
+                        onAddTracksToPlaylist = { id, name, tracks -> viewModel.addTracksToPlaylist(id, name, tracks) },
+                        onCreatePlaylist = { name, tracks -> viewModel.createPlaylist(name, tracks) },
+                        onPlayHistoryEntry = { entry ->
+                            if (viewModel.playHistoryEntry(entry)) {
+                                activeTab = MainTab.PLAYER
+                                playerViewMode = PlayerViewMode.PLAYER
+                            }
+                        },
+                        onClearHistory = { viewModel.clearPlayHistory() },
                     )
                 }
 

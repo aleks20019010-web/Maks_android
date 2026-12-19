@@ -1,10 +1,12 @@
 package com.maks.music.media
 
 import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -12,11 +14,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import com.maks.music.MaksApplication
 
 /**
- * Надежный монитор подключения Bluetooth-аудиоустройств (наушники, колонки, автомагнитола).
- * Использует системный AudioDeviceCallback (не требует опасных разрешений и работает на Android 8–15).
+ * Надёжный монитор подключения Bluetooth-аудиоустройств (наушники, колонки, автомагнитола).
+ * Комбинирует AudioDeviceCallback и системные broadcast-события профилей A2DP / Headset / LE Audio.
  * Игнорирует уже подключенные устройства при запуске приложения, чтобы музыка не стартовала неожиданно.
  */
 class BluetoothAutoResumeMonitor(
@@ -25,14 +28,35 @@ class BluetoothAutoResumeMonitor(
     private val isPlaying: () -> Boolean,
     private val onShouldResume: () -> Unit,
 ) {
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val connectedBtIds = HashSet<Int>()
 
     private var registered = false
+    private var receiverRegistered = false
     private var startedAtElapsedMs = 0L
     private var lastAutoResumeElapsedMs = 0L
     private var pendingResumeRunnable: Runnable? = null
+
+    private val profileReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            val action = intent.action ?: return
+            if (action !in SUPPORTED_BT_ACTIONS) return
+            val newState = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+            val prevState = intent.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, -1)
+            if (newState != BluetoothProfile.STATE_CONNECTED || prevState == BluetoothProfile.STATE_CONNECTED) return
+
+            val elapsed = SystemClock.elapsedRealtime()
+            if (elapsed - startedAtElapsedMs < STARTUP_GRACE_MS) return
+            if (!isEnabled()) return
+            if (isPlaying()) return
+            if (isInVoiceCall()) return
+            if (elapsed - lastAutoResumeElapsedMs < DEBOUNCE_MS) return
+
+            scheduleDelayedResume(requireTrackedDevice = false)
+        }
+    }
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
@@ -47,7 +71,7 @@ class BluetoothAutoResumeMonitor(
             if (isInVoiceCall()) return
             if (elapsed - lastAutoResumeElapsedMs < DEBOUNCE_MS) return
 
-            scheduleDelayedResume()
+            scheduleDelayedResume(requireTrackedDevice = true)
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
@@ -57,7 +81,7 @@ class BluetoothAutoResumeMonitor(
                     anyRemoved = true
                 }
             }
-            if (anyRemoved && connectedBtIds.isEmpty()) {
+            if (anyRemoved && connectedBtIds.isEmpty() && !hasConnectedBluetoothOutput()) {
                 cancelPendingResume()
             }
         }
@@ -78,10 +102,28 @@ class BluetoothAutoResumeMonitor(
             am.registerAudioDeviceCallback(deviceCallback, mainHandler)
             registered = true
         }
+        if (!receiverRegistered) {
+            runCatching {
+                val filter = IntentFilter().apply {
+                    SUPPORTED_BT_ACTIONS.forEach { addAction(it) }
+                }
+                ContextCompat.registerReceiver(
+                    appContext,
+                    profileReceiver,
+                    filter,
+                    ContextCompat.RECEIVER_EXPORTED,
+                )
+                receiverRegistered = true
+            }
+        }
     }
 
     fun stop() {
         cancelPendingResume()
+        if (receiverRegistered) {
+            receiverRegistered = false
+            runCatching { appContext.unregisterReceiver(profileReceiver) }
+        }
         if (!registered) return
         registered = false
         runCatching {
@@ -95,7 +137,7 @@ class BluetoothAutoResumeMonitor(
         cancelPendingResume()
     }
 
-    private fun scheduleDelayedResume() {
+    private fun scheduleDelayedResume(requireTrackedDevice: Boolean) {
         cancelPendingResume()
         val task = Runnable {
             pendingResumeRunnable = null
@@ -103,7 +145,8 @@ class BluetoothAutoResumeMonitor(
             if (!isEnabled()) return@Runnable
             if (isPlaying()) return@Runnable
             if (isInVoiceCall()) return@Runnable
-            if (connectedBtIds.isEmpty()) return@Runnable
+            val hasBtRoute = connectedBtIds.isNotEmpty() || hasConnectedBluetoothOutput()
+            if (requireTrackedDevice && !hasBtRoute) return@Runnable
             val now = SystemClock.elapsedRealtime()
             if (now - lastAutoResumeElapsedMs < DEBOUNCE_MS) return@Runnable
             lastAutoResumeElapsedMs = now
@@ -117,6 +160,13 @@ class BluetoothAutoResumeMonitor(
     private fun cancelPendingResume() {
         pendingResumeRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingResumeRunnable = null
+    }
+
+    private fun hasConnectedBluetoothOutput(): Boolean {
+        val am = audioManager ?: return false
+        return runCatching {
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { isBluetoothOutput(it) }
+        }.getOrDefault(false)
     }
 
     private fun isInVoiceCall(): Boolean {
@@ -141,16 +191,25 @@ class BluetoothAutoResumeMonitor(
         private const val STARTUP_GRACE_MS = 1_500L
         private const val ROUTE_SETTLE_DELAY_MS = 700L
         private const val DEBOUNCE_MS = 3_000L
+        const val ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED =
+            "android.bluetooth.action.LE_AUDIO_CONNECTION_STATE_CHANGED"
+
+        val SUPPORTED_BT_ACTIONS = setOf(
+            BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+            BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
+            ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED,
+        )
     }
 }
 
 /**
- * Системный BroadcastReceiver для A2DP-подключения (когда приложение в кэше или перезапущено системой).
+ * Системный BroadcastReceiver для подключения Bluetooth-аудио (когда приложение в кэше или перезапущено системой).
  * Не читает имя устройства, поэтому не падает без runtime-разрешения BLUETOOTH_CONNECT.
  */
 class BluetoothResumeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED) return
+        val action = intent.action ?: return
+        if (action !in BluetoothAutoResumeMonitor.SUPPORTED_BT_ACTIONS) return
         val newState = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
         val prevState = intent.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, -1)
         if (newState != BluetoothProfile.STATE_CONNECTED || prevState == BluetoothProfile.STATE_CONNECTED) return

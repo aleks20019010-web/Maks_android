@@ -424,11 +424,14 @@ class YandexQueueBridge(
         }
 
         val file: File = client.downloadTrack(meta) ?: return null
+        val cleanedTitle = LocalTrack.cleanTrackTitle(
+            meta.title.ifBlank { file.nameWithoutExtension }
+        ).ifBlank { "Без названия" }
         return LocalTrack(
             id = "$YA_PREFIX${meta.id}",
             contentUri = Uri.fromFile(file),
             artist = meta.artist.ifBlank { "Неизвестный артист" },
-            title = meta.title.ifBlank { file.nameWithoutExtension },
+            title = cleanedTitle,
             album = meta.album,
             genre = EmbeddedCoverParser.normalizeGenreTag(meta.genre),
             durationMs = meta.durationMs,

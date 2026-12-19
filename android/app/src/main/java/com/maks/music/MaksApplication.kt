@@ -19,6 +19,7 @@ import com.maks.music.media.BluetoothAutoResumeMonitor
 import com.maks.music.media.LocalLibraryScanner
 import com.maks.music.media.LocalMusicController
 import com.maks.music.media.MaksPlaybackService
+import com.maks.music.media.MusicAlarmScheduler
 import com.maks.music.voice.LocalTtsManager
 import com.maks.music.voice.OfflineVoiceEngine
 import com.maks.music.voice.VoiceForegroundService
@@ -193,6 +194,10 @@ class MaksApplication : Application() {
             },
         ).also { it.start() }
 
+        runCatching {
+            MusicAlarmScheduler.scheduleOrCancel(this, settingsStore.state.value)
+        }
+
         initialScanJob = mainScope.launch(Dispatchers.IO) {
             runCatching { musicController.refreshLibrary() }
             delay(1_500L)
@@ -242,6 +247,12 @@ class MaksApplication : Application() {
     fun dismissBanner() {
         bannerAutoHideJob?.cancel()
         _banner.value = null
+    }
+
+    fun showAlarmBanner(message: String) {
+        if (message.isNotBlank()) {
+            showBanner(text = message, emotion = "happy", isPendingConfirmation = false)
+        }
     }
 
     private fun showBanner(text: String, emotion: String, isPendingConfirmation: Boolean) {

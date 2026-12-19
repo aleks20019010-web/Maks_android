@@ -18,6 +18,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import com.maks.music.core.Phonetic
 import com.maks.music.core.memory.AppraisalPolicy
 import com.maks.music.core.memory.MusicMemoryDb
 import kotlinx.coroutines.CancellationException
@@ -77,6 +78,11 @@ data class PlayerUiState(
     val crossfadeSec: Float = 2.0f,
     val volumePercent: Int = 70,
     val sleepTimerMinutesLeft: Int? = null,
+    val playlists: List<MusicMemoryDb.UserPlaylist> = emptyList(),
+    val playlistTracksMap: Map<Long, List<MusicMemoryDb.PlaylistTrackEntry>> = emptyMap(),
+    val listeningStats: MusicMemoryDb.ListeningStatsSnapshot = MusicMemoryDb.ListeningStatsSnapshot(),
+    val recentHistory: List<MusicMemoryDb.RecentPlayEntry> = emptyList(),
+    val smartMixes: List<SmartMix> = emptyList(),
 )
 
 class LocalMusicController(
@@ -193,8 +199,15 @@ class LocalMusicController(
     @Volatile
     private var likeMutationSeq: Long = 0L
     private var likePersistJob: Job? = null
+    @Volatile
+    private var pendingAlarmFadeDurationMs: Long = 0L
+    @Volatile
+    private var trackOverridesCache: Map<String, MusicMemoryDb.TrackMetadataOverride> = emptyMap()
     private var yandexSyncJob: Job? = null
     private var trackMetaJob: Job? = null
+
+    @Volatile
+    private var lastPausedAtMs: Long = 0L
 
     @Volatile
     private var cachedBlacklistedTrackIds: Set<String> = emptySet()
@@ -212,6 +225,7 @@ class LocalMusicController(
             }
             _uiState.update { it.copy(isPlaying = isPlaying) }
             if (!isPlaying) {
+                lastPausedAtMs = System.currentTimeMillis()
                 musicEnergy.value = 0f
                 audioBands.value = AudioBandEnergy.ZERO
                 if (queue.isNotEmpty() && currentTrack() != null) {
@@ -342,6 +356,7 @@ class LocalMusicController(
                             put("durationMs", t.durationMs)
                             put("albumId", t.albumId)
                             put("displayName", t.displayName)
+                            if (t.folderPath.isNotBlank()) put("folderPath", t.folderPath)
                         }
                     )
                 }
@@ -399,12 +414,13 @@ class LocalMusicController(
                         id = id,
                         contentUri = uri,
                         artist = obj.optString("artist", ""),
-                        title = obj.optString("title", "Без названия"),
+                        title = LocalTrack.cleanTrackTitle(obj.optString("title", "Без названия")).ifBlank { "Без названия" },
                         album = obj.optString("album", ""),
                         genre = obj.optString("genre", ""),
                         durationMs = obj.optLong("durationMs", 0L),
                         albumId = obj.optLong("albumId", 0L),
                         displayName = obj.optString("displayName", ""),
+                        folderPath = obj.optString("folderPath", ""),
                     )
                 }
                 if (parsed.isEmpty()) return@runCatching null
@@ -575,7 +591,15 @@ class LocalMusicController(
                 onLikeStateChanged?.invoke(likedNow)
             }
 
-            val lyrics = runCatching { LyricsExtractor.extract(context, track.contentUri) }.getOrDefault(emptyList())
+            val lyrics = runCatching {
+                LyricsExtractor.extract(
+                    context = context,
+                    uri = track.contentUri,
+                    trackId = track.id,
+                    displayName = track.displayName,
+                    sidecarUri = scanner.findSidecarLrcUri(track),
+                )
+            }.getOrDefault(emptyList())
             if (lyrics.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
                     if (hasRestoredUnplayedSession && currentTrack()?.id == track.id) {
@@ -702,6 +726,11 @@ class LocalMusicController(
             val updated = loadCombinedLikedEntries()
             val pool = preloaded.ifEmpty { scanner.allTracks() }.ifEmpty { _uiState.value.allTracks }
             val matchedIds = computeMatchedLikedIds(pool, updated)
+            val loadedPlaylists = runCatching { memoryDb.getPlaylists() }.getOrDefault(emptyList())
+            val loadedPlaylistMap = runCatching { memoryDb.getAllPlaylistTracksMap() }.getOrDefault(emptyMap())
+            val stats = buildListeningStatsSnapshot(pool, totalLikesOverride = updated.size)
+            val history = runCatching { memoryDb.getRecentPlayHistory(80) }.getOrDefault(emptyList())
+            val mixes = buildSmartMixes(pool, matchedIds, updated)
             withContext(Dispatchers.Main) {
                 val cur = currentTrack()
                 val applyLikes = likeMutationSeq == startLikeSeq
@@ -721,6 +750,11 @@ class LocalMusicController(
                             it.likedTrackIds
                         },
                         isCurrentLiked = curLiked,
+                        playlists = loadedPlaylists,
+                        playlistTracksMap = loadedPlaylistMap,
+                        listeningStats = stats,
+                        recentHistory = history,
+                        smartMixes = mixes,
                     )
                 }
                 if (applyLikes) onLikeStateChanged?.invoke(curLiked)
@@ -1071,16 +1105,18 @@ class LocalMusicController(
                             runCatching { memoryDb.seedInitialLikesIfNeeded() }
                             cachedBlacklistedTrackIds = runCatching { memoryDb.getBlacklistedTrackIds() }.getOrDefault(emptySet())
                             cachedBlacklistedArtists = runCatching { memoryDb.getBlacklistedArtists() }.getOrDefault(emptySet())
-                            val list = runCatching {
+                            val overrides = loadAndSyncTrackOverrides()
+                            val rawList = runCatching {
                                 scanner.scan(
                                     onPartialResults = { partial ->
                                         if (partial.isNotEmpty()) {
+                                            val patchedPartial = applyTrackMetadataOverrides(partial, overrides)
                                             scope.launch(Dispatchers.Main) {
                                                 _uiState.update { state ->
-                                                    if (state.allTracks.isEmpty() || partial.size >= state.allTracks.size) {
+                                                    if (state.allTracks.isEmpty() || patchedPartial.size >= state.allTracks.size) {
                                                         state.copy(
-                                                            libraryCount = partial.size,
-                                                            allTracks = partial,
+                                                            libraryCount = patchedPartial.size,
+                                                            allTracks = patchedPartial,
                                                         )
                                                     } else {
                                                         state
@@ -1094,10 +1130,16 @@ class LocalMusicController(
                                 if (err is CancellationException) throw err
                                 scanner.allTracks()
                             }
+                            val list = applyTrackMetadataOverrides(rawList, overrides)
+                            if (overrides.isNotEmpty() && list !== rawList) {
+                                scanner.replaceTracksSnapshot(list)
+                            }
                             hasCompletedInitialScan = true
                             val startLikeSeq = likeMutationSeq
                             val entries = loadCombinedLikedEntries()
                             val matchedLikedIds = computeMatchedLikedIds(list, entries)
+                            val refreshedStats = buildListeningStatsSnapshot(list, totalLikesOverride = entries.size)
+                            val refreshedMixes = buildSmartMixes(list, matchedLikedIds, entries)
                             withContext(Dispatchers.Main) {
                                 val applyLikes = likeMutationSeq == startLikeSeq
                                 val cur = currentTrack()
@@ -1117,6 +1159,8 @@ class LocalMusicController(
                                         },
                                         likedEntries = if (applyLikes) entries else it.likedEntries,
                                         isCurrentLiked = likedNow,
+                                        listeningStats = refreshedStats,
+                                        smartMixes = refreshedMixes,
                                     )
                                 }
                                 if (applyLikes) onLikeStateChanged?.invoke(likedNow)
@@ -1187,6 +1231,7 @@ class LocalMusicController(
         }
         waveEngine.tasteMapEngine.invalidate()
         refreshLibrary()
+        refreshPlaylistsAndStatsAsync()
         return result
     }
 
@@ -2261,6 +2306,718 @@ class LocalMusicController(
         playCurrentIndex(useFadeIn = false)
     }
 
+    fun playNext(track: LocalTrack) = playNext(listOf(track))
+
+    fun playNext(tracks: List<LocalTrack>) {
+        if (tracks.isEmpty()) return
+        if (queue.isEmpty() || currentIndex !in queue.indices) {
+            startQueue(tracks, "Очередь")
+            return
+        }
+        val insertAt = (currentIndex + 1).coerceIn(0, queue.size)
+        val updatedQueue = queue.toMutableList().apply { addAll(insertAt, tracks) }
+        val updatedOriginal = if (originalQueue.isNotEmpty()) {
+            val curId = currentTrack()?.id
+            val origCurIdx = if (curId != null) originalQueue.indexOfFirst { it.id == curId } else -1
+            val origInsertAt = if (origCurIdx >= 0) (origCurIdx + 1).coerceIn(0, originalQueue.size) else originalQueue.size
+            originalQueue.toMutableList().apply { addAll(origInsertAt, tracks) }
+        } else {
+            updatedQueue
+        }
+        queue = updatedQueue
+        originalQueue = updatedOriginal
+        _uiState.update { it.copy(queue = updatedQueue, currentIndex = currentIndex) }
+        scheduleSessionSave()
+    }
+
+    fun addToQueueEnd(track: LocalTrack) = addToQueueEnd(listOf(track))
+
+    fun addToQueueEnd(tracks: List<LocalTrack>) {
+        if (tracks.isEmpty()) return
+        if (queue.isEmpty() || currentIndex !in queue.indices) {
+            startQueue(tracks, "Очередь")
+            return
+        }
+        val updatedQueue = queue + tracks
+        val updatedOriginal = if (originalQueue.isNotEmpty()) originalQueue + tracks else updatedQueue
+        queue = updatedQueue
+        originalQueue = updatedOriginal
+        _uiState.update { it.copy(queue = updatedQueue, currentIndex = currentIndex) }
+        scheduleSessionSave()
+    }
+
+    fun removeFromQueue(index: Int) {
+        if (index !in queue.indices) return
+        val removed = queue[index]
+        val updatedQueue = queue.toMutableList().apply { removeAt(index) }
+        val updatedOriginal = if (originalQueue.isNotEmpty()) {
+            originalQueue.toMutableList().apply {
+                val oi = indexOfFirst { it.id == removed.id }
+                if (oi >= 0) removeAt(oi)
+            }
+        } else {
+            updatedQueue
+        }
+
+        if (updatedQueue.isEmpty()) {
+            queue = emptyList()
+            originalQueue = emptyList()
+            currentIndex = -1
+            stop()
+            _uiState.update {
+                it.copy(
+                    queue = emptyList(),
+                    currentIndex = -1,
+                    currentTrack = null,
+                    coverArt = null,
+                    currentLyrics = emptyList(),
+                    durationMs = 0L,
+                    positionMs = 0L,
+                    isCurrentLiked = false,
+                )
+            }
+            return
+        }
+
+        val wasCurrent = index == currentIndex
+        val nextIndex = when {
+            index < currentIndex -> currentIndex - 1
+            wasCurrent -> currentIndex.coerceIn(0, updatedQueue.lastIndex)
+            else -> currentIndex
+        }
+        queue = updatedQueue
+        originalQueue = updatedOriginal
+        currentIndex = nextIndex
+        _uiState.update { it.copy(queue = updatedQueue, currentIndex = nextIndex) }
+        if (wasCurrent) {
+            playCurrentIndex(useFadeIn = false)
+        } else {
+            scheduleSessionSave()
+        }
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        if (fromIndex !in queue.indices || toIndex !in queue.indices || fromIndex == toIndex) return
+        val updated = queue.toMutableList()
+        val moved = updated.removeAt(fromIndex)
+        updated.add(toIndex, moved)
+        val newCurIdx = when (currentIndex) {
+            fromIndex -> toIndex
+            in (fromIndex + 1)..toIndex -> currentIndex - 1
+            in toIndex until fromIndex -> currentIndex + 1
+            else -> currentIndex
+        }
+        queue = updated
+        if (!_uiState.value.isShuffle) {
+            originalQueue = updated
+        }
+        currentIndex = newCurIdx
+        _uiState.update { it.copy(queue = updated, currentIndex = newCurIdx) }
+        scheduleSessionSave()
+    }
+
+    // ─────────────────────────── Пользовательские плейлисты и статистика ───────────────────────────
+
+    fun refreshPlaylistsAndStatsAsync() {
+        scope.launch(Dispatchers.IO) {
+            val playlists = runCatching { memoryDb.getPlaylists() }.getOrDefault(emptyList())
+            val map = runCatching { memoryDb.getAllPlaylistTracksMap() }.getOrDefault(emptyMap())
+            val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val stateSnap = _uiState.value
+            val stats = buildListeningStatsSnapshot(pool, totalLikesOverride = stateSnap.likedEntries.size.takeIf { it > 0 })
+            val history = runCatching { memoryDb.getRecentPlayHistory(80) }.getOrDefault(emptyList())
+            val mixes = buildSmartMixes(pool, stateSnap.likedTrackIds, stateSnap.likedEntries)
+            withContext(Dispatchers.Main) {
+                _uiState.update {
+                    it.copy(
+                        playlists = playlists,
+                        playlistTracksMap = map,
+                        listeningStats = stats,
+                        recentHistory = history,
+                        smartMixes = mixes,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun buildSmartMixes(
+        pool: List<LocalTrack>,
+        likedIds: Set<String>,
+        likedEntries: List<MusicMemoryDb.LikedSeedEntry>,
+    ): List<SmartMix> {
+        if (pool.isEmpty()) return emptyList()
+        val metrics = runCatching { memoryDb.getTrackPlayMetrics() }.getOrDefault(emptyMap())
+        val topArtists = runCatching { memoryDb.getTopArtists(limit = 200) }.getOrDefault(emptyList())
+        val artistWeights = topArtists.associate { it.artist.trim().lowercase() to it.weight }
+        val likedKeys = likedEntries.mapNotNullTo(HashSet()) { entry ->
+            MusicMemoryDb.likeKey(entry.trackId, entry.artist, entry.title).takeIf { it.isNotBlank() }
+        }
+        val bl = runCatching { memoryDb.getBlacklistedEntries() }.getOrDefault(emptyList())
+        val blTrackIds = bl.filter { !it.isArtist }.mapTo(HashSet()) { it.id }
+        val blArtistKeys = bl.filter { it.isArtist }.mapTo(HashSet()) { it.artist.trim().lowercase() }
+        return SmartMixGenerator.generate(
+            allTracks = pool,
+            trackMetrics = metrics,
+            artistWeights = artistWeights,
+            likedTrackIds = likedIds,
+            likedKeys = likedKeys,
+            blacklistedTrackIds = blTrackIds,
+            blacklistedArtistKeys = blArtistKeys,
+        )
+    }
+
+    fun playSmartMix(mixId: String, startIndex: Int = 0, shuffled: Boolean = false): Boolean {
+        val mix = _uiState.value.smartMixes.firstOrNull { it.id == mixId } ?: return false
+        if (mix.tracks.isEmpty()) return false
+        if (shuffled) {
+            startQueue(mix.tracks.shuffled(), mix.title)
+        } else {
+            val safeIdx = startIndex.coerceIn(0, mix.tracks.lastIndex)
+            originalQueue = mix.tracks
+            queue = mix.tracks
+            currentIndex = safeIdx
+            _uiState.update {
+                it.copy(
+                    modeLabel = mix.title,
+                    queue = mix.tracks,
+                    currentIndex = safeIdx,
+                )
+            }
+            playCurrentIndex(useFadeIn = false)
+        }
+        return true
+    }
+
+    fun playHistoryEntry(entry: MusicMemoryDb.RecentPlayEntry): Boolean {
+        val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+        val entryKey = MusicMemoryDb.trackKey(entry.artist, entry.title)
+        val matched = pool.firstOrNull { it.id == entry.trackId }
+            ?: pool.firstOrNull { entryKey.isNotEmpty() && MusicMemoryDb.trackKey(it.artist, it.title) == entryKey }
+        if (matched != null) {
+            val artistTracks = if (matched.artist.isNotBlank()) {
+                pool.filter { it.artist.equals(matched.artist, ignoreCase = true) }
+            } else {
+                listOf(matched)
+            }
+            val rest = artistTracks.filterNot { it.id == matched.id }
+            startQueue(listOf(matched) + rest, "История")
+            return true
+        }
+        if (entry.artist.isNotBlank()) {
+            val artistMatches = pool.filter { it.artist.equals(entry.artist, ignoreCase = true) }
+            if (artistMatches.isNotEmpty()) {
+                startQueue(artistMatches, entry.artist)
+                return true
+            }
+        }
+        return false
+    }
+
+    fun clearPlayHistoryAsync(onDone: ((Int) -> Unit)? = null) {
+        scope.launch(Dispatchers.IO) {
+            val deleted = runCatching { memoryDb.clearPlayHistory() }.getOrDefault(0)
+            val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val stateSnap = _uiState.value
+            val stats = buildListeningStatsSnapshot(pool, totalLikesOverride = stateSnap.likedEntries.size.takeIf { it > 0 })
+            val mixes = buildSmartMixes(pool, stateSnap.likedTrackIds, stateSnap.likedEntries)
+            withContext(Dispatchers.Main) {
+                _uiState.update {
+                    it.copy(
+                        recentHistory = emptyList(),
+                        listeningStats = stats,
+                        smartMixes = mixes,
+                    )
+                }
+                onDone?.invoke(deleted)
+            }
+        }
+    }
+
+    fun importM3uPlaylistAsync(
+        playlistName: String,
+        rawContent: String,
+        onDone: (playlistId: Long, matchedCount: Int, totalEntries: Int) -> Unit,
+    ) {
+        scope.launch(Dispatchers.IO) {
+            val parsed = M3uPlaylistCodec.parseM3u(rawContent)
+            val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val matched = M3uPlaylistCodec.matchLibraryTracks(parsed, pool)
+            if (matched.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    onDone(-1L, 0, parsed.size)
+                }
+                return@launch
+            }
+            val seeds = matched.map {
+                MusicMemoryDb.PlaylistTrackSeed(
+                    trackId = it.id,
+                    artist = it.artist,
+                    title = it.title,
+                    album = it.album,
+                    durationMs = it.durationMs,
+                )
+            }
+            val newId = runCatching { memoryDb.createPlaylist(playlistName, seeds) }.getOrDefault(-1L)
+            val playlists = runCatching { memoryDb.getPlaylists() }.getOrDefault(emptyList())
+            val map = runCatching { memoryDb.getAllPlaylistTracksMap() }.getOrDefault(emptyMap())
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(playlists = playlists, playlistTracksMap = map) }
+                onDone(newId, matched.size, parsed.size)
+            }
+        }
+    }
+
+    fun buildM3u8ExportContent(playlistId: Long): Pair<String, String>? {
+        val pl = _uiState.value.playlists.firstOrNull { it.id == playlistId } ?: return null
+        val tracks = resolvePlaylistTracks(playlistId)
+        if (tracks.isEmpty()) return null
+        val content = M3uPlaylistCodec.serializeM3u8(pl.name, tracks)
+        return pl.name to content
+    }
+
+    fun attachCustomLyricsForCurrent(rawLrcText: String): Int {
+        val track = currentTrack() ?: return 0
+        val parsed = LyricsExtractor.saveCustomLyrics(context, track.id, rawLrcText)
+        if (parsed.isNotEmpty() && currentTrack()?.id == track.id) {
+            _uiState.update { it.copy(currentLyrics = parsed) }
+        }
+        return parsed.size
+    }
+
+    fun clearCustomLyricsForCurrent() {
+        val track = currentTrack() ?: return
+        LyricsExtractor.clearCustomLyrics(context, track.id)
+        scope.launch(Dispatchers.IO) {
+            val fallback = runCatching {
+                LyricsExtractor.extract(
+                    context = context,
+                    uri = track.contentUri,
+                    trackId = track.id,
+                    displayName = track.displayName,
+                    sidecarUri = scanner.findSidecarLrcUri(track),
+                )
+            }.getOrDefault(emptyList())
+            withContext(Dispatchers.Main) {
+                if (currentTrack()?.id == track.id) {
+                    _uiState.update { it.copy(currentLyrics = fallback) }
+                }
+            }
+        }
+    }
+
+    private fun loadAndSyncTrackOverrides(): Map<String, MusicMemoryDb.TrackMetadataOverride> {
+        val loaded = runCatching { memoryDb.getAllTrackMetadataOverrides() }.getOrDefault(emptyMap())
+        trackOverridesCache = loaded
+        scanner.syncCustomCoverPaths(loaded.mapValues { it.value.customCoverPath })
+        return loaded
+    }
+
+    private fun applySingleOverride(
+        track: LocalTrack,
+        ov: MusicMemoryDb.TrackMetadataOverride,
+    ): LocalTrack {
+        val newTitle = ov.title.ifBlank { track.title }
+        val newArtist = ov.artist
+        val newAlbum = ov.album
+        val newGenre = ov.genre
+        return track.copy(
+            title = newTitle,
+            artist = newArtist,
+            album = newAlbum,
+            genre = newGenre,
+            phonArtist = Phonetic.phon(newArtist),
+            phonTitle = Phonetic.phon(newTitle),
+            isRussian = LocalTrack.detectRussian(newArtist, newTitle, newGenre, track.displayName),
+        )
+    }
+
+    private fun applyTrackMetadataOverrides(
+        tracks: List<LocalTrack>,
+        overrides: Map<String, MusicMemoryDb.TrackMetadataOverride>,
+    ): List<LocalTrack> {
+        if (overrides.isEmpty() || tracks.isEmpty()) return tracks
+        var changed = false
+        val mapped = tracks.map { t ->
+            val ov = overrides[t.id]
+            if (ov != null) {
+                changed = true
+                applySingleOverride(t, ov)
+            } else {
+                t
+            }
+        }
+        return if (changed) mapped else tracks
+    }
+
+    fun hasTrackMetadataOverride(trackId: String): Boolean =
+        trackId.isNotBlank() && trackId in trackOverridesCache
+
+    fun updateTrackMetadataAsync(
+        track: LocalTrack,
+        newTitle: String,
+        newArtist: String,
+        newAlbum: String,
+        newGenre: String,
+        pickedCoverUri: Uri?,
+        removeCustomCover: Boolean,
+        onDone: (Boolean) -> Unit = {},
+    ) {
+        val cleanTitle = newTitle.trim().ifBlank { track.title }
+        val cleanArtist = newArtist.trim()
+        val cleanAlbum = newAlbum.trim()
+        val cleanGenre = newGenre.trim()
+
+        scope.launch(Dispatchers.IO) {
+            val prevOverride = trackOverridesCache[track.id]
+            val finalCoverPath = when {
+                removeCustomCover -> {
+                    scanner.deleteCustomCoverFile(track.id)
+                    ""
+                }
+                pickedCoverUri != null -> {
+                    scanner.saveCustomCoverFile(track.id, pickedCoverUri) ?: prevOverride?.customCoverPath.orEmpty()
+                }
+                else -> prevOverride?.customCoverPath.orEmpty()
+            }
+
+            memoryDb.upsertTrackMetadataOverride(
+                trackId = track.id,
+                title = cleanTitle,
+                artist = cleanArtist,
+                album = cleanAlbum,
+                genre = cleanGenre,
+                customCoverPath = finalCoverPath,
+            )
+            artworkBytesCache.remove(track.id)
+            scanner.invalidateTrackArtworkCache(track.id)
+
+            val updatedOverrides = loadAndSyncTrackOverrides()
+            val ov = updatedOverrides[track.id]
+            val basePool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+            val updatedPool = applyTrackMetadataOverrides(basePool, updatedOverrides)
+            scanner.replaceTracksSnapshot(updatedPool)
+
+            val updatedTrack = updatedPool.firstOrNull { it.id == track.id }
+                ?: if (ov != null) applySingleOverride(track, ov) else track.copy(
+                    title = cleanTitle,
+                    artist = cleanArtist,
+                    album = cleanAlbum,
+                    genre = cleanGenre,
+                    phonArtist = Phonetic.phon(cleanArtist),
+                    phonTitle = Phonetic.phon(cleanTitle),
+                    isRussian = LocalTrack.detectRussian(cleanArtist, cleanTitle, cleanGenre, track.displayName),
+                )
+
+            val stateSnap = _uiState.value
+            val refreshedMixes = buildSmartMixes(updatedPool, stateSnap.likedTrackIds, stateSnap.likedEntries)
+            val refreshedStats = buildListeningStatsSnapshot(
+                updatedPool,
+                totalLikesOverride = stateSnap.likedEntries.size.takeIf { it > 0 },
+            )
+            val newCurrentCover = if (currentTrack()?.id == track.id) {
+                runCatching { scanner.loadCoverArt(updatedTrack) }.getOrNull()?.takeIf { !it.isRecycled }
+            } else {
+                null
+            }
+
+            withContext(Dispatchers.Main) {
+                val replaceInList: (List<LocalTrack>) -> List<LocalTrack> = { list ->
+                    list.map { if (it.id == track.id) updatedTrack else it }
+                }
+                queue = replaceInList(queue)
+                originalQueue = replaceInList(originalQueue)
+                val curNow = currentTrack()
+                val isEditingCurrent = curNow?.id == track.id
+
+                _uiState.update { st ->
+                    st.copy(
+                        libraryCount = updatedPool.size,
+                        allTracks = updatedPool,
+                        queue = queue,
+                        currentTrack = if (isEditingCurrent) updatedTrack else st.currentTrack,
+                        coverArt = if (isEditingCurrent) newCurrentCover else st.coverArt,
+                        smartMixes = refreshedMixes,
+                        listeningStats = refreshedStats,
+                    )
+                }
+
+                if (isEditingCurrent) {
+                    val p = player
+                    if (p != null && p.mediaItemCount > 0) {
+                        val encBytes = newCurrentCover?.let { getOrEncodeArtworkBytes(updatedTrack.id, it) }
+                        runCatching {
+                            p.replaceMediaItem(0, buildMediaItem(updatedTrack, encBytes))
+                        }
+                    }
+                    scheduleSessionSave()
+                }
+                onDone(true)
+            }
+        }
+    }
+
+    fun resetTrackMetadataAsync(trackId: String, onDone: (Boolean) -> Unit = {}) {
+        if (trackId.isBlank()) {
+            onDone(false)
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            runCatching { memoryDb.deleteTrackMetadataOverride(trackId) }
+            scanner.deleteCustomCoverFile(trackId)
+            artworkBytesCache.remove(trackId)
+            loadAndSyncTrackOverrides()
+            withContext(Dispatchers.Main) {
+                onDone(true)
+            }
+            refreshLibrary(forceRescan = false)
+        }
+    }
+
+    fun startAlarmPlayback(
+        source: String,
+        fadeInSec: Int,
+        onReadyBanner: (String) -> Unit = {},
+        onFinishedDispatch: () -> Unit = {},
+    ) {
+        scope.launch {
+            try {
+                // Если мультимедийная громкость была на нуле, поднимаем до комфортного утреннего уровня
+                audioManager?.let { am ->
+                    runCatching {
+                        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        if (cur <= 0 && max > 0) {
+                            am.setStreamVolume(
+                                AudioManager.STREAM_MUSIC,
+                                (max * 0.45f).toInt().coerceAtLeast(1),
+                                0,
+                            )
+                        }
+                    }
+                }
+
+                pendingAlarmFadeDurationMs = fadeInSec.coerceIn(5, 90) * 1000L
+
+                val restoredDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+                runAfterSessionRestore {
+                    restoredDone.complete(Unit)
+                }
+                restoredDone.await()
+
+                val tracks = withContext(Dispatchers.IO) {
+                    ensureTracksLoaded(forceScan = false)
+                }
+
+                when (source.lowercase()) {
+                    "liked" -> {
+                        if (!playLocalLiked()) {
+                            playWave(currentWaveSettings)
+                        }
+                    }
+                    "last" -> {
+                        val cur = currentTrack()
+                        if (cur != null && queue.isNotEmpty()) {
+                            resume()
+                        } else if (tracks.isNotEmpty()) {
+                            playWave(currentWaveSettings)
+                        } else {
+                            playWave(currentWaveSettings)
+                        }
+                    }
+                    else -> {
+                        playWave(currentWaveSettings)
+                    }
+                }
+                onReadyBanner("Доброе утро! Включаю музыку по будильнику")
+            } finally {
+                onFinishedDispatch()
+            }
+        }
+    }
+
+    fun createPlaylistAsync(
+        name: String,
+        initialTracks: List<LocalTrack> = emptyList(),
+        onDone: ((Long) -> Unit)? = null,
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            onDone?.invoke(-1L)
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val seeds = initialTracks.map {
+                MusicMemoryDb.PlaylistTrackSeed(
+                    trackId = it.id,
+                    artist = it.artist,
+                    title = it.title,
+                    album = it.album,
+                    durationMs = it.durationMs,
+                )
+            }
+            val newId = runCatching { memoryDb.createPlaylist(cleanName, seeds) }.getOrDefault(-1L)
+            val playlists = runCatching { memoryDb.getPlaylists() }.getOrDefault(emptyList())
+            val map = runCatching { memoryDb.getAllPlaylistTracksMap() }.getOrDefault(emptyMap())
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(playlists = playlists, playlistTracksMap = map) }
+                onDone?.invoke(newId)
+            }
+        }
+    }
+
+    fun renamePlaylistAsync(playlistId: Long, newName: String, onDone: ((Boolean) -> Unit)? = null) {
+        scope.launch(Dispatchers.IO) {
+            val ok = runCatching { memoryDb.renamePlaylist(playlistId, newName) }.getOrDefault(false)
+            val playlists = runCatching { memoryDb.getPlaylists() }.getOrDefault(emptyList())
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(playlists = playlists) }
+                onDone?.invoke(ok)
+            }
+        }
+    }
+
+    fun deletePlaylistAsync(playlistId: Long, onDone: ((Boolean) -> Unit)? = null) {
+        scope.launch(Dispatchers.IO) {
+            val ok = runCatching { memoryDb.deletePlaylist(playlistId) }.getOrDefault(false)
+            val playlists = runCatching { memoryDb.getPlaylists() }.getOrDefault(emptyList())
+            val map = runCatching { memoryDb.getAllPlaylistTracksMap() }.getOrDefault(emptyMap())
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(playlists = playlists, playlistTracksMap = map) }
+                onDone?.invoke(ok)
+            }
+        }
+    }
+
+    fun addTracksToPlaylistAsync(
+        playlistId: Long,
+        tracks: List<LocalTrack>,
+        onDone: ((Int) -> Unit)? = null,
+    ) {
+        if (tracks.isEmpty()) {
+            onDone?.invoke(0)
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val seeds = tracks.map {
+                MusicMemoryDb.PlaylistTrackSeed(
+                    trackId = it.id,
+                    artist = it.artist,
+                    title = it.title,
+                    album = it.album,
+                    durationMs = it.durationMs,
+                )
+            }
+            val added = runCatching { memoryDb.addTracksToPlaylist(playlistId, seeds) }.getOrDefault(0)
+            val playlists = runCatching { memoryDb.getPlaylists() }.getOrDefault(emptyList())
+            val map = runCatching { memoryDb.getAllPlaylistTracksMap() }.getOrDefault(emptyMap())
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(playlists = playlists, playlistTracksMap = map) }
+                onDone?.invoke(added)
+            }
+        }
+    }
+
+    fun removeTrackFromPlaylistAsync(playlistId: Long, entryId: Long) {
+        scope.launch(Dispatchers.IO) {
+            runCatching { memoryDb.removeTrackFromPlaylist(playlistId, entryId) }
+            val playlists = runCatching { memoryDb.getPlaylists() }.getOrDefault(emptyList())
+            val map = runCatching { memoryDb.getAllPlaylistTracksMap() }.getOrDefault(emptyMap())
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(playlists = playlists, playlistTracksMap = map) }
+            }
+        }
+    }
+
+    fun moveTrackInPlaylistAsync(playlistId: Long, fromIndex: Int, toIndex: Int) {
+        scope.launch(Dispatchers.IO) {
+            val moved = runCatching { memoryDb.moveTrackInPlaylist(playlistId, fromIndex, toIndex) }.getOrDefault(false)
+            if (!moved) return@launch
+            val playlists = runCatching { memoryDb.getPlaylists() }.getOrDefault(emptyList())
+            val map = runCatching { memoryDb.getAllPlaylistTracksMap() }.getOrDefault(emptyMap())
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(playlists = playlists, playlistTracksMap = map) }
+            }
+        }
+    }
+
+    fun resolvePlaylistTracks(playlistId: Long): List<LocalTrack> {
+        val entries = _uiState.value.playlistTracksMap[playlistId].orEmpty()
+        if (entries.isEmpty()) return emptyList()
+        val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+        val byId = pool.associateBy { it.id }
+        val byKey = HashMap<String, LocalTrack>(pool.size)
+        for (t in pool) {
+            val k = MusicMemoryDb.trackKey(t.artist, t.title)
+            if (k.isNotEmpty() && k !in byKey) byKey[k] = t
+        }
+        return entries.mapNotNull { entry ->
+            byId[entry.trackId]
+                ?: byKey[MusicMemoryDb.trackKey(entry.artist, entry.title)]
+        }
+    }
+
+    fun playPlaylist(playlistId: Long, startIndex: Int = 0, shuffled: Boolean = false): Boolean {
+        val pl = _uiState.value.playlists.firstOrNull { it.id == playlistId } ?: return false
+        val resolved = resolvePlaylistTracks(playlistId)
+        if (resolved.isEmpty()) return false
+        if (shuffled) {
+            startQueue(resolved.shuffled(), pl.name)
+        } else {
+            val safeIdx = startIndex.coerceIn(0, resolved.lastIndex)
+            originalQueue = resolved
+            queue = resolved
+            currentIndex = safeIdx
+            _uiState.update {
+                it.copy(
+                    modeLabel = pl.name,
+                    queue = resolved,
+                    currentIndex = safeIdx,
+                )
+            }
+            playCurrentIndex(useFadeIn = false)
+        }
+        return true
+    }
+
+    private fun buildListeningStatsSnapshot(
+        pool: List<LocalTrack>,
+        totalLikesOverride: Int? = null,
+    ): MusicMemoryDb.ListeningStatsSnapshot {
+        val tasteMap = runCatching { waveEngine.tasteMapEngine.getOrBuild(pool) }.getOrNull()
+        val topGenres = tasteMap?.globalGenreShare
+            ?.entries
+            ?.sortedByDescending { it.value }
+            ?.take(6)
+            ?.map { (bucket, share) ->
+                MusicMemoryDb.GenreStatItem(
+                    genreKey = bucket,
+                    label = localizedGenreLabel(bucket),
+                    sharePercent = (share * 100.0).toInt().coerceIn(1, 100),
+                )
+            }
+            .orEmpty()
+        return runCatching {
+            memoryDb.getListeningStatsSnapshot(
+                topGenres = topGenres,
+                totalLikesOverride = totalLikesOverride,
+            )
+        }.getOrDefault(MusicMemoryDb.ListeningStatsSnapshot())
+    }
+
+    private fun localizedGenreLabel(bucket: String): String = when (bucket.lowercase()) {
+        "pop" -> "Поп"
+        "electronic" -> "Электроника"
+        "rap" -> "Рэп / Хип-хоп"
+        "rock" -> "Рок"
+        "metal" -> "Метал"
+        "indie" -> "Инди / Фолк"
+        "jazz" -> "Джаз / Блюз"
+        "rnb" -> "R&B / Соул"
+        "ambient" -> "Классика / Эмбиент"
+        else -> bucket.replaceFirstChar { it.uppercase() }
+    }
+
     fun toggleShuffle() {
         val nextShuffle = !_uiState.value.isShuffle
         val cur = currentTrack()
@@ -2408,6 +3165,7 @@ class LocalMusicController(
     }
 
     fun pause() {
+        lastPausedAtMs = System.currentTimeMillis()
         val p = player
         val shouldFade = _uiState.value.fadeOnPauseEnabled &&
             p != null &&
@@ -2434,6 +3192,13 @@ class LocalMusicController(
     }
 
     fun resume() {
+        val nowMs = System.currentTimeMillis()
+        if (lastPausedAtMs > 0L && (nowMs - lastPausedAtMs) > AppraisalPolicy.DEFAULT_SKIP_WINDOW_MS) {
+            appraisalPolicy.resetAll()
+            waveEngine.resetExpiredSkipStreak(nowMs)
+        }
+        lastPausedAtMs = 0L
+
         val track = currentTrack()
         if (track == null || queue.isEmpty()) {
             playWave(currentWaveSettings)
@@ -2539,6 +3304,8 @@ class LocalMusicController(
             val updated = loadCombinedLikedEntries()
             val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
             val matchedIds = computeMatchedLikedIds(pool, updated)
+            val updatedStats = buildListeningStatsSnapshot(pool, totalLikesOverride = updated.size)
+            val updatedMixes = buildSmartMixes(pool, matchedIds, updated)
             withContext(Dispatchers.Main) {
                 if (likeMutationSeq == seq) {
                     val cur = currentTrack()
@@ -2549,6 +3316,8 @@ class LocalMusicController(
                             likedEntries = updated,
                             likedTrackIds = finalIds,
                             isCurrentLiked = curLiked,
+                            listeningStats = updatedStats,
+                            smartMixes = updatedMixes,
                         )
                     }
                     onLikeStateChanged?.invoke(curLiked)
@@ -2569,6 +3338,8 @@ class LocalMusicController(
             val updated = loadCombinedLikedEntries()
             val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
             val matchedIds = computeMatchedLikedIds(pool, updated)
+            val updatedStats = buildListeningStatsSnapshot(pool, totalLikesOverride = updated.size)
+            val updatedMixes = buildSmartMixes(pool, matchedIds, updated)
             withContext(Dispatchers.Main) {
                 if (likeMutationSeq == seq) {
                     val cur = currentTrack()
@@ -2579,6 +3350,8 @@ class LocalMusicController(
                             likedEntries = updated,
                             likedTrackIds = finalIds,
                             isCurrentLiked = curLiked,
+                            listeningStats = updatedStats,
+                            smartMixes = updatedMixes,
                         )
                     }
                     onLikeStateChanged?.invoke(curLiked)
@@ -3082,8 +3855,14 @@ class LocalMusicController(
         waveEngine.markPlayed(track)
         triggerWavePrefetchIfNeeded()
 
+        val alarmFadeMs = pendingAlarmFadeDurationMs
+        pendingAlarmFadeDurationMs = 0L
+
         val crossfadeMs = (_uiState.value.crossfadeSec * 1000f).toLong()
-        if (useFadeIn && crossfadeMs > 0L) {
+        if (alarmFadeMs > 0L) {
+            ducking.setCrossfadeImmediate(1.0f)
+            ducking.setPlayPauseImmediate(0.03f)
+        } else if (useFadeIn && crossfadeMs > 0L) {
             ducking.setCrossfadeImmediate(0.02f)
             ducking.setPlayPauseImmediate(1.0f)
         } else if (usePlayFade) {
@@ -3112,7 +3891,9 @@ class LocalMusicController(
             return
         }
 
-        if (useFadeIn && crossfadeMs > 0L) {
+        if (alarmFadeMs > 0L) {
+            ducking.fadeInOnPlay(alarmFadeMs, startFromLevel = 0.03f)
+        } else if (useFadeIn && crossfadeMs > 0L) {
             ducking.fadeCrossfade(1.0f, crossfadeMs)
         } else if (usePlayFade) {
             ducking.fadeInOnPlay(PAUSE_FADE_MS)
@@ -3143,6 +3924,10 @@ class LocalMusicController(
                 }
             }
             runCatching { memoryDb.recordPlay(track.id, track.artist, track.title) }
+            val updatedHistory = runCatching { memoryDb.getRecentPlayHistory(80) }.getOrDefault(_uiState.value.recentHistory)
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(recentHistory = updatedHistory) }
+            }
             val likedInDb = runCatching {
                 memoryDb.isLiked(track.artist, track.title, track.id) ||
                     memoryDb.isLiked(track.title, track.artist, track.id)
@@ -3193,7 +3978,15 @@ class LocalMusicController(
                 runCatching { scanner.extractAndCacheGenreForTrack(track) }
             }
 
-            val lyrics = runCatching { LyricsExtractor.extract(context, track.contentUri) }.getOrDefault(emptyList())
+            val lyrics = runCatching {
+                LyricsExtractor.extract(
+                    context = context,
+                    uri = track.contentUri,
+                    trackId = track.id,
+                    displayName = track.displayName,
+                    sidecarUri = scanner.findSidecarLrcUri(track),
+                )
+            }.getOrDefault(emptyList())
             if (lyrics.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
                     if (currentTrack()?.id == track.id) {
@@ -3217,6 +4010,18 @@ class LocalMusicController(
             scope.launch(Dispatchers.IO) {
                 runCatching {
                     memoryDb.recordFinish(track.id, track.artist, track.title, durSec)
+                }
+                val pool = scanner.allTracks().ifEmpty { _uiState.value.allTracks }
+                val snap = _uiState.value
+                val updatedStats = buildListeningStatsSnapshot(pool, totalLikesOverride = snap.likedEntries.size.takeIf { it > 0 })
+                val updatedMixes = buildSmartMixes(pool, snap.likedTrackIds, snap.likedEntries)
+                withContext(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(
+                            listeningStats = updatedStats,
+                            smartMixes = updatedMixes,
+                        )
+                    }
                 }
             }
         }

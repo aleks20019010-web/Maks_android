@@ -2,7 +2,10 @@ package com.maks.music.media
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.documentfile.provider.DocumentFile
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.charset.Charset
 
 data class LyricLine(
@@ -13,10 +16,114 @@ data class LyricLine(
 object LyricsExtractor {
 
     private val LRC_TAG_REGEX = Regex("""\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]""")
+    private const val LYRICS_CACHE_DIR = "lyrics_cache"
 
-    fun extract(context: Context, uri: Uri): List<LyricLine> {
+    fun extract(
+        context: Context,
+        uri: Uri,
+        trackId: String = "",
+        displayName: String = "",
+        sidecarUri: Uri? = null,
+    ): List<LyricLine> {
+        if (trackId.isNotBlank()) {
+            loadCustomLyrics(context, trackId)?.let { custom ->
+                if (custom.isNotEmpty()) return custom
+            }
+        }
+        if (sidecarUri != null) {
+            val indexedSidecar = runCatching { readTextFromUri(context, sidecarUri) }.getOrNull()
+            if (!indexedSidecar.isNullOrBlank()) {
+                val parsed = parseLyrics(indexedSidecar)
+                if (parsed.isNotEmpty()) return parsed
+            }
+        }
+        val sidecar = runCatching { readSidecarLrc(context, uri, displayName) }.getOrNull()
+        if (!sidecar.isNullOrBlank()) {
+            val parsed = parseLyrics(sidecar)
+            if (parsed.isNotEmpty()) return parsed
+        }
         val raw = runCatching { readRawLyrics(context, uri) }.getOrNull() ?: return emptyList()
         return parseLyrics(raw)
+    }
+
+    fun decodeTextBytes(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val utf8 = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
+        if (!utf8.contains('\uFFFD')) return utf8
+        val win1251 = runCatching {
+            String(bytes, Charset.forName("windows-1251")).removePrefix("\uFEFF")
+        }.getOrNull()
+        return if (!win1251.isNullOrBlank()) win1251 else utf8
+    }
+
+    fun readTextFromUri(context: Context, uri: Uri, maxBytes: Int = 512 * 1024): String? {
+        val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+            val buffer = ByteArray(8192)
+            val out = ByteArrayOutputStream()
+            var total = 0
+            while (total < maxBytes) {
+                val toRead = minOf(buffer.size, maxBytes - total)
+                val read = input.read(buffer, 0, toRead)
+                if (read <= 0) break
+                out.write(buffer, 0, read)
+                total += read
+            }
+            out.toByteArray()
+        } ?: return null
+        return decodeTextBytes(bytes)
+    }
+
+    fun loadCustomLyrics(context: Context, trackId: String): List<LyricLine>? {
+        if (trackId.isBlank()) return null
+        val file = File(File(context.filesDir, LYRICS_CACHE_DIR), safeCacheKey(trackId) + ".lrc")
+        if (!file.exists() || !file.canRead()) return null
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
+        return parseLyrics(raw)
+    }
+
+    fun saveCustomLyrics(context: Context, trackId: String, rawText: String): List<LyricLine> {
+        val parsed = parseLyrics(rawText)
+        if (trackId.isBlank() || parsed.isEmpty()) return parsed
+        runCatching {
+            val dir = File(context.filesDir, LYRICS_CACHE_DIR).apply { mkdirs() }
+            File(dir, safeCacheKey(trackId) + ".lrc").writeText(rawText, Charsets.UTF_8)
+        }
+        return parsed
+    }
+
+    fun clearCustomLyrics(context: Context, trackId: String) {
+        if (trackId.isBlank()) return
+        runCatching {
+            val file = File(File(context.filesDir, LYRICS_CACHE_DIR), safeCacheKey(trackId) + ".lrc")
+            if (file.exists()) file.delete()
+        }
+    }
+
+    private fun safeCacheKey(trackId: String): String =
+        trackId.replace(Regex("""[^a-zA-Z0-9._-]"""), "_").take(120)
+
+    private fun readSidecarLrc(context: Context, audioUri: Uri, displayName: String): String? {
+        if (audioUri.scheme.equals("file", ignoreCase = true)) {
+            val audioFile = audioUri.path?.let(::File) ?: return null
+            val stem = audioFile.nameWithoutExtension
+            val parent = audioFile.parentFile ?: return null
+            val lrcFile = listOf("$stem.lrc", "$stem.LRC", "$stem.txt")
+                .map { File(parent, it) }
+                .firstOrNull { it.exists() && it.isFile && it.canRead() && it.length() in 1..262_144L }
+                ?: return null
+            return decodeTextBytes(lrcFile.readBytes())
+        }
+        if (audioUri.scheme.equals("content", ignoreCase = true) && DocumentsContract.isDocumentUri(context, audioUri)) {
+            val doc = DocumentFile.fromSingleUri(context, audioUri) ?: return null
+            val parent = doc.parentFile ?: return null
+            val baseName = (doc.name ?: displayName).substringBeforeLast('.')
+            if (baseName.isBlank()) return null
+            val targetName = "$baseName.lrc"
+            val lrcDoc = parent.findFile(targetName) ?: parent.findFile("$baseName.LRC") ?: return null
+            if (!lrcDoc.isFile || !lrcDoc.canRead()) return null
+            return readTextFromUri(context, lrcDoc.uri, maxBytes = 262_144)
+        }
+        return null
     }
 
     fun parseLyrics(raw: String): List<LyricLine> {

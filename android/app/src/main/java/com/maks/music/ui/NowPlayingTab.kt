@@ -1,6 +1,9 @@
 package com.maks.music.ui
 
 import android.graphics.Bitmap
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -50,35 +53,47 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Notes
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.ThumbDownOffAlt
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
@@ -94,12 +109,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.maks.music.media.LyricLine
@@ -131,12 +148,60 @@ private fun Modifier.fadingEdgeMarquee(): Modifier = this
             brush = Brush.horizontalGradient(
                 0.0f to Color.Transparent,
                 0.04f to Color.Black,
-                0.92f to Color.Black,
+                0.96f to Color.Black,
                 1.0f to Color.Transparent,
             ),
             blendMode = BlendMode.DstIn,
         )
     }
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun AdaptiveMarqueeText(
+    text: String,
+    color: Color,
+    fontSize: TextUnit,
+    fontWeight: FontWeight = FontWeight.Normal,
+    letterSpacing: TextUnit = TextUnit.Unspecified,
+    initialDelayMillis: Int = 1200,
+    velocity: Dp = 36.dp,
+    contentAlignment: Alignment = Alignment.Center,
+    modifier: Modifier = Modifier,
+) {
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .clipToBounds(),
+        contentAlignment = contentAlignment,
+    ) {
+        val maxW = constraints.maxWidth
+        var isOverflowing by remember(text, maxW) { mutableStateOf(false) }
+        androidx.compose.runtime.key(text) {
+            Text(
+                text = text,
+                color = color,
+                fontSize = fontSize,
+                fontWeight = fontWeight,
+                letterSpacing = letterSpacing,
+                maxLines = 1,
+                softWrap = false,
+                onTextLayout = { layout ->
+                    val overflows = maxW > 0 && layout.size.width > maxW
+                    if (isOverflowing != overflows) {
+                        isOverflowing = overflows
+                    }
+                },
+                modifier = Modifier
+                    .then(if (isOverflowing) Modifier.fadingEdgeMarquee() else Modifier)
+                    .basicMarquee(
+                        iterations = Int.MAX_VALUE,
+                        initialDelayMillis = initialDelayMillis,
+                        velocity = velocity,
+                    ),
+            )
+        }
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -171,11 +236,16 @@ internal fun NowPlayingTab(
     onApplyWaveSettings: (WaveSettings) -> Unit = { onStartWave(it.languageFilter) },
     onPlayLiked: () -> Unit,
     onPlayArtist: (String) -> Unit,
+    onAttachLyricsFromUri: (Uri) -> Unit = {},
+    onAttachLyricsFromText: (String) -> Unit = {},
+    onClearCustomLyrics: () -> Unit = {},
 ) {
     val haptic = LocalHapticFeedback.current
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
     var showLyrics by remember { mutableStateOf(false) }
+    var showLyricsSheet by remember { mutableStateOf(false) }
+    var lyricsOffsetMs by remember(player.currentTrack?.id) { mutableLongStateOf(0L) }
     var showWaveSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(player.currentTrack?.id) {
@@ -245,18 +315,26 @@ internal fun NowPlayingTab(
                             modifier = Modifier.size(20.dp),
                         )
                     }
-                    if (player.currentLyrics.isNotEmpty()) {
+                    if (player.currentTrack != null) {
                         IconButton(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showLyrics = !showLyrics
+                                if (player.currentLyrics.isNotEmpty()) {
+                                    showLyrics = !showLyrics
+                                } else {
+                                    showLyricsSheet = true
+                                }
                             },
                             modifier = Modifier.size(36.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Notes,
                                 contentDescription = "Текст песни",
-                                tint = if (showLyrics) accent else MaksColors.TextSecondary,
+                                tint = when {
+                                    showLyrics || showLyricsSheet -> accent
+                                    player.currentLyrics.isNotEmpty() -> MaksColors.TextSecondary
+                                    else -> MaksColors.TextMuted.copy(alpha = 0.72f)
+                                },
                                 modifier = Modifier.size(20.dp),
                             )
                         }
@@ -306,11 +384,13 @@ internal fun NowPlayingTab(
                     SyncedLyricsPanel(
                         lyrics = player.currentLyrics,
                         positionMs = shownPosMs,
+                        syncOffsetMs = lyricsOffsetMs,
                         accent = accent,
                         onSeekTo = { ms ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSeekTo(ms)
                         },
+                        onExpandSheet = { showLyricsSheet = true },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(artworkSizeDp),
@@ -352,59 +432,72 @@ internal fun NowPlayingTab(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Text(
+                    AdaptiveMarqueeText(
                         text = player.currentTrack?.title ?: "Включите Мою волну",
                         color = MaksColors.TextPrimary,
                         fontSize = 21.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = (-0.2).sp,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .fadingEdgeMarquee()
-                            .basicMarquee(
-                                iterations = Int.MAX_VALUE,
-                                initialDelayMillis = 2200,
-                                velocity = 34.dp,
-                            ),
+                        initialDelayMillis = 1200,
+                        velocity = 36.dp,
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(2.dp))
                     val curTrack = player.currentTrack
                     if (curTrack != null && curTrack.artist.isNotBlank()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
+                        val subtitleKey = "${curTrack.id}:${curTrack.artist}:${curTrack.album}"
+                        BoxWithConstraints(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .fadingEdgeMarquee()
-                                .basicMarquee(
-                                    iterations = Int.MAX_VALUE,
-                                    initialDelayMillis = 2800,
-                                    velocity = 30.dp,
-                                ),
+                                .clipToBounds(),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = curTrack.artist,
-                                color = MaksColors.LavenderGlow.copy(alpha = 0.94f),
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onPlayArtist(curTrack.artist)
+                            val maxW = constraints.maxWidth
+                            var rowOverflows by remember(subtitleKey, maxW) { mutableStateOf(false) }
+                            androidx.compose.runtime.key(subtitleKey) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                    modifier = Modifier
+                                        .then(if (rowOverflows) Modifier.fadingEdgeMarquee() else Modifier)
+                                        .basicMarquee(
+                                            iterations = Int.MAX_VALUE,
+                                            initialDelayMillis = 1600,
+                                            velocity = 30.dp,
+                                        )
+                                        .onGloballyPositioned { coords ->
+                                            val overflows = maxW > 0 && coords.size.width > maxW
+                                            if (rowOverflows != overflows) {
+                                                rowOverflows = overflows
+                                            }
+                                        },
+                                ) {
+                                    Text(
+                                        text = curTrack.artist,
+                                        color = MaksColors.LavenderGlow.copy(alpha = 0.94f),
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onPlayArtist(curTrack.artist)
+                                            }
+                                            .padding(horizontal = 4.dp),
+                                    )
+                                    if (curTrack.album.isNotBlank()) {
+                                        Text(
+                                            text = " · ${curTrack.album}",
+                                            color = MaksColors.TextMuted,
+                                            fontSize = 13.5.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
                                     }
-                                    .padding(horizontal = 4.dp),
-                            )
-                            if (curTrack.album.isNotBlank()) {
-                                Text(
-                                    text = "· ${curTrack.album}",
-                                    color = MaksColors.TextMuted,
-                                    fontSize = 13.5.sp,
-                                    maxLines = 1,
-                                )
+                                }
                             }
                         }
                     } else {
@@ -589,12 +682,13 @@ internal fun NowPlayingTab(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                     )
-                    Text(
+                    AdaptiveMarqueeText(
                         text = "${nextTrack.artist.ifBlank { "Локальный файл" }} — ${nextTrack.title}",
                         color = MaksColors.TextSecondary,
                         fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        initialDelayMillis = 1500,
+                        velocity = 32.dp,
+                        contentAlignment = Alignment.CenterStart,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -689,22 +783,46 @@ internal fun NowPlayingTab(
             },
         )
     }
+
+    if (showLyricsSheet && player.currentTrack != null) {
+        LyricsBottomSheet(
+            trackTitle = player.currentTrack.title,
+            trackArtist = player.currentTrack.artist,
+            lyrics = player.currentLyrics,
+            positionMs = shownPosMs,
+            durationMs = durMs,
+            syncOffsetMs = lyricsOffsetMs,
+            accent = accent,
+            onSyncOffsetChange = { lyricsOffsetMs = it },
+            onSeekTo = { ms ->
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onSeekTo(ms)
+            },
+            onAttachLyricsFromUri = onAttachLyricsFromUri,
+            onAttachLyricsFromText = onAttachLyricsFromText,
+            onClearCustomLyrics = onClearCustomLyrics,
+            onDismiss = { showLyricsSheet = false },
+        )
+    }
 }
 
 @Composable
 private fun SyncedLyricsPanel(
     lyrics: List<LyricLine>,
     positionMs: Long,
+    syncOffsetMs: Long,
     accent: Color,
     onSeekTo: (Long) -> Unit,
+    onExpandSheet: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
     val hasTimings = remember(lyrics) { lyrics.any { it.timeMs >= 0L } }
+    val effectivePos = (positionMs + syncOffsetMs).coerceAtLeast(0L)
 
-    val activeIndex = remember(lyrics, positionMs, hasTimings) {
+    val activeIndex = remember(lyrics, effectivePos, hasTimings) {
         if (!hasTimings) -1
-        else lyrics.indexOfLast { it.timeMs in 0L..positionMs }
+        else lyrics.indexOfLast { it.timeMs in 0L..effectivePos }
     }
 
     LaunchedEffect(activeIndex) {
@@ -721,31 +839,404 @@ private fun SyncedLyricsPanel(
     ) {
         LazyColumn(
             state = listState,
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 22.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 36.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
             itemsIndexed(lyrics) { idx, line ->
                 val isCurrent = idx == activeIndex
-                Text(
-                    text = line.text,
-                    color = when {
-                        isCurrent -> Color.White
-                        hasTimings && idx < activeIndex -> MaksColors.TextMuted.copy(alpha = 0.55f)
-                        else -> MaksColors.TextSecondary.copy(alpha = 0.80f)
-                    },
-                    fontSize = if (isCurrent) 17.sp else 14.sp,
-                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                    textAlign = TextAlign.Center,
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (isCurrent) accent.copy(alpha = 0.14f) else Color.Transparent)
-                        .clickable(enabled = line.timeMs >= 0L) { onSeekTo(line.timeMs) }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
+                        .background(if (isCurrent) accent.copy(alpha = 0.16f) else Color.Transparent)
+                        .clickable(enabled = line.timeMs >= 0L) {
+                            onSeekTo((line.timeMs - syncOffsetMs).coerceAtLeast(0L))
+                        }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (line.timeMs >= 0L) {
+                        Text(
+                            text = formatTime(line.timeMs),
+                            color = if (isCurrent) accent else MaksColors.TextMuted.copy(alpha = 0.6f),
+                            fontSize = 10.sp,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                        )
+                    }
+                    Text(
+                        text = line.text,
+                        color = when {
+                            isCurrent -> Color.White
+                            hasTimings && idx < activeIndex -> MaksColors.TextMuted.copy(alpha = 0.55f)
+                            else -> MaksColors.TextSecondary.copy(alpha = 0.85f)
+                        },
+                        fontSize = if (isCurrent) 16.sp else 13.5.sp,
+                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                        textAlign = if (hasTimings) TextAlign.Start else TextAlign.Center,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xCC121526))
+                .border(1.dp, GlassSpecularBorder, RoundedCornerShape(10.dp))
+                .clickable { onExpandSheet() }
+                .padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.OpenInFull,
+                contentDescription = "Открыть текст на весь экран",
+                tint = accent,
+                modifier = Modifier.size(13.dp),
+            )
+            Text(
+                text = if (hasTimings) "Караоке" else "Текст",
+                color = MaksColors.TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LyricsBottomSheet(
+    trackTitle: String,
+    trackArtist: String,
+    lyrics: List<LyricLine>,
+    positionMs: Long,
+    durationMs: Long,
+    syncOffsetMs: Long,
+    accent: Color,
+    onSyncOffsetChange: (Long) -> Unit,
+    onSeekTo: (Long) -> Unit,
+    onAttachLyricsFromUri: (Uri) -> Unit,
+    onAttachLyricsFromText: (String) -> Unit,
+    onClearCustomLyrics: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val hasTimings = remember(lyrics) { lyrics.any { it.timeMs >= 0L } }
+    val effectivePos = (positionMs + syncOffsetMs).coerceAtLeast(0L)
+    val activeIndex = remember(lyrics, effectivePos, hasTimings) {
+        if (!hasTimings) -1
+        else lyrics.indexOfLast { it.timeMs in 0L..effectivePos }
+    }
+
+    var followPlayback by remember { mutableStateOf(true) }
+    var showPasteDialog by remember { mutableStateOf(false) }
+
+    val lrcPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            onAttachLyricsFromUri(uri)
+        }
+    }
+
+    LaunchedEffect(activeIndex, followPlayback) {
+        if (followPlayback && activeIndex >= 0) {
+            listState.animateScrollToItem((activeIndex - 2).coerceAtLeast(0))
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF121526),
+        contentColor = MaksColors.TextPrimary,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 380.dp, max = 640.dp)
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = trackTitle,
+                        color = MaksColors.TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = trackArtist.ifBlank { "Текст песни" },
+                        color = MaksColors.TextMuted,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaksColors.GlassSurface)
+                            .border(1.dp, GlassSpecularBorder, RoundedCornerShape(10.dp))
+                            .clickable { lrcPicker.launch(arrayOf("text/*", "application/octet-stream", "*/*")) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text(".LRC", color = MaksColors.CyanAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    IconButton(onClick = { showPasteDialog = true }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.Edit, contentDescription = "Вставить текст", tint = MaksColors.TextSecondary, modifier = Modifier.size(18.dp))
+                    }
+                    if (lyrics.isNotEmpty()) {
+                        IconButton(onClick = onClearCustomLyrics, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Сбросить свой LRC", tint = MaksColors.TextMuted, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+
+            if (hasTimings) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaksColors.GlassSurface)
+                        .border(1.dp, GlassSpecularBorder, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Тап по строке — перемотка",
+                        color = MaksColors.TextMuted,
+                        fontSize = 11.5.sp,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable { onSyncOffsetChange((syncOffsetMs - 500L).coerceIn(-10_000L, 10_000L)) }
+                                .padding(horizontal = 7.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Rounded.Remove, contentDescription = "-0.5с", tint = MaksColors.TextPrimary, modifier = Modifier.size(14.dp))
+                        }
+                        val offsetLabel = if (syncOffsetMs == 0L) {
+                            "0.0с"
+                        } else {
+                            String.format(java.util.Locale.US, "%+.1fс", syncOffsetMs / 1000f)
+                        }
+                        Text(
+                            text = offsetLabel,
+                            color = if (syncOffsetMs == 0L) MaksColors.TextSecondary else accent,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable { onSyncOffsetChange((syncOffsetMs + 500L).coerceIn(-10_000L, 10_000L)) }
+                                .padding(horizontal = 7.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "+0.5с", tint = MaksColors.TextPrimary, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                }
+            }
+
+            if (lyrics.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(MaksColors.GlassSurface)
+                        .border(1.dp, GlassSpecularBorder, RoundedCornerShape(18.dp))
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Notes,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(40.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "Текст в тегах трека не найден",
+                        color = MaksColors.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Положите файл .lrc рядом с треком или выберите его вручную для синхронной перемотки по строкам.",
+                        color = MaksColors.TextMuted,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(accent)
+                                .clickable { lrcPicker.launch(arrayOf("text/*", "*/*")) }
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                        ) {
+                            Text("Выбрать .LRC", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable { showPasteDialog = true }
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                        ) {
+                            Text("Вставить текст", color = MaksColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            } else {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        itemsIndexed(lyrics) { idx, line ->
+                            val isCurrent = idx == activeIndex
+                            val isPast = hasTimings && idx < activeIndex
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isCurrent) accent.copy(alpha = 0.18f) else MaksColors.GlassSurface.copy(alpha = 0.45f))
+                                    .border(
+                                        1.dp,
+                                        if (isCurrent) accent.copy(alpha = 0.55f) else Color.Transparent,
+                                        RoundedCornerShape(12.dp),
+                                    )
+                                    .clickable(enabled = line.timeMs >= 0L) {
+                                        followPlayback = true
+                                        onSeekTo((line.timeMs - syncOffsetMs).coerceIn(0L, durationMs))
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                if (line.timeMs >= 0L) {
+                                    Text(
+                                        text = formatTime(line.timeMs),
+                                        color = if (isCurrent) accent else MaksColors.TextMuted,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                    )
+                                }
+                                Text(
+                                    text = line.text,
+                                    color = when {
+                                        isCurrent -> Color.White
+                                        isPast -> MaksColors.TextMuted.copy(alpha = 0.6f)
+                                        else -> MaksColors.TextSecondary
+                                    },
+                                    fontSize = if (isCurrent) 17.sp else 14.5.sp,
+                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+
+                    if (hasTimings && activeIndex >= 0) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(bottom = 6.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xE6181C30))
+                                .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                .clickable {
+                                    followPlayback = true
+                                    coroutineScope.launch {
+                                        listState.animateScrollToItem((activeIndex - 2).coerceAtLeast(0))
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text("К текущей строке", color = MaksColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showPasteDialog) {
+        var rawInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showPasteDialog = false },
+            containerColor = Color(0xFF14182C),
+            titleContentColor = MaksColors.TextPrimary,
+            textContentColor = MaksColors.TextSecondary,
+            title = { Text("Вставить LRC или текст") },
+            text = {
+                OutlinedTextField(
+                    value = rawInput,
+                    onValueChange = { rawInput = it },
+                    placeholder = { Text("[00:12.50] Первая строка...", color = MaksColors.TextMuted) },
+                    minLines = 5,
+                    maxLines = 9,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = MaksColors.TextPrimary,
+                        unfocusedTextColor = MaksColors.TextPrimary,
+                        focusedBorderColor = accent,
+                        unfocusedBorderColor = GlassSpecularBorder,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (rawInput.isNotBlank()) {
+                            onAttachLyricsFromText(rawInput)
+                        }
+                        showPasteDialog = false
+                    },
+                ) {
+                    Text("Сохранить", color = accent, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPasteDialog = false }) {
+                    Text("Отмена", color = MaksColors.TextMuted)
+                }
+            },
+        )
     }
 }
 

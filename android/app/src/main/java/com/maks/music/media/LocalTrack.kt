@@ -13,6 +13,7 @@ data class LocalTrack(
     val durationMs: Long,
     val albumId: Long = 0L,
     val displayName: String = "",
+    val folderPath: String = "",
     val phonArtist: String = Phonetic.phon(artist),
     val phonTitle: String = Phonetic.phon(title),
     val isRussian: Boolean = detectRussian(artist, title, genre, displayName),
@@ -20,7 +21,16 @@ data class LocalTrack(
     val label: String
         get() = if (artist.isNotBlank()) "$artist — $title" else title
 
+    val folderName: String
+        get() = folderDisplayName(folderPath)
+
     companion object {
+        fun folderDisplayName(folderPath: String): String {
+            val trimmed = folderPath.trimEnd('/')
+            if (trimmed.isBlank()) return "Без папки"
+            return trimmed.substringAfterLast('/').ifBlank { trimmed }
+        }
+
         private val CYRILLIC_REGEX = Regex("""[а-яёА-ЯЁ]""")
         private val RUS_GENRE_HINTS = listOf("rus", "russian", "shanson", "bard", "рус", "шансон", "бард")
         private val RUS_ARTIST_LATIN_HINTS = setOf(
@@ -75,6 +85,47 @@ data class LocalTrack(
                 }
             }
             return false
+        }
+
+        private val BRACKET_NUMERIC_ID_REGEX = Regex(
+            """\s*\[(?:\s*(?:id|ya|vk|ym|sc|tg|track)[_\-:\s]*)?\d{5,}\s*\]""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val PAREN_NUMERIC_ID_REGEX = Regex(
+            """\s*\(\s*(?:(?:id|ya|vk|ym|sc|tg|track)[_\-:\s]*)?\d{6,}\s*\)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val PREFIXED_BRACKET_ID_SUFFIX_REGEX = Regex(
+            """\s*\[(?:id|ya|vk|ym|sc)[_\-:\s]+[0-9a-zA-Z_-]{3,}\]\s*$""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val TRAILING_NUMERIC_ID_SUFFIX_REGEX = Regex("""(?:\s*[-–—_]\s*|\s+)\d{6,}\s*$""")
+        private val MULTI_SPACE_REGEX = Regex("""\s{2,}""")
+
+        /**
+         * Удаляет технические ID треков из названий и имён файлов (например, `[136297276]`, `(136297276)`,
+         * `[ya_136297276]`, `_136297276`), сохраняя обычные 4-значные годы вроде `(1999)` и теги `[Remix]`.
+         */
+        fun cleanTrackTitle(raw: String): String {
+            val original = raw.trim()
+            if (original.isEmpty()) return ""
+
+            var cleaned = original
+            var prev: String
+            do {
+                prev = cleaned
+                cleaned = cleaned
+                    .replace(BRACKET_NUMERIC_ID_REGEX, "")
+                    .replace(PAREN_NUMERIC_ID_REGEX, "")
+                    .replace(PREFIXED_BRACKET_ID_SUFFIX_REGEX, "")
+                    .replace(TRAILING_NUMERIC_ID_SUFFIX_REGEX, "")
+                    .replace(MULTI_SPACE_REGEX, " ")
+                    .trim()
+                    .trimEnd('-', '–', '—', '_')
+                    .trim()
+            } while (cleaned != prev && cleaned.isNotEmpty())
+
+            return cleaned.ifBlank { original }
         }
     }
 }

@@ -27,16 +27,19 @@ class MusicRouter(
 
     init {
         music.onAppraisalTriggered = { decision ->
-            if (decision.shouldReact && decision.artistDisplay.isNotBlank()) {
-                nluContext.setPending(
-                    PendingCommand(
-                        kind = PENDING_BLACKLIST_ARTIST,
-                        payload = mapOf("artist" to decision.artistDisplay),
-                        ttlMs = 60_000L,
+            if (decision.shouldReact) {
+                val phraseSet = decision.phraseSet ?: "APPRAISAL_SKIP_3X"
+                if (phraseSet == "APPRAISAL_SKIP_3X" && decision.artistDisplay.isNotBlank()) {
+                    nluContext.setPending(
+                        PendingCommand(
+                            kind = PENDING_BLACKLIST_ARTIST,
+                            payload = mapOf("artist" to decision.artistDisplay),
+                            ttlMs = 60_000L,
+                        )
                     )
-                )
+                }
                 val reply = personality.respond(
-                    phraseSet = decision.phraseSet ?: "APPRAISAL_SKIP_3X",
+                    phraseSet = phraseSet,
                     params = mapOf("artist" to decision.artistDisplay),
                 )
                 onReply(null, reply)
