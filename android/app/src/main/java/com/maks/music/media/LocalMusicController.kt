@@ -906,8 +906,7 @@ class LocalMusicController(
             if (
                 track.id in likedIds ||
                 "ya_${track.id}" in likedIds ||
-                (track.id.startsWith("ya_") && track.id.removePrefix("ya_") in likedIds) ||
-                track.id in entryIds
+                (track.id.startsWith("ya_") && track.id.removePrefix("ya_") in likedIds)
             ) {
                 matched += track.id
                 continue
@@ -2200,11 +2199,11 @@ class LocalMusicController(
             var targetTrack: LocalTrack? = null
 
             val targetKey = MusicMemoryDb.likeKey(entry.trackId, entry.artist, entry.title)
-            if (entry.trackId.isNotBlank()) {
-                targetTrack = byId[entry.trackId] ?: byId["ya_${entry.trackId}"]
-            }
-            if (targetTrack == null && targetKey.isNotBlank()) {
+            if (targetKey.isNotBlank()) {
                 targetTrack = byKey[targetKey]
+            }
+            if (targetTrack == null && entry.trackId.isNotBlank()) {
+                targetTrack = byId[entry.trackId] ?: byId["ya_${entry.trackId}"]
             }
             if (targetTrack == null && entry.title.isNotBlank()) {
                 val qTitle = entry.title.lowercase().replace('ё', 'е').trim()
@@ -2215,8 +2214,8 @@ class LocalMusicController(
 
             for (item in entries) {
                 val k = MusicMemoryDb.likeKey(item.trackId, item.artist, item.title)
-                val found = (if (item.trackId.isNotBlank()) byId[item.trackId] ?: byId["ya_${item.trackId}"] else null)
-                    ?: (if (k.isNotBlank()) byKey[k] else null)
+                val found = (if (k.isNotBlank()) byKey[k] else null)
+                    ?: (if (item.trackId.isNotBlank()) byId[item.trackId] ?: byId["ya_${item.trackId}"] else null)
                 if (found != null && seenIds.add(found.id)) {
                     orderedLiked += found
                 }
@@ -3125,6 +3124,21 @@ class LocalMusicController(
             _uiState.update { it.copy(currentIndex = currentIndex) }
             playCurrentIndex(useFadeIn = shouldFadeIn)
             return currentTrack()
+        }
+
+        // Автоматическое заполнение очереди похожими треками при конце очереди
+        val lastTrack = queue.lastOrNull()
+        if (lastTrack != null) {
+            val all = scanner.allTracks()
+            val similar = all.filter { it.id != lastTrack.id && (it.genre.equals(lastTrack.genre, true) || it.artist.equals(lastTrack.artist, true)) }.shuffled().take(8)
+            if (similar.isNotEmpty()) {
+                val newQueue = queue + similar
+                queue = newQueue
+                currentIndex++
+                _uiState.update { it.copy(queue = queue, currentIndex = currentIndex) }
+                playCurrentIndex(useFadeIn = shouldFadeIn)
+                return currentTrack()
+            }
         }
 
         if (_uiState.value.repeatMode == RepeatMode.ALL) {

@@ -177,6 +177,13 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
     fun removeFromQueue(index: Int) = app.musicController.removeFromQueue(index)
     fun moveQueueItem(fromIndex: Int, toIndex: Int) = app.musicController.moveQueueItem(fromIndex, toIndex)
 
+    fun tellArtistFact() {
+        val currentTrack = app.musicController.uiState.value.currentTrack
+        val artist = currentTrack?.artist?.takeIf { it.isNotBlank() } ?: "этого исполнителя"
+        val fact = "Интересный факт об артисте $artist: этот музыкант оставил яркий след в музыкальной культуре, а его треки звучат по всему миру."
+        app.ttsManager.speak(com.maks.music.MaksReply(reply = fact, emotion = "excited"))
+    }
+
     fun refreshPlaylistsAndStats() = app.musicController.refreshPlaylistsAndStatsAsync()
 
     fun createPlaylist(

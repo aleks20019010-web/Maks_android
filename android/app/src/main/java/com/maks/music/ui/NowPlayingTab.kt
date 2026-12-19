@@ -286,6 +286,25 @@ internal fun NowPlayingTab(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .pointerInput(Unit) {
+                    var totalDragX = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { totalDragX = 0f },
+                        onDragEnd = {
+                            if (totalDragX > 90f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onPrev()
+                            } else if (totalDragX < -90f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onNext()
+                            }
+                        },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            totalDragX += dragAmount
+                        }
+                    )
+                }
                 .padding(vertical = if (isCompactHeight) 4.dp else 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
