@@ -1214,7 +1214,7 @@ private fun LyricsBottomSheet(
                         focusedTextColor = MaksColors.TextPrimary,
                         unfocusedTextColor = MaksColors.TextPrimary,
                         focusedBorderColor = accent,
-                        unfocusedBorderColor = GlassSpecularBorder,
+                        unfocusedBorderColor = MaksColors.SpaceBorder,
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )

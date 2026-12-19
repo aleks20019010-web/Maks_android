@@ -16,6 +16,7 @@ object MaksColors {
     val SpaceSurfaceRecessed = Color(0xFF080A12)
     val SpaceBorder = Color(0x26FFFFFF)
     val SpaceBorderGlow = Color(0x7A9353FF)
+    val GlassSurface = SpaceSurfaceElevated
 
     // Vivid Violet -> Electric Cyan Luminous Accents
     val VioletAccent = Color(0xFF9353FF)
