@@ -12,6 +12,7 @@ import com.maks.music.MaksBanner
 import com.maks.music.core.MaksSettingsState
 import com.maks.music.core.PlayerVisualStyle
 import com.maks.music.core.memory.MusicMemoryDb
+import com.maks.music.core.personality.MaksReply
 import com.maks.music.media.AudioBandEnergy
 import com.maks.music.media.LocalLibraryScanner
 import com.maks.music.media.LocalTrack
@@ -181,7 +182,7 @@ class MaksViewModel(application: Application) : AndroidViewModel(application) {
         val currentTrack = app.musicController.uiState.value.currentTrack
         val artist = currentTrack?.artist?.takeIf { it.isNotBlank() } ?: "этого исполнителя"
         val fact = "Интересный факт об артисте $artist: этот музыкант оставил яркий след в музыкальной культуре, а его треки звучат по всему миру."
-        app.ttsManager.speak(com.maks.music.MaksReply(reply = fact, emotion = "excited"))
+        app.ttsManager.speak(MaksReply(reply = fact, emotion = "excited"))
     }
 
     fun refreshPlaylistsAndStats() = app.musicController.refreshPlaylistsAndStatsAsync()

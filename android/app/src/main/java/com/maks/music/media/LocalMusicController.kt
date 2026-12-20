@@ -3821,6 +3821,21 @@ class LocalMusicController(
         }.getOrNull()
     }
 
+    private fun inferWaveSettingsForTrack(track: LocalTrack): WaveSettings {
+        val g = track.genre.lowercase().trim()
+        val artist = track.artist.lowercase().trim()
+        return when {
+            g.contains("rock") || g.contains("рок") -> WaveSettings(languageFilter = "russian".takeIf { artist.isNotBlank() }, genreFilter = "rock")
+            g.contains("pop") || g.contains("поп") -> WaveSettings(genreFilter = "pop")
+            g.contains("metal") || g.contains("метал") -> WaveSettings(mood = WaveMood.HEAVY, genreFilter = "metal")
+            g.contains("electronic") || g.contains("dance") || g.contains("edm") || g.contains("house") -> WaveSettings(genreFilter = "electronic")
+            g.contains("hip-hop") || g.contains("rap") || g.contains("рэп") -> WaveSettings(languageFilter = "russian", genreFilter = "hip-hop")
+            g.contains("jazz") || g.contains("джаз") -> WaveSettings(genreFilter = "jazz")
+            g.contains("ambient") || g.contains("lofi") || g.contains("chill") -> WaveSettings(mood = WaveMood.CALM)
+            else -> _uiState.value.waveSettings
+        }
+    }
+
     private fun playCurrentIndex(
         useFadeIn: Boolean = false,
         startPositionMs: Long = 0L,
@@ -3835,6 +3850,8 @@ class LocalMusicController(
 
         val initialLiked = track.id in _uiState.value.likedTrackIds ||
             isTrackInLikedEntries(track, _uiState.value.likedEntries)
+
+        val inferredWaveSettings = inferWaveSettingsForTrack(track)
 
         val keepExistingCover = _uiState.value.currentTrack?.id == track.id &&
             _uiState.value.coverArt?.isRecycled == false
@@ -3858,12 +3875,15 @@ class LocalMusicController(
                     durationMs = maxOf(track.durationMs, if (keepExistingCover) it.durationMs else 0L),
                     positionMs = safeStartPos,
                     isCurrentLiked = initialLiked,
+                    waveSettings = inferredWaveSettings,
                 )
             }
             onLikeStateChanged?.invoke(initialLiked)
             scheduleSessionSave(immediate = true, overridePositionMs = safeStartPos)
             return
         }
+
+        _uiState.update { it.copy(waveSettings = inferredWaveSettings) }
 
         pendingResumePositionMs = 0L
         waveEngine.markPlayed(track)

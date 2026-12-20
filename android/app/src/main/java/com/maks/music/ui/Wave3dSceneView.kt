@@ -317,6 +317,38 @@ internal val ALL_WAVE_3D_CARDS: List<Wave3dCardSpec> = listOf(
         deepColor = Color(0xFF31146B),
         iconType = Wave3dIconType.MUSIC_NOTE,
     ),
+    Wave3dCardSpec(
+        id = "mood_morning",
+        title = "Утренний\nзаряд",
+        settings = WaveSettings(mood = WaveMood.ENERGETIC),
+        neonColor = Color(0xFFFF9F43),
+        deepColor = Color(0xFF663E0A),
+        iconType = Wave3dIconType.FLAME,
+    ),
+    Wave3dCardSpec(
+        id = "mood_day",
+        title = "Дневной\nритм",
+        settings = WaveSettings(genreFilter = "pop", mood = WaveMood.ENERGETIC),
+        neonColor = Color(0xFF00E5FF),
+        deepColor = Color(0xFF044E63),
+        iconType = Wave3dIconType.STAR,
+    ),
+    Wave3dCardSpec(
+        id = "mood_evening",
+        title = "Вечерний\nвайб",
+        settings = WaveSettings(mood = WaveMood.CALM),
+        neonColor = Color(0xFF9D4EDD),
+        deepColor = Color(0xFF3F195C),
+        iconType = Wave3dIconType.MUSIC_NOTE,
+    ),
+    Wave3dCardSpec(
+        id = "mood_night",
+        title = "Ночная\nволна",
+        settings = WaveSettings(character = WaveCharacter.FORGOTTEN),
+        neonColor = Color(0xFF5A67D8),
+        deepColor = Color(0xFF222859),
+        iconType = Wave3dIconType.VINYL,
+    ),
 )
 
 /**
