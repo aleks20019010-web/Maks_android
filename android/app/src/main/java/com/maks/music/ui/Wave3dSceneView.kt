@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -428,6 +429,45 @@ private fun rememberSceneViewRuntimeBridge(): Wave3dSceneEnvironment {
  * - свободное инерционное вращение пальцем без автозапуска музыки при остановке,
  * - запуск выбранной волны ТОЛЬКО при явном нажатии (клике) на карточку.
  */
+private fun resolveWaveCardIndex(cards: List<Wave3dCardSpec>, settings: WaveSettings): Int {
+    if (cards.isEmpty()) return -1
+    val exactIdx = cards.indexOfFirst { it.settings == settings }
+    if (exactIdx >= 0) return exactIdx
+    if (settings.character == WaveCharacter.FAVORITES) {
+        val favIdx = cards.indexOfFirst { it.id == "favorites_all" || it.settings.character == WaveCharacter.FAVORITES }
+        if (favIdx >= 0) return favIdx
+    }
+    if (!settings.genreFilter.isNullOrBlank()) {
+        val genreAndLang = cards.indexOfFirst {
+            it.settings.genreFilter.equals(settings.genreFilter, ignoreCase = true) &&
+                (settings.languageFilter == null || it.settings.languageFilter == settings.languageFilter)
+        }
+        if (genreAndLang >= 0) return genreAndLang
+        val genreOnly = cards.indexOfFirst {
+            it.settings.genreFilter.equals(settings.genreFilter, ignoreCase = true)
+        }
+        if (genreOnly >= 0) return genreOnly
+    }
+    if (settings.mood != WaveMood.ANY) {
+        val moodIdx = cards.indexOfFirst { it.settings.mood == settings.mood }
+        if (moodIdx >= 0) return moodIdx
+    }
+    if (settings.character != WaveCharacter.ALL) {
+        val charIdx = cards.indexOfFirst { it.settings.character == settings.character }
+        if (charIdx >= 0) return charIdx
+    }
+    if (!settings.languageFilter.isNullOrBlank()) {
+        val langIdx = cards.indexOfFirst {
+            it.settings.languageFilter == settings.languageFilter &&
+                it.settings.genreFilter == null &&
+                it.settings.mood == WaveMood.ANY &&
+                it.settings.character == WaveCharacter.ALL
+        }
+        if (langIdx >= 0) return langIdx
+    }
+    return cards.indexOfFirst { it.id == "my_wave_default" }.takeIf { it >= 0 } ?: 0
+}
+
 @Composable
 internal fun Wave3dCarouselScene(
     currentSettings: WaveSettings,
@@ -441,15 +481,24 @@ internal fun Wave3dCarouselScene(
     val scope = rememberCoroutineScope()
     val latestOnSelect by rememberUpdatedState(onSelectSettings)
 
-    // Непрерывная позиция колеса в единицах карточек (0f = первая карточка "Это поп!" строго по центру)
-    val wheelPos = remember { Animatable(0f) }
-    var lastTickSlot by remember { mutableIntStateOf(0) }
+    // Стартуем сразу с активного сектора, чтобы при возврате на вкладку плеера колесо не крутилось с карточки 0
+    val initialCardIdx = remember { resolveWaveCardIndex(cards, currentSettings).coerceAtLeast(0) }
+    val wheelPos = remember { Animatable(initialCardIdx.toFloat()) }
+    var lastTickSlot by remember { mutableIntStateOf(initialCardIdx) }
+    var lastAppliedSettings by remember { mutableStateOf(currentSettings) }
+    var lastTappedCardId by remember { mutableStateOf<String?>(cards.getOrNull(initialCardIdx)?.id) }
     val activeMotionJob = remember { arrayOfNulls<Job>(1) }
 
-    // Синхронизируем положение колеса при внешнем изменении настроек волны (например, из шторки настроек или голосом)
+    // Синхронизируем положение колеса ТОЛЬКО при внешнем изменении настроек волны
+    // (например, выбор из Избранного, Медиатеки, шторки настроек или голосом).
+    // Внутренний клик по карточке колеса сам обновляет lastAppliedSettings и не перебивается этим эффектом.
     LaunchedEffect(currentSettings) {
-        val targetIdx = cards.indexOfFirst { it.settings == currentSettings }
-        if (targetIdx >= 0 && !wheelPos.isRunning && activeMotionJob[0]?.isActive != true) {
+        if (currentSettings == lastAppliedSettings) return@LaunchedEffect
+        lastAppliedSettings = currentSettings
+        val targetIdx = resolveWaveCardIndex(cards, currentSettings)
+        lastTappedCardId = cards.getOrNull(targetIdx)?.id
+        if (targetIdx >= 0) {
+            activeMotionJob[0]?.cancel()
             val currentMod = ((wheelPos.value % totalCards) + totalCards) % totalCards
             var delta = targetIdx - currentMod
             if (delta > totalCards / 2f) delta -= totalCards
@@ -472,12 +521,15 @@ internal fun Wave3dCarouselScene(
     val centerRoundedSlot = currentPos.roundToInt()
     val activeCardIndex = ((centerRoundedSlot % totalCards) + totalCards) % totalCards
     val activeCard = cards[activeCardIndex]
+    val activeHighlightIdx = remember(currentSettings) { resolveWaveCardIndex(cards, currentSettings) }
 
     // Единый обработчик клика/тапа по любой 3D-карточке:
-    // МГНОВЕННО запускает соответствующую карточке волну и плавно доворачивает карточку в центр.
+    // МГНОВЕННО запускает соответствующую карточке волну и фиксирует колесо точно на нажатой карточке.
     val activateSlotClick: (Projected3dCardSlot) -> Unit = { clickedSlot ->
         val targetSlot = clickedSlot.virtualSlot.toFloat()
         lastTickSlot = clickedSlot.virtualSlot
+        lastAppliedSettings = clickedSlot.spec.settings
+        lastTappedCardId = clickedSlot.spec.id
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         latestOnSelect(clickedSlot.spec.settings)
         activeMotionJob[0]?.cancel()
@@ -735,7 +787,11 @@ internal fun Wave3dCarouselScene(
                     val rotX = cosT * 6.0f
                     val cardAlpha = (0.50f + 0.50f * depthNorm).coerceIn(0.50f, 1f)
                     val isCenter = abs(slot.slotOffset) < 0.36f
-                    val isWavePlaying = slot.spec.settings == currentSettings
+                    val isWavePlaying = if (lastTappedCardId != null) {
+                        slot.spec.id == lastTappedCardId
+                    } else {
+                        slot.cardIndex == activeHighlightIdx
+                    }
 
                     Wave3dGenreCardNode(
                         spec = slot.spec,
